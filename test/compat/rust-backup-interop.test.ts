@@ -1,59 +1,45 @@
 /**
  * Independent synthetic Node -> Rust -> Node backup parity gate.
  *
- * Flow:
- *   synthetic seed (chats + settings + binary assets)
- *     -> Node A (isolated throwaway loopback server) import & export (.bin)
- *     -> external Rust CLI (`$POCKETRISU_RUST_BACKUP_BIN roundtrip INPUT OUTPUT`)
- *     -> assert input unchanged & lossless archive contract
- *     -> Node B (second isolated throwaway loopback server) import & re-export
- *     -> assert normalized chat/settings parity & exact asset SHA-256 hashes
- *
- * Activation:
- *   - Absent `POCKETRISU_RUST_BACKUP_BIN`: skipped in default `pnpm run test:compat`.
- *   - Present `POCKETRISU_RUST_BACKUP_BIN`: runs strictly against the configured
- *     absolute binary path; missing, non-absolute, non-file, or failing binaries
- *     fail RED with no fallback to any mock.
+ * Skips in default `pnpm run test:compat` when POCKETRISU_RUST_BACKUP_BIN is
+ * absent; fails RED (never falls back to a mock) when set to an invalid,
+ * non-absolute, missing, or failing binary.
  */
 import { describe, test, expect, afterAll } from 'vitest'
-import { spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
 import { normalizeBackup, fingerprintAssets } from './helpers/normalize.js'
-import { decodeBackup } from './helpers/decode.js'
 import { encodeBackup } from './helpers/encode.js'
 
-const RUST_BACKUP_BIN_ENV = 'POCKETRISU_RUST_BACKUP_BIN'
-const RUST_CLI_TIMEOUT_MS = 20_000
-const MAX_CAPTURE_BYTES = 256 * 1024
-const FORBIDDEN_PORT = 6001
+const execFileAsync = promisify(execFile)
+const ENV_KEY = 'POCKETRISU_RUST_BACKUP_BIN'
+const CLI_TIMEOUT_MS = 20_000
+const LOOPBACK_PRELOAD = fileURLToPath(new URL('./helpers/rust-loopback-preload.cjs', import.meta.url))
+const CORE_SETTINGS = [
+  'apiType', 'mainPrompt', 'jailbreak', 'globalNote', 'temperature',
+  'maxContext', 'maxResponse', 'frequencyPenalty', 'PresensePenalty',
+  'selectedCharacter', 'personas',
+] as const
 
-const LOOPBACK_PRELOAD = fileURLToPath(
-  new URL('./helpers/rust-loopback-preload.cjs', import.meta.url),
-)
-
-const hasRustBinEnv = Object.prototype.hasOwnProperty.call(process.env, RUST_BACKUP_BIN_ENV)
-
+const hasRustBinEnv = Object.prototype.hasOwnProperty.call(process.env, ENV_KEY)
 const servers: ServerHandle[] = []
 const tempDirs: string[] = []
 
 afterAll(async () => {
   await Promise.allSettled([
     ...servers.map(s => s.cleanup()),
-    ...tempDirs.map(dir => rm(dir, { recursive: true, force: true })),
+    ...tempDirs.map(d => rm(d, { recursive: true, force: true })),
   ])
 })
-
-function sha256Hex(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
-}
 
 async function createWorkDir(): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), 'risu-rust-parity-'))
@@ -62,269 +48,93 @@ async function createWorkDir(): Promise<string> {
 }
 
 async function spawnConfinedServer(): Promise<ServerHandle> {
-  const existingNodeOptions = process.env.NODE_OPTIONS?.trim()
   const preloadFlag = `--require ${JSON.stringify(LOOPBACK_PRELOAD)}`
-  const nodeOptions = existingNodeOptions
-    ? `${existingNodeOptions} ${preloadFlag}`
-    : preloadFlag
-
+  const existing = process.env.NODE_OPTIONS?.trim()
   const srv = await spawnServer({
     env: {
-      NODE_OPTIONS: nodeOptions,
+      NODE_OPTIONS: existing ? `${existing} ${preloadFlag}` : preloadFlag,
       RISU_UPDATE_CHECK: 'false',
       RISU_TUNNEL_DISABLED: 'true',
     },
   })
   servers.push(srv)
-
-  if (srv.port === FORBIDDEN_PORT) {
-    throw new Error(`Spawned compat test server unexpectedly bound forbidden port ${FORBIDDEN_PORT}`)
-  }
-
+  expect(srv.port).not.toBe(6001)
   return srv
 }
 
-/**
- * Resolve and validate the externally built Rust CLI binary path.
- * Never falls back to a mock or default binary.
- */
-async function resolveRustBackupBin(): Promise<string> {
-  const raw = process.env[RUST_BACKUP_BIN_ENV]
-  if (raw === undefined) {
-    throw new Error(`${RUST_BACKUP_BIN_ENV} is not set`)
-  }
-  const binPath = raw.trim()
-  if (binPath.length === 0) {
-    throw new Error(`${RUST_BACKUP_BIN_ENV} is set but empty`)
-  }
-  if (!path.isAbsolute(binPath)) {
-    throw new Error(
-      `${RUST_BACKUP_BIN_ENV} must be an absolute path to the externally built Rust binary (got: ${JSON.stringify(binPath)})`,
-    )
-  }
-
-  let info
-  try {
-    info = await stat(binPath)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code ?? 'UNKNOWN'
-    throw new Error(`${RUST_BACKUP_BIN_ENV} binary not accessible (${code}): ${binPath}`)
-  }
-  if (!info.isFile()) {
-    throw new Error(`${RUST_BACKUP_BIN_ENV} must point to a regular file, not a directory/special path: ${binPath}`)
-  }
-
-  if (process.platform !== 'win32') {
-    try {
-      await access(binPath, fsConstants.X_OK)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code ?? 'UNKNOWN'
-      throw new Error(`${RUST_BACKUP_BIN_ENV} is not executable (${code}): ${binPath}`)
-    }
-  }
-
+async function resolveRustBin(): Promise<string> {
+  const binPath = (process.env[ENV_KEY] ?? '').trim()
+  if (!binPath) throw new Error(`${ENV_KEY} is set but empty`)
+  if (!path.isAbsolute(binPath)) throw new Error(`${ENV_KEY} must be an absolute path: ${binPath}`)
+  const info = await stat(binPath)
+  if (!info.isFile()) throw new Error(`${ENV_KEY} must point to a regular file: ${binPath}`)
+  if (process.platform !== 'win32') await access(binPath, fsConstants.X_OK)
   return binPath
 }
 
-interface CliRunResult {
-  exitCode: number | null
-  signal: NodeJS.Signals | null
-  stdout: string
-  stderr: string
-  timedOut: boolean
-  spawnError?: NodeJS.ErrnoException
-}
-
-function runRustBackupCli(binPath: string, args: string[]): Promise<CliRunResult> {
-  return new Promise((resolve) => {
-    const child = spawn(binPath, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+async function expectCliRejection(binPath: string, inputPath: string, outputPath: string): Promise<void> {
+  let err: (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }) | undefined
+  try {
+    await execFileAsync(binPath, ['roundtrip', inputPath, outputPath], {
+      timeout: CLI_TIMEOUT_MS,
       windowsHide: true,
     })
-
-    const stdoutChunks: Buffer[] = []
-    const stderrChunks: Buffer[] = []
-    let stdoutLen = 0
-    let stderrLen = 0
-    let timedOut = false
-    let settled = false
-
-    const appendCapped = (chunks: Buffer[], currentLen: number, chunk: Buffer): number => {
-      if (currentLen >= MAX_CAPTURE_BYTES) return currentLen
-      const remaining = MAX_CAPTURE_BYTES - currentLen
-      chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk)
-      return currentLen + Math.min(chunk.length, remaining)
-    }
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutLen = appendCapped(stdoutChunks, stdoutLen, chunk)
-    })
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrLen = appendCapped(stderrChunks, stderrLen, chunk)
-    })
-
-    const timer = setTimeout(() => {
-      timedOut = true
-      child.kill('SIGTERM')
-      setTimeout(() => {
-        if (!settled) child.kill('SIGKILL')
-      }, 2_000).unref()
-    }, RUST_CLI_TIMEOUT_MS)
-
-    const finish = (result: CliRunResult) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve(result)
-    }
-
-    child.on('error', (err: NodeJS.ErrnoException) => {
-      finish({
-        exitCode: null,
-        signal: null,
-        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
-        timedOut,
-        spawnError: err,
-      })
-    })
-
-    child.on('close', (exitCode, signal) => {
-      finish({
-        exitCode,
-        signal,
-        stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf-8'),
-        timedOut,
-      })
-    })
-  })
-}
-
-function formatCliFailure(label: string, result: CliRunResult): string {
-  const details = [
-    `exitCode=${String(result.exitCode)}`,
-    `signal=${String(result.signal)}`,
-    `timedOut=${String(result.timedOut)}`,
-  ]
-  if (result.spawnError) {
-    details.push(`spawnError=${result.spawnError.code ?? 'ERR'}: ${result.spawnError.message}`)
+  } catch (e) {
+    err = e as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }
   }
-  if (result.stdout.trim()) details.push(`stdout=${result.stdout.trim()}`)
-  if (result.stderr.trim()) details.push(`stderr=${result.stderr.trim()}`)
-  return `${label} (${details.join(', ')})`
+  expect(err, 'Expected Rust CLI to reject bad input').toBeDefined()
+  expect(err?.killed).toBeFalsy()
+  expect(typeof err?.code === 'number' && err.code !== 0, `Expected non-zero exit code, got ${String(err?.code)}`).toBe(true)
+  await expect(stat(outputPath)).rejects.toMatchObject({ code: 'ENOENT' })
 }
 
-interface NormalizedChatTranscript {
-  chaId: string
-  name: string
-  chats: Array<{
-    name: string
-    messages: Array<{ role: string; data: string }>
-  }>
-}
-
-function extractChatTranscripts(rawDb: Record<string, unknown>): NormalizedChatTranscript[] {
-  const chars = Array.isArray(rawDb.characters) ? rawDb.characters : []
-  return chars
-    .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
-    .map((c) => {
-      const chats = Array.isArray(c.chats) ? c.chats : []
-      return {
-        chaId: String(c.chaId ?? ''),
-        name: String(c.name ?? ''),
-        chats: chats.map((chat: any) => {
-          const msgs = Array.isArray(chat?.message) ? chat.message : []
-          return {
-            name: String(chat?.name ?? ''),
-            messages: msgs.map((m: any) => ({
-              role: String(m?.role ?? ''),
-              data: String(m?.data ?? ''),
-            })),
-          }
-        }),
-      }
-    })
+const projectTranscripts = (raw: Record<string, unknown>) =>
+  (Array.isArray(raw.characters) ? raw.characters : [])
+    .map((c: any) => ({
+      chaId: String(c?.chaId ?? ''),
+      name: String(c?.name ?? ''),
+      chats: (Array.isArray(c?.chats) ? c.chats : []).map((chat: any) => ({
+        name: String(chat?.name ?? ''),
+        messages: (Array.isArray(chat?.message) ? chat.message : []).map((m: any) => ({
+          role: String(m?.role ?? ''),
+          data: String(m?.data ?? ''),
+        })),
+      })),
+    }))
     .sort((a, b) => a.chaId.localeCompare(b.chaId))
-}
 
-const CORE_SETTING_KEYS = [
-  'apiType',
-  'mainPrompt',
-  'jailbreak',
-  'globalNote',
-  'temperature',
-  'maxContext',
-  'maxResponse',
-  'frequencyPenalty',
-  'PresensePenalty',
-  'selectedCharacter',
-  'personas',
-] as const
-
-function extractCoreSettings(rawDb: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const key of CORE_SETTING_KEYS) {
-    out[key] = rawDb[key]
-  }
-  return out
-}
-
-function buildSyntheticParitySeed(): {
-  seed: Buffer
-  binaryAssetName: string
-  binaryAssetSha256: string
-} {
-  const baseSeed = createSeedBackup({
-    characterCount: 2,
-    chatsPerCharacter: 2,
-    messagesPerChat: 4,
-    includeAssets: true,
-  })
-
-  // Synthetic non-UTF8 binary payload covering PNG magic, NUL bytes, and full 0x00..0xff range.
-  const binaryPayload = Buffer.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    0x00, 0x01, 0x02, 0x7f, 0x80, 0xfe, 0xff,
-    ...Array.from({ length: 256 }, (_, i) => i),
-  ])
-  const binaryAssetName = Buffer.from('synthetic-binary-asset.png').toString('hex')
-
-  return {
-    seed: Buffer.concat([
-      baseSeed,
-      encodeBackup([{ name: binaryAssetName, data: binaryPayload }]),
-    ]),
-    binaryAssetName,
-    binaryAssetSha256: sha256Hex(binaryPayload),
-  }
-}
+const projectSettings = (raw: Record<string, unknown>) =>
+  Object.fromEntries(CORE_SETTINGS.map(k => [k, raw[k]]))
 
 describe.skipIf(!hasRustBinEnv)('Node -> Rust -> Node backup parity gate', () => {
   test('roundtrips synthetic chats, settings, and binary assets losslessly between two isolated Node servers', async () => {
-    const rustBinPath = await resolveRustBackupBin()
+    const rustBin = await resolveRustBin()
 
-    // 1. Spawn Node A in complete isolation (loopback-confined, no update check or tunnel).
+    // Synthetic seed with chats, settings, default assets, plus a non-UTF8 0x00..0xff binary blob.
+    const binaryPayload = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x7f, 0x80, 0xfe, 0xff,
+      ...Array.from({ length: 256 }, (_, i) => i),
+    ])
+    const binaryAssetName = Buffer.from('synthetic-binary-asset.png').toString('hex')
+    const binaryAssetHash = createHash('sha256').update(binaryPayload).digest('hex')
+    const seed = Buffer.concat([
+      createSeedBackup({ characterCount: 2, chatsPerCharacter: 2, messagesPerChat: 4, includeAssets: true }),
+      encodeBackup([{ name: binaryAssetName, data: binaryPayload }]),
+    ])
+
+    // 1. Node A imports synthetic seed and exports actual .bin.
     const srvA = await spawnConfinedServer()
     const clientA = await createClient(srvA.port, srvA.password)
-
-    const { seed, binaryAssetName, binaryAssetSha256 } = buildSyntheticParitySeed()
-    const seedAssets = fingerprintAssets(seed)
-    expect(seedAssets.length).toBe(3)
-
-    const importA = await clientA.importBackup(seed)
-    expect(importA.ok).toBe(true)
-    expect(importA.error).toBeUndefined()
+    expect((await clientA.importBackup(seed)).ok).toBe(true)
 
     const exportA = await clientA.exportBackup()
     expect(exportA.byteLength).toBeGreaterThan(0)
-
-    const exportAEntries = decodeBackup(exportA)
-    const exportANorm = normalizeBackup(exportA)
-    const exportAAssets = fingerprintAssets(exportA)
-    expect(exportAAssets).toEqual(seedAssets)
-    expect(exportAAssets).toContainEqual({ name: binaryAssetName, hash: binaryAssetSha256 })
-    expect(extractCoreSettings(exportANorm.raw)).toMatchObject({
+    const normA = normalizeBackup(exportA)
+    const assetsA = fingerprintAssets(exportA)
+    expect(assetsA).toEqual(fingerprintAssets(seed))
+    expect(assetsA).toContainEqual({ name: binaryAssetName, hash: binaryAssetHash })
+    expect(projectSettings(normA.raw)).toMatchObject({
       apiType: 'openai',
       temperature: 80,
       maxContext: 4000,
@@ -333,63 +143,23 @@ describe.skipIf(!hasRustBinEnv)('Node -> Rust -> Node backup parity gate', () =>
       PresensePenalty: 70,
     })
 
-    // 2. Write Node A's actual .bin export and invoke externally built Rust CLI:
-    //    `<POCKETRISU_RUST_BACKUP_BIN> roundtrip INPUT OUTPUT`
+    // 2. External Rust CLI roundtrip: `roundtrip INPUT OUTPUT`.
     const workDir = await createWorkDir()
     const inputPath = path.join(workDir, 'node-a-export.bin')
     const outputPath = path.join(workDir, 'rust-roundtrip.bin')
     await writeFile(inputPath, exportA)
 
-    const inputSha256Before = sha256Hex(exportA)
-    const inputBytesBefore = exportA.byteLength
+    await execFileAsync(rustBin, ['roundtrip', inputPath, outputPath], {
+      timeout: CLI_TIMEOUT_MS,
+      windowsHide: true,
+    })
 
-    const cliResult = await runRustBackupCli(rustBinPath, ['roundtrip', inputPath, outputPath])
-    expect(
-      cliResult.spawnError === undefined && !cliResult.timedOut && cliResult.exitCode === 0,
-      formatCliFailure('Rust CLI `roundtrip INPUT OUTPUT` failed', cliResult),
-    ).toBe(true)
-
-    // 3. Assert INPUT file was left completely unchanged on disk.
-    const inputAfter = await readFile(inputPath)
-    expect(inputAfter.byteLength).toBe(inputBytesBefore)
-    expect(sha256Hex(inputAfter)).toBe(inputSha256Before)
-    expect(inputAfter.equals(exportA)).toBe(true)
-
-    // 4. Assert OUTPUT file exists and satisfies the lossless archive contract.
-    const outputStat = await stat(outputPath)
-    expect(outputStat.isFile()).toBe(true)
-    expect(outputStat.size).toBeGreaterThan(0)
-
+    // Input must remain untouched and Rust output must be an exact lossless archive match.
+    expect((await readFile(inputPath)).equals(exportA)).toBe(true)
     const rustOutput = await readFile(outputPath)
-    expect(rustOutput.byteLength).toBeGreaterThan(0)
+    expect(rustOutput.equals(exportA)).toBe(true)
 
-    const rustEntries = decodeBackup(rustOutput)
-    // Canonical .bin framing with no trailing garbage bytes.
-    expect(encodeBackup(rustEntries).equals(rustOutput)).toBe(true)
-
-    // Entry name set must be lossless with no drops, additions, or duplicates.
-    const exportAEntryNames = exportAEntries.map(e => e.name)
-    const rustEntryNames = rustEntries.map(e => e.name)
-    expect(new Set(rustEntryNames).size).toBe(rustEntryNames.length)
-    expect([...rustEntryNames].sort()).toEqual([...exportAEntryNames].sort())
-    expect(rustEntryNames).toContain('database.risudat')
-
-    // Non-database entries (binary assets) must match SHA-256 byte-for-byte.
-    const rustAssets = fingerprintAssets(rustOutput)
-    expect(rustAssets).toEqual(exportAAssets)
-
-    // Database payload in Rust output must decode losslessly.
-    const rustNorm = normalizeBackup(rustOutput)
-    expect(rustNorm.normalized.characterCount).toBe(exportANorm.normalized.characterCount)
-    expect(rustNorm.normalized.characters).toEqual(exportANorm.normalized.characters)
-    expect(rustNorm.normalized.personaCount).toBe(exportANorm.normalized.personaCount)
-    for (const key of exportANorm.normalized.settingKeys) {
-      expect(rustNorm.normalized.settingKeys).toContain(key)
-    }
-    expect(extractChatTranscripts(rustNorm.raw)).toEqual(extractChatTranscripts(exportANorm.raw))
-    expect(extractCoreSettings(rustNorm.raw)).toEqual(extractCoreSettings(exportANorm.raw))
-
-    // 5. Spawn a second isolated throwaway Node B, import Rust output, re-export, and verify parity.
+    // 3. Isolated Node B imports Rust output, re-exports, and verifies full parity.
     const srvB = await spawnConfinedServer()
     expect(srvB.port).not.toBe(srvA.port)
     expect(srvB.cwd).not.toBe(srvA.cwd)
@@ -397,59 +167,40 @@ describe.skipIf(!hasRustBinEnv)('Node -> Rust -> Node backup parity gate', () =>
 
     const importB = await clientB.importBackup(rustOutput)
     expect(importB.ok).toBe(true)
-    expect(importB.error).toBeUndefined()
     expect(importB.coldStorageFailed ?? 0).toBe(0)
 
     const exportB = await clientB.exportBackup()
-    expect(exportB.byteLength).toBeGreaterThan(0)
-
-    const exportBNorm = normalizeBackup(exportB)
-    const exportBAssets = fingerprintAssets(exportB)
-
-    // Normalized DB, full chat transcripts, and core settings parity.
-    expect(exportBNorm.normalized.characterCount).toBe(exportANorm.normalized.characterCount)
-    expect(exportBNorm.normalized.characters).toEqual(exportANorm.normalized.characters)
-    expect(exportBNorm.normalized.personaCount).toBe(exportANorm.normalized.personaCount)
-    for (const key of exportANorm.normalized.settingKeys) {
-      expect(exportBNorm.normalized.settingKeys).toContain(key)
+    const normB = normalizeBackup(exportB)
+    expect(normB.normalized.characterCount).toBe(normA.normalized.characterCount)
+    expect(normB.normalized.characters).toEqual(normA.normalized.characters)
+    expect(normB.normalized.personaCount).toBe(normA.normalized.personaCount)
+    for (const key of normA.normalized.settingKeys) {
+      expect(normB.normalized.settingKeys).toContain(key)
     }
-    expect(extractChatTranscripts(exportBNorm.raw)).toEqual(extractChatTranscripts(exportANorm.raw))
-    expect(extractCoreSettings(exportBNorm.raw)).toEqual(extractCoreSettings(exportANorm.raw))
-
-    // Exact asset SHA-256 hashes on Node B re-export.
-    expect(exportBAssets).toEqual(exportAAssets)
-    expect(exportBAssets).toContainEqual({ name: binaryAssetName, hash: binaryAssetSha256 })
+    expect(projectTranscripts(normB.raw)).toEqual(projectTranscripts(normA.raw))
+    expect(projectSettings(normB.raw)).toEqual(projectSettings(normA.raw))
+    expect(fingerprintAssets(exportB)).toEqual(assetsA)
   })
 
-  test('fails cleanly when Rust CLI receives a missing input path (never falls back to a mock)', async () => {
-    const rustBinPath = await resolveRustBackupBin()
+  test('rejects missing input with non-zero exit and writes no output', async () => {
+    const rustBin = await resolveRustBin()
     const workDir = await createWorkDir()
-    const missingInput = path.join(workDir, 'does-not-exist.bin')
-    const outputPath = path.join(workDir, 'should-not-succeed.bin')
-
-    const result = await runRustBackupCli(rustBinPath, ['roundtrip', missingInput, outputPath])
-    expect(result.spawnError, formatCliFailure('Failed to spawn Rust CLI', result)).toBeUndefined()
-    expect(result.timedOut, formatCliFailure('Rust CLI timed out', result)).toBe(false)
-    expect(result.exitCode).not.toBe(0)
-    expect(result.exitCode).not.toBeNull()
+    await expectCliRejection(
+      rustBin,
+      path.join(workDir, 'missing.bin'),
+      path.join(workDir, 'missing-out.bin'),
+    )
   })
 
-  test('fails cleanly when Rust CLI receives a truncated .bin archive', async () => {
-    const rustBinPath = await resolveRustBackupBin()
+  test('rejects truncated archive with non-zero exit, no output, and input untouched', async () => {
+    const rustBin = await resolveRustBin()
     const workDir = await createWorkDir()
-    const truncatedInput = path.join(workDir, 'truncated.bin')
+    const inputPath = path.join(workDir, 'truncated.bin')
     const outputPath = path.join(workDir, 'truncated-out.bin')
-    const truncatedBytes = Buffer.from([0x05, 0x00, 0x00])
-    await writeFile(truncatedInput, truncatedBytes)
+    const truncated = Buffer.from([0x05, 0x00, 0x00])
+    await writeFile(inputPath, truncated)
 
-    const result = await runRustBackupCli(rustBinPath, ['roundtrip', truncatedInput, outputPath])
-    expect(result.spawnError, formatCliFailure('Failed to spawn Rust CLI', result)).toBeUndefined()
-    expect(result.timedOut, formatCliFailure('Rust CLI timed out', result)).toBe(false)
-    expect(result.exitCode).not.toBe(0)
-    expect(result.exitCode).not.toBeNull()
-
-    // Truncated input itself must also remain untouched.
-    const afterBytes = await readFile(truncatedInput)
-    expect(afterBytes.equals(truncatedBytes)).toBe(true)
+    await expectCliRejection(rustBin, inputPath, outputPath)
+    expect((await readFile(inputPath)).equals(truncated)).toBe(true)
   })
 })
