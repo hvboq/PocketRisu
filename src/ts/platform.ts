@@ -10,12 +10,13 @@ type BrowserNavigator = Navigator & {
     standalone?: boolean
 }
 
-export type RisuEnvironmentLabel = "node" | "node(dev)"
+export type RisuEnvironmentLabel = "node" | "node(dev)" | "tauri" | "tauri(dev)"
 
 const browserNavigator = navigator as BrowserNavigator
 
 export const isNodeServer: boolean = !!(globalThis as typeof globalThis & { __NODE__?: boolean }).__NODE__
 export const supportsPatchSync: boolean = !!(globalThis as typeof globalThis & { __PATCH_SYNC__?: boolean }).__PATCH_SYNC__
+export const isTauriDesktop: boolean = !!(globalThis as typeof globalThis & { __POCKETRISU_DESKTOP__?: boolean }).__POCKETRISU_DESKTOP__
 export const isMobile: boolean = /Android|iPhone|iPad|iPod|webOS/i.test(browserNavigator.userAgent);
 
 export const isFirefox: boolean = browserNavigator.userAgent.includes("Firefox")
@@ -113,6 +114,9 @@ async function getBrowserHighEntropyOSVersion(): Promise<string | null> {
 }
 
 export function getRisuEnvironmentLabel(): RisuEnvironmentLabel {
+    if (isTauriDesktop) {
+        return import.meta.env.DEV ? "tauri(dev)" : "tauri"
+    }
     return import.meta.env.DEV ? "node(dev)" : "node"
 }
 
