@@ -1,7 +1,7 @@
 use crate::config::{
     backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
     remove_saved_config, resolve_backend_config, save_config, validate_and_normalize_backend_url,
-    ConfigSource, STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
+    ConfigSource, ENV_BRIDGE_PORT, STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
 use crate::probe::{build_probe_client, probe_backend, ProbeOutcome};
 use crate::setup_page::render_setup_page;
@@ -14,11 +14,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::future::Future;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -206,7 +204,6 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         &core,
         &resolved.backend_url,
         resolved.source,
-        false,
     )
     .await?;
 
@@ -216,6 +213,18 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         desktop_token,
         core,
     })
+}
+
+fn desktop_router(state: ListenerState) -> Router {
+    Router::new()
+        .route("/__desktop/setup", get(handle_setup_page))
+        .route("/__desktop/api/status", get(handle_desktop_status))
+        .route("/__desktop/api/probe", post(handle_desktop_probe))
+        .route("/__desktop/api/config", post(handle_desktop_config))
+        .route("/__desktop/api/reset", post(handle_desktop_reset))
+        .fallback(handle_fallback)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state)
 }
 
 async fn bind_stable_loopback_port(
@@ -229,122 +238,146 @@ async fn bind_stable_loopback_port(
         });
     }
 
-    let persisted_port = load_saved_config(config_dir)
-        .and_then(|cfg| cfg.backend_ports.get(normalized_backend_url).copied());
+    let saved_ports = load_saved_config(config_dir)
+        .map(|cfg| cfg.backend_ports)
+        .unwrap_or_default();
 
-    if let Some(port) = persisted_port {
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            return Ok(listener);
-        }
+    // If this backend already has a persisted origin port, bind that exact port.
+    // Never silently replace an occupied persisted port, because switching origins would
+    // silently orphan the backend's WebView localStorage/IndexedDB state.
+    if let Some(&persisted_port) = saved_ports.get(normalized_backend_url) {
+        return TcpListener::bind(("127.0.0.1", persisted_port))
+            .await
+            .map_err(|err| {
+                format!(
+                    "Saved desktop origin port 127.0.0.1:{persisted_port} for backend \
+                     '{normalized_backend_url}' is already in use ({err}). Close the process \
+                     using that port (or another PocketRisu Desktop instance), or override with \
+                     {ENV_BRIDGE_PORT}."
+                )
+            });
     }
 
+    // Reserve every port already owned by any other backend URL so two backends that hash
+    // to the same preferred port can never share one WebView origin across separate launches.
+    let reserved_ports: HashSet<u16> = saved_ports
+        .iter()
+        .filter(|(url, _)| url.as_str() != normalized_backend_url)
+        .map(|(_, &port)| port)
+        .collect();
+
     let base_port = deterministic_port_for_backend(normalized_backend_url);
-    for step in 0u16..64 {
+    let mut bind_attempts = 0usize;
+    for step in 0..STABLE_ORIGIN_PORT_SPAN {
         let offset = ((base_port - STABLE_ORIGIN_PORT_BASE) + step) % STABLE_ORIGIN_PORT_SPAN;
         let candidate = STABLE_ORIGIN_PORT_BASE + offset;
+        if reserved_ports.contains(&candidate) {
+            continue;
+        }
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)).await {
             return Ok(listener);
         }
+        bind_attempts += 1;
+        if bind_attempts >= 256 {
+            break;
+        }
     }
 
-    TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|err| format!("Failed to bind local desktop bridge on 127.0.0.1:0: {err}"))
+    for _ in 0..32 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|err| format!("Failed to bind local desktop bridge on 127.0.0.1:0: {err}"))?;
+        if let Ok(addr) = listener.local_addr() {
+            if !reserved_ports.contains(&addr.port()) {
+                return Ok(listener);
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to allocate a distinct loopback origin port for backend '{normalized_backend_url}'."
+    ))
 }
 
-fn ensure_listener_for_backend<'a>(
-    core: &'a Arc<SharedBridgeCore>,
-    backend_url: &'a str,
+async fn ensure_listener_for_backend(
+    core: &Arc<SharedBridgeCore>,
+    backend_url: &str,
     source: ConfigSource,
-    persist_port: bool,
-) -> Pin<Box<dyn Future<Output = Result<(SocketAddr, String), String>> + Send + 'a>> {
-    Box::pin(async move {
-        let normalized = validate_and_normalize_backend_url(backend_url)?;
-        let listener_key = if core.fixed_port.is_some() {
-            "__fixed__".to_string()
+) -> Result<(SocketAddr, String), String> {
+    let normalized = validate_and_normalize_backend_url(backend_url)?;
+    let listener_key = if core.fixed_port.is_some() {
+        "__fixed__".to_string()
+    } else {
+        normalized.clone()
+    };
+
+    let (addr, origin) = {
+        let mut listeners = core.listeners.lock().await;
+        if let Some(existing) = listeners.get(&listener_key) {
+            (existing.addr, existing.origin.clone())
         } else {
-            normalized.clone()
-        };
+            let tcp = bind_stable_loopback_port(&core.config_dir, &normalized, core.fixed_port)
+                .await?;
+            let addr = tcp
+                .local_addr()
+                .map_err(|err| format!("Failed to inspect local bridge address: {err}"))?;
+            let origin = format!("http://127.0.0.1:{}", addr.port());
 
-        let (addr, origin) = {
-            let mut listeners = core.listeners.lock().await;
-            if let Some(existing) = listeners.get(&listener_key) {
-                (existing.addr, existing.origin.clone())
-            } else {
-                let tcp =
-                    bind_stable_loopback_port(&core.config_dir, &normalized, core.fixed_port)
-                        .await?;
-                let addr = tcp
-                    .local_addr()
-                    .map_err(|err| format!("Failed to inspect local bridge address: {err}"))?;
-                let origin = format!("http://127.0.0.1:{}", addr.port());
-
-                let target = if core.fixed_port.is_some() {
-                    ListenerTarget::DynamicActive
-                } else {
-                    ListenerTarget::Pinned {
-                        backend_url: normalized.clone(),
-                        cookie_prefix: backend_cookie_prefix(&normalized),
-                    }
-                };
-
-                let state = ListenerState {
-                    core: Arc::clone(core),
-                    listen_port: addr.port(),
-                    target,
-                };
-
-                let app = Router::new()
-                    .route("/__desktop/setup", get(handle_setup_page))
-                    .route("/__desktop/api/status", get(handle_desktop_status))
-                    .route("/__desktop/api/probe", post(handle_desktop_probe))
-                    .route("/__desktop/api/config", post(handle_desktop_config))
-                    .route("/__desktop/api/reset", post(handle_desktop_reset))
-                    .fallback(handle_fallback)
-                    .layer(axum::extract::DefaultBodyLimit::disable())
-                    .with_state(state);
-
-                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-                tokio::spawn(async move {
-                    let server = axum::serve(tcp, app).with_graceful_shutdown(async {
-                        let _ = shutdown_rx.await;
-                    });
-                    if let Err(err) = server.await {
-                        eprintln!("[PocketRisu Desktop] Bridge server error: {err}");
-                    }
-                });
-
-                listeners.insert(
-                    listener_key,
-                    ManagedListener {
-                        addr,
-                        origin: origin.clone(),
-                        shutdown_tx: Some(shutdown_tx),
-                    },
-                );
-                (addr, origin)
+            if core.fixed_port.is_none() {
+                persist_backend_port(&core.config_dir, &normalized, addr.port())?;
             }
-        };
 
-        if core.fixed_port.is_none()
-            && (persist_port || load_saved_config(&core.config_dir).is_some())
-        {
-            let _ = persist_backend_port(&core.config_dir, &normalized, addr.port());
+            let target = if core.fixed_port.is_some() {
+                ListenerTarget::DynamicActive
+            } else {
+                ListenerTarget::Pinned {
+                    backend_url: normalized.clone(),
+                    cookie_prefix: backend_cookie_prefix(&normalized),
+                }
+            };
+
+            let state = ListenerState {
+                core: Arc::clone(core),
+                listen_port: addr.port(),
+                target,
+            };
+
+            let app = desktop_router(state);
+
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let server = axum::serve(tcp, app).with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                });
+                if let Err(err) = server.await {
+                    eprintln!("[PocketRisu Desktop] Bridge server error: {err}");
+                }
+            });
+
+            listeners.insert(
+                listener_key,
+                ManagedListener {
+                    addr,
+                    origin: origin.clone(),
+                    shutdown_tx: Some(shutdown_tx),
+                },
+            );
+            (addr, origin)
         }
+    };
 
-        if let Ok(mut active) = core.active.write() {
-            active.backend_url = normalized;
-            active.source = source;
-            active.origin = origin.clone();
-            active.port = addr.port();
-        }
+    if let Ok(mut active) = core.active.write() {
+        active.backend_url = normalized;
+        active.source = source;
+        active.origin = origin.clone();
+        active.port = addr.port();
+    }
 
-        if let Some(ref addr_file) = core.addr_file {
-            let _ = std::fs::write(addr_file, format!("{origin}\n"));
-        }
+    if let Some(ref addr_file) = core.addr_file {
+        let _ = std::fs::write(addr_file, format!("{origin}\n"));
+    }
 
-        Ok((addr, origin))
-    })
+    Ok((addr, origin))
 }
 
 impl ListenerState {
@@ -620,26 +653,30 @@ async fn handle_desktop_config(
         return resp;
     }
 
-    let saved = match save_config(&state.core.config_dir, &payload.backend_url) {
-        Ok(cfg) => cfg,
+    let normalized = match validate_and_normalize_backend_url(&payload.backend_url) {
+        Ok(url) => url,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
     let (_addr, target_origin) = match ensure_listener_for_backend(
         &state.core,
-        &saved.backend_url,
+        &normalized,
         ConfigSource::Saved,
-        true,
     )
     .await
     {
         Ok(pair) => pair,
+        Err(err) => return json_error(StatusCode::CONFLICT, err),
+    };
+
+    let saved_url = match save_config(&state.core.config_dir, &normalized) {
+        Ok(url) => url,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let probe = probe_backend(&state.core.probe_client, &saved.backend_url).await;
+    let probe = probe_backend(&state.core.probe_client, &saved_url).await;
     Json(DesktopStatusResponse {
-        backend_url: saved.backend_url,
+        backend_url: saved_url,
         source: ConfigSource::Saved,
         app_version: state.core.app_version.clone(),
         target_origin,
@@ -669,12 +706,11 @@ async fn handle_desktop_reset(
         &state.core,
         &resolved.backend_url,
         resolved.source,
-        false,
     )
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => return json_error(StatusCode::CONFLICT, err),
     };
 
     let probe = probe_backend(&state.core.probe_client, &resolved.backend_url).await;

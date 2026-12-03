@@ -6,7 +6,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use pocketrisu_desktop_lib::bridge::{start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER};
-use pocketrisu_desktop_lib::config::backend_cookie_prefix;
+use pocketrisu_desktop_lib::config::{
+    backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
@@ -578,4 +580,105 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
         .await
         .unwrap();
     assert_eq!(echo_a["cookie"], "risu-session=session-token-A");
+}
+
+#[tokio::test]
+async fn skips_ports_reserved_by_other_backends_on_preferred_port_collision() {
+    let backend_a_url = "http://127.0.0.1:16101".to_string();
+    let backend_b_url = "http://127.0.0.1:16102".to_string();
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    // Deliberately pre-assign Backend B's preferred deterministic port to Backend A
+    // (simulating a hash collision across separate launches where port is currently free).
+    let preferred_b = deterministic_port_for_backend(&backend_b_url);
+    persist_backend_port(config_dir.path(), &backend_a_url, preferred_b).unwrap();
+
+    // Launch for Backend B MUST skip preferred_b even though preferred_b is not bound!
+    let mut bridge_b = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_b_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let port_b = bridge_b.addr.port();
+    assert_ne!(
+        port_b, preferred_b,
+        "Backend B must skip port already persisted for Backend A"
+    );
+
+    let saved = load_saved_config(config_dir.path()).unwrap();
+    assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(preferred_b));
+    assert_eq!(saved.backend_ports.get(&backend_b_url).copied(), Some(port_b));
+
+    bridge_b.shutdown();
+    drop(bridge_b);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Subsequent launch for Backend B MUST keep its own distinct persisted port_b
+    let bridge_b_relaunch = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_b_url),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(bridge_b_relaunch.addr.port(), port_b);
+}
+
+#[tokio::test]
+async fn rejects_occupied_persisted_port_without_silently_replacing_saved_origin() {
+    let backend_a_url = "http://127.0.0.1:16103".to_string();
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let mut bridge_first = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_a_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+    let saved_port = bridge_first.addr.port();
+    bridge_first.shutdown();
+    drop(bridge_first);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Occupy the saved port with an unrelated listener
+    let blocker = TcpListener::bind(("127.0.0.1", saved_port)).await.unwrap();
+
+    let err = match start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_a_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    {
+        Ok(_) => panic!("Expected error when persisted origin port is occupied"),
+        Err(e) => e,
+    };
+
+    assert!(err.contains("already in use"), "Unexpected error: {err}");
+    assert!(err.contains(&saved_port.to_string()), "Error should cite saved port: {err}");
+
+    // Verify saved port mapping was NOT silently replaced
+    let saved = load_saved_config(config_dir.path()).unwrap();
+    assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(saved_port));
+
+    drop(blocker);
 }

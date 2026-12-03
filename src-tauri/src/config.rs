@@ -17,10 +17,11 @@ const CONFIG_FILENAME: &str = "backend.json";
 pub const STABLE_ORIGIN_PORT_BASE: u16 = 31_000;
 pub const STABLE_ORIGIN_PORT_SPAN: u16 = 16_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendConfig {
-    pub backend_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub backend_ports: BTreeMap<String, u16>,
 }
@@ -120,7 +121,10 @@ pub fn load_saved_config(config_dir: &Path) -> Option<BackendConfig> {
     let path = config_file_path(config_dir);
     let raw = fs::read_to_string(path).ok()?;
     let parsed: BackendConfig = serde_json::from_str(&raw).ok()?;
-    let normalized = validate_and_normalize_backend_url(&parsed.backend_url).ok()?;
+    let backend_url = parsed
+        .backend_url
+        .as_deref()
+        .and_then(|u| validate_and_normalize_backend_url(u).ok());
     let mut normalized_ports = BTreeMap::new();
     for (url_key, port) in parsed.backend_ports {
         if port >= 1024 {
@@ -129,8 +133,11 @@ pub fn load_saved_config(config_dir: &Path) -> Option<BackendConfig> {
             }
         }
     }
+    if backend_url.is_none() && normalized_ports.is_empty() {
+        return None;
+    }
     Some(BackendConfig {
-        backend_url: normalized,
+        backend_url,
         backend_ports: normalized_ports,
     })
 }
@@ -155,31 +162,40 @@ fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), Strin
     })
 }
 
-pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<BackendConfig, String> {
+pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<String, String> {
     let normalized = validate_and_normalize_backend_url(backend_url)?;
     let existing_ports = load_saved_config(config_dir)
         .map(|c| c.backend_ports)
         .unwrap_or_default();
 
     let cfg = BackendConfig {
-        backend_url: normalized,
+        backend_url: Some(normalized.clone()),
         backend_ports: existing_ports,
     };
     write_config_file(config_dir, &cfg)?;
-    Ok(cfg)
+    Ok(normalized)
 }
 
 /// Persists a backend's stable loopback port without altering the saved active `backend_url`.
+/// Refuses to assign a port already persisted for a different backend URL.
 pub fn persist_backend_port(
     config_dir: &Path,
     backend_url: &str,
     port: u16,
 ) -> Result<(), String> {
     let normalized = validate_and_normalize_backend_url(backend_url)?;
-    let mut cfg = load_saved_config(config_dir).unwrap_or_else(|| BackendConfig {
-        backend_url: DEFAULT_BACKEND_URL.to_string(),
-        backend_ports: BTreeMap::new(),
-    });
+    let mut cfg = load_saved_config(config_dir).unwrap_or_default();
+
+    if let Some((owner, _)) = cfg
+        .backend_ports
+        .iter()
+        .find(|(k, &p)| p == port && *k != &normalized)
+    {
+        return Err(format!(
+            "Loopback port {port} is already reserved by backend '{owner}'."
+        ));
+    }
+
     if cfg.backend_ports.get(&normalized).copied() == Some(port) {
         return Ok(());
     }
@@ -187,17 +203,25 @@ pub fn persist_backend_port(
     write_config_file(config_dir, &cfg)
 }
 
+/// Clears the saved default backend URL while preserving `backend_ports` so previously assigned
+/// WebView origins remain reserved and distinct across backends.
 pub fn remove_saved_config(config_dir: &Path) -> Result<(), String> {
     let path = config_file_path(config_dir);
-    if path.exists() {
-        fs::remove_file(&path).map_err(|err| {
-            format!(
-                "Failed to remove backend config '{}': {err}",
-                path.display()
-            )
-        })?;
+    if !path.exists() {
+        return Ok(());
     }
-    Ok(())
+    if let Some(mut cfg) = load_saved_config(config_dir) {
+        cfg.backend_url = None;
+        if !cfg.backend_ports.is_empty() {
+            return write_config_file(config_dir, &cfg);
+        }
+    }
+    fs::remove_file(&path).map_err(|err| {
+        format!(
+            "Failed to remove backend config '{}': {err}",
+            path.display()
+        )
+    })
 }
 
 pub fn resolve_backend_config(
@@ -205,7 +229,7 @@ pub fn resolve_backend_config(
     env_override_raw: Option<&str>,
 ) -> ResolvedBackendConfig {
     let saved = load_saved_config(config_dir);
-    let saved_url = saved.as_ref().map(|c| c.backend_url.clone());
+    let saved_url = saved.as_ref().and_then(|c| c.backend_url.clone());
     let backend_ports = saved.map(|c| c.backend_ports).unwrap_or_default();
     let env_override =
         env_override_raw.and_then(|raw| validate_and_normalize_backend_url(raw).ok());
@@ -286,15 +310,28 @@ mod tests {
     }
 
     #[test]
-    fn resolves_env_saved_default_precedence_and_preserves_port_map() {
+    fn resolves_env_saved_default_precedence_and_preserves_distinct_port_map() {
         let dir = tempfile::tempdir().unwrap();
 
         let default_res = resolve_backend_config(dir.path(), None);
         assert_eq!(default_res.source, ConfigSource::Default);
         assert_eq!(default_res.backend_url, DEFAULT_BACKEND_URL);
 
-        save_config(dir.path(), "http://127.0.0.1:6123/").unwrap();
+        // Persisting a port before any saved backend_url must keep ConfigSource::Default
         persist_backend_port(dir.path(), "http://127.0.0.1:6123", 35123).unwrap();
+        let still_default = resolve_backend_config(dir.path(), None);
+        assert_eq!(still_default.source, ConfigSource::Default);
+        assert_eq!(
+            still_default
+                .backend_ports
+                .get("http://127.0.0.1:6123")
+                .copied(),
+            Some(35123)
+        );
+
+        // Persisting the same port for a different backend must be rejected
+        assert!(persist_backend_port(dir.path(), "http://127.0.0.1:6124", 35123).is_err());
+
         save_config(dir.path(), "http://127.0.0.1:6124/").unwrap();
         persist_backend_port(dir.path(), "http://127.0.0.1:6124", 35124).unwrap();
 
@@ -315,8 +352,16 @@ mod tests {
         assert_eq!(env_res.backend_url, "http://127.0.0.1:6999");
         assert_eq!(env_res.saved_url.as_deref(), Some("http://127.0.0.1:6124"));
 
+        // Reset clears saved backend_url while preserving backend_ports reservations
         remove_saved_config(dir.path()).unwrap();
         let after_reset = resolve_backend_config(dir.path(), None);
         assert_eq!(after_reset.source, ConfigSource::Default);
+        assert_eq!(
+            after_reset
+                .backend_ports
+                .get("http://127.0.0.1:6123")
+                .copied(),
+            Some(35123)
+        );
     }
 }
