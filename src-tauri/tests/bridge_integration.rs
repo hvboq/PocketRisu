@@ -6,6 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use pocketrisu_desktop_lib::bridge::{start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER};
+use pocketrisu_desktop_lib::config::backend_cookie_prefix;
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
@@ -22,8 +23,8 @@ async fn spawn_mock_server(router: Router) -> SocketAddr {
     addr
 }
 
-fn build_mock_pocketrisu_backend() -> Router {
-    let valid_session = Arc::new("mock-session-cookie-value".to_string());
+fn build_mock_pocketrisu_backend(session_value: &str) -> Router {
+    let valid_session = Arc::new(session_value.to_string());
     let session_for_post = Arc::clone(&valid_session);
     let session_for_asset = Arc::clone(&valid_session);
 
@@ -31,6 +32,25 @@ fn build_mock_pocketrisu_backend() -> Router {
         .route(
             "/api/test_auth",
             get(|| async { Json(json!({ "status": "incorrect" })) }),
+        )
+        .route(
+            "/api/asset-manifests/stats",
+            get(|| async { Json(json!({ "total": 0 })) }),
+        )
+        .route(
+            "/api/risu-account/config",
+            get(|| async { Json(json!({ "enabled": true })) }),
+        )
+        .route(
+            "/api/echo-cookie",
+            get(|headers: HeaderMap| async move {
+                let cookie = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                Json(json!({ "cookie": cookie }))
+            }),
         )
         .route(
             "/api/session",
@@ -42,7 +62,10 @@ fn build_mock_pocketrisu_backend() -> Router {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if auth != "valid-jwt" {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid Signature" })))
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "Invalid Signature" })),
+                        )
                             .into_response();
                     }
                     let cookie = format!(
@@ -144,6 +167,15 @@ fn create_temp_dist() -> tempfile::TempDir {
     dir
 }
 
+fn extract_cookie_pair(set_cookie: &str) -> String {
+    set_cookie
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 #[tokio::test]
 async fn detects_limited_rust_backend_and_redirects_to_setup() {
     let rust_proto_addr = spawn_mock_server(build_mock_limited_rust_server()).await;
@@ -151,11 +183,12 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
     let dist_dir = create_temp_dist();
 
     let bridge = start_bridge(BridgeOptions {
-        bind_port: 0,
+        fixed_port: None,
         config_dir: config_dir.path().to_path_buf(),
         env_backend_url: Some(format!("http://{rust_proto_addr}")),
         asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
-        app_version: "1.10.0-test".to_string(),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
     })
     .await
     .unwrap();
@@ -188,7 +221,8 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
 
 #[tokio::test]
 async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_and_ws() {
-    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend()).await;
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("mock-session-cookie-value")).await;
+    let backend_url = format!("http://{backend_addr}");
     let config_dir = tempfile::tempdir().unwrap();
     let dist_dir = create_temp_dist();
 
@@ -198,11 +232,12 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     drop(dead_listener);
 
     let bridge = start_bridge(BridgeOptions {
-        bind_port: 0,
+        fixed_port: None,
         config_dir: config_dir.path().to_path_buf(),
         env_backend_url: Some(format!("http://127.0.0.1:{dead_port}")),
         asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
-        app_version: "1.10.0-test".to_string(),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
     })
     .await
     .unwrap();
@@ -230,7 +265,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     // 3. Desktop config mutation rejects missing token and cross-origin requests
     let no_token = client
         .post(format!("{}/__desktop/api/config", bridge.base_url))
-        .json(&json!({ "backendUrl": format!("http://{backend_addr}") }))
+        .json(&json!({ "backendUrl": &backend_url }))
         .send()
         .await
         .unwrap();
@@ -240,18 +275,18 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .post(format!("{}/__desktop/api/config", bridge.base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
         .header(header::ORIGIN, "https://evil.example")
-        .json(&json!({ "backendUrl": format!("http://{backend_addr}") }))
+        .json(&json!({ "backendUrl": &backend_url }))
         .send()
         .await
         .unwrap();
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
 
-    // 4. Valid config update persists backend.json and switches live bridge target
+    // 4. Valid config update persists backend.json and returns backend's dedicated stable origin
     let saved_resp = client
         .post(format!("{}/__desktop/api/config", bridge.base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
         .header(header::ORIGIN, &bridge.base_url)
-        .json(&json!({ "backendUrl": format!("http://{backend_addr}") }))
+        .json(&json!({ "backendUrl": &backend_url }))
         .send()
         .await
         .unwrap();
@@ -261,8 +296,12 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     assert_eq!(saved_json["probe"]["authStatus"], "incorrect");
     assert!(config_dir.path().join("backend.json").is_file());
 
-    // 5. GET / now serves packaged index.html with injected Node/PatchSync/Desktop globals
-    let index_resp = client.get(format!("{}/", bridge.base_url)).send().await.unwrap();
+    let target_origin = saved_json["targetOrigin"].as_str().unwrap().to_string();
+    assert_ne!(target_origin, bridge.base_url);
+    assert_eq!(bridge.active_base_url(), target_origin);
+
+    // 5. GET / on the new backend's stable origin serves packaged index.html with injected globals
+    let index_resp = client.get(format!("{target_origin}/")).send().await.unwrap();
     assert_eq!(index_resp.status(), StatusCode::OK);
     let index_html = index_resp.text().await.unwrap();
     assert!(index_html.contains("globalThis.__NODE__ = true"));
@@ -271,16 +310,30 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
 
     // Static frontend asset served from packaged dist
     let js_resp = client
-        .get(format!("{}/assets/app.js", bridge.base_url))
+        .get(format!("{target_origin}/assets/app.js"))
         .send()
         .await
         .unwrap();
     assert_eq!(js_resp.status(), StatusCode::OK);
     assert_eq!(js_resp.text().await.unwrap(), "console.log('pocketrisu');");
 
-    // 6. Session cookie issuance strips Secure/Domain while preserving HttpOnly + SameSite=Strict
+    // 1.18.0 API routes proxy cleanly
+    let manifests_resp = client
+        .get(format!("{target_origin}/api/asset-manifests/stats"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifests_resp.status(), StatusCode::OK);
+    let account_cfg_resp = client
+        .get(format!("{target_origin}/api/risu-account/config"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(account_cfg_resp.status(), StatusCode::OK);
+
+    // 6. Session cookie issuance namespaces cookie per backend and strips Secure/Domain
     let session_resp = client
-        .post(format!("{}/api/session", bridge.base_url))
+        .post(format!("{target_origin}/api/session"))
         .header("risu-auth", "valid-jwt")
         .send()
         .await
@@ -293,16 +346,19 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .to_str()
         .unwrap()
         .to_string();
-    assert!(set_cookie.contains("risu-session=mock-session-cookie-value"));
+    let expected_prefix = backend_cookie_prefix(&backend_url);
+    assert!(set_cookie.starts_with(&format!("{expected_prefix}risu-session=mock-session-cookie-value")));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Strict"));
     assert!(!set_cookie.to_ascii_lowercase().contains("secure"));
     assert!(!set_cookie.to_ascii_lowercase().contains("domain="));
 
-    // 7. Cookie-authenticated asset request works through bridge
+    let namespaced_cookie_pair = extract_cookie_pair(&set_cookie);
+
+    // 7. Cookie-authenticated asset request unwraps namespaced cookie cleanly
     let asset_resp = client
-        .get(format!("{}/api/asset/6173736574", bridge.base_url))
-        .header(header::COOKIE, "risu-session=mock-session-cookie-value")
+        .get(format!("{target_origin}/api/asset/6173736574"))
+        .header(header::COOKIE, &namespaced_cookie_pair)
         .send()
         .await
         .unwrap();
@@ -312,7 +368,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
 
     // 8. Custom headers (file-path, x-db-etag) preserved on /api/read
     let read_resp = client
-        .get(format!("{}/api/read", bridge.base_url))
+        .get(format!("{target_origin}/api/read"))
         .header("file-path", "6461746162617365")
         .send()
         .await
@@ -326,7 +382,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
 
     // 9. SSE streaming preserves headers and chunks
     let sse_resp = client
-        .get(format!("{}/api/model-jobs/job-1/stream", bridge.base_url))
+        .get(format!("{target_origin}/api/model-jobs/job-1/stream"))
         .send()
         .await
         .unwrap();
@@ -339,9 +395,9 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     assert_eq!(sse_text, "data: chunk-1\n\ndata: chunk-2\n\n");
 
     // 10. WebSocket relay on /proxy-stream-jobs/:id/ws works bidirectionally
+    let ws_port = url::Url::parse(&target_origin).unwrap().port().unwrap();
     let ws_url = format!(
-        "ws://127.0.0.1:{}/proxy-stream-jobs/job-1/ws?risu-auth=valid-jwt",
-        bridge.addr.port()
+        "ws://127.0.0.1:{ws_port}/proxy-stream-jobs/job-1/ws?risu-auth=valid-jwt"
     );
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let first = ws_stream.next().await.unwrap().unwrap();
@@ -353,4 +409,173 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .unwrap();
     let echoed = ws_stream.next().await.unwrap().unwrap();
     assert_eq!(echoed.to_text().unwrap(), "echo:hello");
+}
+
+#[tokio::test]
+async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_backends() {
+    let backend_a_addr = spawn_mock_server(build_mock_pocketrisu_backend("session-token-A")).await;
+    let backend_b_addr = spawn_mock_server(build_mock_pocketrisu_backend("session-token-B")).await;
+    let backend_a_url = format!("http://{backend_a_addr}");
+    let backend_b_url = format!("http://{backend_b_addr}");
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Launch 1 against Backend A
+    let mut bridge1 = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_a_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+    let origin_a_first = bridge1.base_url.clone();
+
+    let session_a_resp = client
+        .post(format!("{origin_a_first}/api/session"))
+        .header("risu-auth", "valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_a_resp.status(), StatusCode::OK);
+    let cookie_a = extract_cookie_pair(
+        session_a_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+
+    // Save Backend A explicitly and shut down Launch 1 (simulate app quit)
+    let save_a = client
+        .post(format!("{origin_a_first}/__desktop/api/config"))
+        .header(DESKTOP_TOKEN_HEADER, &bridge1.desktop_token)
+        .header(header::ORIGIN, &origin_a_first)
+        .json(&json!({ "backendUrl": &backend_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_a.status(), StatusCode::OK);
+    bridge1.shutdown();
+    drop(bridge1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Launch 2 (relaunch without env override — loads saved backend.json)
+    let bridge2 = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: None,
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    // Same backend MUST bind the exact same stable origin across relaunches
+    assert_eq!(bridge2.base_url, origin_a_first);
+
+    // Persisted Backend A cookie still authenticates Backend A after relaunch
+    let asset_a_after_relaunch = client
+        .get(format!("{}/api/asset/6173736574", bridge2.base_url))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_a_after_relaunch.status(), StatusCode::OK);
+
+    // Switch to Backend B via Setup API
+    let switch_to_b = client
+        .post(format!("{}/__desktop/api/config", bridge2.base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge2.desktop_token)
+        .header(header::ORIGIN, &bridge2.base_url)
+        .json(&json!({ "backendUrl": &backend_b_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_to_b.status(), StatusCode::OK);
+    let switch_b_json: Value = switch_to_b.json().await.unwrap();
+    let origin_b = switch_b_json["targetOrigin"].as_str().unwrap().to_string();
+    assert_ne!(origin_b, origin_a_first);
+
+    // Simulate WebView2 sending Backend A's host-scoped loopback cookie + an unprefixed cookie to Backend B
+    let leak_probe: Value = client
+        .get(format!("{origin_b}/api/echo-cookie"))
+        .header(header::COOKIE, format!("{cookie_a}; risu-session=raw-leak"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(leak_probe["cookie"], "", "Backend B must never receive Backend A or unprefixed cookies");
+
+    let asset_b_unauth = client
+        .get(format!("{origin_b}/api/asset/6173736574"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_b_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticate on Backend B and verify both cookies coexist cleanly with strict per-backend filtering
+    let session_b_resp = client
+        .post(format!("{origin_b}/api/session"))
+        .header("risu-auth", "valid-jwt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_b_resp.status(), StatusCode::OK);
+    let cookie_b = extract_cookie_pair(
+        session_b_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+
+    let combined_jar = format!("{cookie_a}; {cookie_b}");
+    let echo_b: Value = client
+        .get(format!("{origin_b}/api/echo-cookie"))
+        .header(header::COOKIE, &combined_jar)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echo_b["cookie"], "risu-session=session-token-B");
+
+    // Switching back to Backend A returns its exact original stable origin and forwards ONLY Backend A's cookie
+    let switch_back_a = client
+        .post(format!("{origin_b}/__desktop/api/config"))
+        .header(DESKTOP_TOKEN_HEADER, &bridge2.desktop_token)
+        .header(header::ORIGIN, &origin_b)
+        .json(&json!({ "backendUrl": &backend_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_back_a.status(), StatusCode::OK);
+    let switch_a_json: Value = switch_back_a.json().await.unwrap();
+    assert_eq!(switch_a_json["targetOrigin"], origin_a_first);
+
+    let echo_a: Value = client
+        .get(format!("{origin_a_first}/api/echo-cookie"))
+        .header(header::COOKIE, &combined_jar)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echo_a["cookie"], "risu-session=session-token-A");
 }

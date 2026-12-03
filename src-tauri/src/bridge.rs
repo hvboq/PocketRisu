@@ -1,6 +1,7 @@
 use crate::config::{
+    backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
     remove_saved_config, resolve_backend_config, save_config, validate_and_normalize_backend_url,
-    ConfigSource,
+    ConfigSource, STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
 use crate::probe::{build_probe_client, probe_backend, ProbeOutcome};
 use crate::setup_page::render_setup_page;
@@ -13,12 +14,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{oneshot, Mutex as TokioMutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use url::Url;
@@ -34,24 +38,95 @@ pub enum AssetSource {
 }
 
 pub struct BridgeOptions {
-    pub bind_port: u16,
+    /// When `Some(port)` with `port > 0`, pins the bridge to that explicit port.
+    /// When `None`, derives and persists a stable deterministic loopback port per backend URL
+    /// so WebView `localStorage`/IndexedDB survive relaunches and stay isolated across backends.
+    pub fixed_port: Option<u16>,
     pub config_dir: PathBuf,
     pub env_backend_url: Option<String>,
     pub asset_source: AssetSource,
     pub app_version: String,
+    pub addr_file: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ActiveSelection {
+    backend_url: String,
+    source: ConfigSource,
+    origin: String,
+    port: u16,
+}
+
+struct ManagedListener {
+    addr: SocketAddr,
+    origin: String,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+struct SharedBridgeCore {
+    fixed_port: Option<u16>,
+    config_dir: PathBuf,
+    env_backend_url: Option<String>,
+    asset_source: AssetSource,
+    proxy_client: reqwest::Client,
+    probe_client: reqwest::Client,
+    desktop_token: String,
+    app_version: String,
+    addr_file: Option<PathBuf>,
+    active: StdRwLock<ActiveSelection>,
+    listeners: TokioMutex<HashMap<String, ManagedListener>>,
+}
+
+#[derive(Clone)]
+enum ListenerTarget {
+    /// Normal stable-origin mode: listener is permanently pinned to one backend URL + cookie namespace.
+    Pinned {
+        backend_url: String,
+        cookie_prefix: String,
+    },
+    /// Fixed-port override mode: listener routes to whichever backend is currently active,
+    /// still isolating cookies via the active backend's cookie namespace.
+    DynamicActive,
+}
+
+#[derive(Clone)]
+struct ListenerState {
+    core: Arc<SharedBridgeCore>,
+    listen_port: u16,
+    target: ListenerTarget,
 }
 
 pub struct BridgeHandle {
     pub addr: SocketAddr,
     pub base_url: String,
     pub desktop_token: String,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    core: Arc<SharedBridgeCore>,
 }
 
 impl BridgeHandle {
+    pub fn active_base_url(&self) -> String {
+        self.core
+            .active
+            .read()
+            .map(|a| a.origin.clone())
+            .unwrap_or_else(|_| self.base_url.clone())
+    }
+
+    pub fn active_backend_url(&self) -> String {
+        self.core
+            .active
+            .read()
+            .map(|a| a.backend_url.clone())
+            .unwrap_or_default()
+    }
+
     pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+        if let Ok(mut listeners) = self.core.listeners.try_lock() {
+            for (_, mut entry) in listeners.drain() {
+                if let Some(tx) = entry.shutdown_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
         }
     }
 }
@@ -62,30 +137,13 @@ impl Drop for BridgeHandle {
     }
 }
 
-#[derive(Clone)]
-struct ActiveBackend {
-    url: String,
-    source: ConfigSource,
-}
-
-struct BridgeState {
-    config_dir: PathBuf,
-    env_backend_url: Option<String>,
-    active_backend: RwLock<ActiveBackend>,
-    asset_source: AssetSource,
-    proxy_client: reqwest::Client,
-    probe_client: reqwest::Client,
-    desktop_token: String,
-    app_version: String,
-    listen_port: u16,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopStatusResponse {
     backend_url: String,
     source: ConfigSource,
     app_version: String,
+    target_origin: String,
     probe: ProbeOutcome,
 }
 
@@ -123,64 +181,191 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         .map_err(|err| format!("Failed to construct HTTP proxy client: {err}"))?;
 
     let probe_client = build_probe_client(Duration::from_secs(4))?;
-
-    let listener = TcpListener::bind(("127.0.0.1", options.bind_port))
-        .await
-        .map_err(|err| {
-            format!(
-                "Failed to bind local desktop bridge on 127.0.0.1:{}: {err}",
-                options.bind_port
-            )
-        })?;
-    let addr = listener
-        .local_addr()
-        .map_err(|err| format!("Failed to inspect local bridge address: {err}"))?;
-
     let desktop_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    let state = Arc::new(BridgeState {
+    let core = Arc::new(SharedBridgeCore {
+        fixed_port: options.fixed_port.filter(|p| *p > 0),
         config_dir: options.config_dir,
         env_backend_url: options.env_backend_url,
-        active_backend: RwLock::new(ActiveBackend {
-            url: resolved.backend_url,
-            source: resolved.source,
-        }),
         asset_source: options.asset_source,
         proxy_client,
         probe_client,
         desktop_token: desktop_token.clone(),
         app_version: options.app_version,
-        listen_port: addr.port(),
+        addr_file: options.addr_file,
+        active: StdRwLock::new(ActiveSelection {
+            backend_url: resolved.backend_url.clone(),
+            source: resolved.source,
+            origin: String::new(),
+            port: 0,
+        }),
+        listeners: TokioMutex::new(HashMap::new()),
     });
 
-    let app = Router::new()
-        .route("/__desktop/setup", get(handle_setup_page))
-        .route("/__desktop/api/status", get(handle_desktop_status))
-        .route("/__desktop/api/probe", post(handle_desktop_probe))
-        .route("/__desktop/api/config", post(handle_desktop_config))
-        .route("/__desktop/api/reset", post(handle_desktop_reset))
-        .fallback(handle_fallback)
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(state);
+    let (addr, origin) = ensure_listener_for_backend(
+        &core,
+        &resolved.backend_url,
+        resolved.source,
+        false,
+    )
+    .await?;
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-    tokio::spawn(async move {
-        let server = axum::serve(listener, app).with_graceful_shutdown(async {
-            let _ = shutdown_rx.await;
-        });
-        if let Err(err) = server.await {
-            eprintln!("[PocketRisu Desktop] Bridge server error: {err}");
-        }
-    });
-
-    let base_url = format!("http://127.0.0.1:{}", addr.port());
     Ok(BridgeHandle {
         addr,
-        base_url,
+        base_url: origin,
         desktop_token,
-        shutdown_tx: Some(shutdown_tx),
+        core,
     })
+}
+
+async fn bind_stable_loopback_port(
+    config_dir: &Path,
+    normalized_backend_url: &str,
+    fixed_port: Option<u16>,
+) -> Result<TcpListener, String> {
+    if let Some(port) = fixed_port {
+        return TcpListener::bind(("127.0.0.1", port)).await.map_err(|err| {
+            format!("Failed to bind local desktop bridge on 127.0.0.1:{port}: {err}")
+        });
+    }
+
+    let persisted_port = load_saved_config(config_dir)
+        .and_then(|cfg| cfg.backend_ports.get(normalized_backend_url).copied());
+
+    if let Some(port) = persisted_port {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return Ok(listener);
+        }
+    }
+
+    let base_port = deterministic_port_for_backend(normalized_backend_url);
+    for step in 0u16..64 {
+        let offset = ((base_port - STABLE_ORIGIN_PORT_BASE) + step) % STABLE_ORIGIN_PORT_SPAN;
+        let candidate = STABLE_ORIGIN_PORT_BASE + offset;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)).await {
+            return Ok(listener);
+        }
+    }
+
+    TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|err| format!("Failed to bind local desktop bridge on 127.0.0.1:0: {err}"))
+}
+
+fn ensure_listener_for_backend<'a>(
+    core: &'a Arc<SharedBridgeCore>,
+    backend_url: &'a str,
+    source: ConfigSource,
+    persist_port: bool,
+) -> Pin<Box<dyn Future<Output = Result<(SocketAddr, String), String>> + Send + 'a>> {
+    Box::pin(async move {
+        let normalized = validate_and_normalize_backend_url(backend_url)?;
+        let listener_key = if core.fixed_port.is_some() {
+            "__fixed__".to_string()
+        } else {
+            normalized.clone()
+        };
+
+        let (addr, origin) = {
+            let mut listeners = core.listeners.lock().await;
+            if let Some(existing) = listeners.get(&listener_key) {
+                (existing.addr, existing.origin.clone())
+            } else {
+                let tcp =
+                    bind_stable_loopback_port(&core.config_dir, &normalized, core.fixed_port)
+                        .await?;
+                let addr = tcp
+                    .local_addr()
+                    .map_err(|err| format!("Failed to inspect local bridge address: {err}"))?;
+                let origin = format!("http://127.0.0.1:{}", addr.port());
+
+                let target = if core.fixed_port.is_some() {
+                    ListenerTarget::DynamicActive
+                } else {
+                    ListenerTarget::Pinned {
+                        backend_url: normalized.clone(),
+                        cookie_prefix: backend_cookie_prefix(&normalized),
+                    }
+                };
+
+                let state = ListenerState {
+                    core: Arc::clone(core),
+                    listen_port: addr.port(),
+                    target,
+                };
+
+                let app = Router::new()
+                    .route("/__desktop/setup", get(handle_setup_page))
+                    .route("/__desktop/api/status", get(handle_desktop_status))
+                    .route("/__desktop/api/probe", post(handle_desktop_probe))
+                    .route("/__desktop/api/config", post(handle_desktop_config))
+                    .route("/__desktop/api/reset", post(handle_desktop_reset))
+                    .fallback(handle_fallback)
+                    .layer(axum::extract::DefaultBodyLimit::disable())
+                    .with_state(state);
+
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let server = axum::serve(tcp, app).with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    });
+                    if let Err(err) = server.await {
+                        eprintln!("[PocketRisu Desktop] Bridge server error: {err}");
+                    }
+                });
+
+                listeners.insert(
+                    listener_key,
+                    ManagedListener {
+                        addr,
+                        origin: origin.clone(),
+                        shutdown_tx: Some(shutdown_tx),
+                    },
+                );
+                (addr, origin)
+            }
+        };
+
+        if core.fixed_port.is_none()
+            && (persist_port || load_saved_config(&core.config_dir).is_some())
+        {
+            let _ = persist_backend_port(&core.config_dir, &normalized, addr.port());
+        }
+
+        if let Ok(mut active) = core.active.write() {
+            active.backend_url = normalized;
+            active.source = source;
+            active.origin = origin.clone();
+            active.port = addr.port();
+        }
+
+        if let Some(ref addr_file) = core.addr_file {
+            let _ = std::fs::write(addr_file, format!("{origin}\n"));
+        }
+
+        Ok((addr, origin))
+    })
+}
+
+impl ListenerState {
+    fn resolve_target(&self) -> (String, String) {
+        match &self.target {
+            ListenerTarget::Pinned {
+                backend_url,
+                cookie_prefix,
+            } => (backend_url.clone(), cookie_prefix.clone()),
+            ListenerTarget::DynamicActive => {
+                let url = self
+                    .core
+                    .active
+                    .read()
+                    .map(|a| a.backend_url.clone())
+                    .unwrap_or_default();
+                let prefix = backend_cookie_prefix(&url);
+                (url, prefix)
+            }
+        }
+    }
 }
 
 pub fn is_backend_path(path: &str) -> bool {
@@ -213,12 +398,31 @@ pub fn inject_desktop_globals(html: &str) -> String {
     format!("{SNIPPET}{html}")
 }
 
-pub fn rewrite_set_cookie_for_loopback(raw: &str) -> String {
+/// Rewrites an upstream `Set-Cookie` header for the loopback bridge:
+/// - Namespaces the cookie name with the backend-specific `cookie_prefix` so cookies from
+///   different self-hosted backends cannot leak across ports on `127.0.0.1` (RFC 6265 scopes
+///   cookies by host, not port).
+/// - Strips `Secure` and `Domain=...` so HTTPS/remote self-hosted backends work seamlessly over
+///   the local `http://127.0.0.1` loopback leg while keeping `HttpOnly`, `SameSite`, `Max-Age`,
+///   `Expires`, and `Path` intact.
+pub fn rewrite_set_cookie_for_backend(raw: &str, cookie_prefix: &str) -> String {
     let mut parts = raw.split(';');
     let Some(first) = parts.next() else {
         return raw.to_string();
     };
-    let mut out = vec![first.trim().to_string()];
+    let trimmed_first = first.trim();
+    let namespaced_pair = if let Some((name, val)) = trimmed_first.split_once('=') {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            trimmed_first.to_string()
+        } else {
+            format!("{cookie_prefix}{clean_name}={val}")
+        }
+    } else {
+        trimmed_first.to_string()
+    };
+
+    let mut out = vec![namespaced_pair];
     for attr in parts {
         let trimmed = attr.trim();
         if trimmed.is_empty() {
@@ -231,6 +435,36 @@ pub fn rewrite_set_cookie_for_loopback(raw: &str) -> String {
         out.push(trimmed.to_string());
     }
     out.join("; ")
+}
+
+/// Filters an incoming `Cookie` header from the WebView so ONLY cookies belonging to the
+/// target backend's namespace (`cookie_prefix`) are unwrapped and forwarded upstream.
+/// Cookies belonging to any other backend (or unprefixed cookies) are dropped.
+pub fn filter_request_cookies_for_backend(
+    raw_cookie_header: &str,
+    cookie_prefix: &str,
+) -> Option<String> {
+    let mut forwarded = Vec::new();
+    for pair in raw_cookie_header.split(';') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let clean_name = name.trim();
+        if let Some(original_name) = clean_name.strip_prefix(cookie_prefix) {
+            if !original_name.is_empty() {
+                forwarded.push(format!("{original_name}={val}"));
+            }
+        }
+    }
+    if forwarded.is_empty() {
+        None
+    } else {
+        Some(forwarded.join("; "))
+    }
 }
 
 fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
@@ -248,7 +482,7 @@ fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
         || host.eq_ignore_ascii_case("localhost")
 }
 
-fn verify_desktop_mutation(state: &BridgeState, headers: &HeaderMap) -> Result<(), Response> {
+fn verify_desktop_mutation(state: &ListenerState, headers: &HeaderMap) -> Result<(), Response> {
     if !is_loopback_host(headers, state.listen_port) {
         return Err(json_error(StatusCode::FORBIDDEN, "Invalid Host header"));
     }
@@ -257,7 +491,7 @@ fn verify_desktop_mutation(state: &BridgeState, headers: &HeaderMap) -> Result<(
         .get(DESKTOP_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided_token != state.desktop_token {
+    if provided_token != state.core.desktop_token {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             "Missing or invalid desktop token",
@@ -303,14 +537,14 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 async fn handle_setup_page(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     headers: HeaderMap,
 ) -> Response {
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
 
-    let html = render_setup_page(&state.desktop_token, &state.app_version);
+    let html = render_setup_page(&state.core.desktop_token, &state.core.app_version);
     let mut res = Html(html).into_response();
     res.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -320,20 +554,31 @@ async fn handle_setup_page(
 }
 
 async fn handle_desktop_status(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     headers: HeaderMap,
 ) -> Response {
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
 
-    let active = state.active_backend.read().await.clone();
-    let probe = probe_backend(&state.probe_client, &active.url).await;
+    let active = state
+        .core
+        .active
+        .read()
+        .map(|a| a.clone())
+        .unwrap_or(ActiveSelection {
+            backend_url: String::new(),
+            source: ConfigSource::Default,
+            origin: format!("http://127.0.0.1:{}", state.listen_port),
+            port: state.listen_port,
+        });
+    let probe = probe_backend(&state.core.probe_client, &active.backend_url).await;
 
     let mut res = Json(DesktopStatusResponse {
-        backend_url: active.url,
+        backend_url: active.backend_url,
         source: active.source,
-        app_version: state.app_version.clone(),
+        app_version: state.core.app_version.clone(),
+        target_origin: active.origin,
         probe,
     })
     .into_response();
@@ -345,7 +590,7 @@ async fn handle_desktop_status(
 }
 
 async fn handle_desktop_probe(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     headers: HeaderMap,
     Json(payload): Json<BackendUrlPayload>,
 ) -> Response {
@@ -358,7 +603,7 @@ async fn handle_desktop_probe(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
-    let probe = probe_backend(&state.probe_client, &normalized).await;
+    let probe = probe_backend(&state.core.probe_client, &normalized).await;
     Json(ProbePayloadResponse {
         backend_url: normalized,
         probe,
@@ -367,7 +612,7 @@ async fn handle_desktop_probe(
 }
 
 async fn handle_desktop_config(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     headers: HeaderMap,
     Json(payload): Json<BackendUrlPayload>,
 ) -> Response {
@@ -375,61 +620,76 @@ async fn handle_desktop_config(
         return resp;
     }
 
-    let saved = match save_config(&state.config_dir, &payload.backend_url) {
+    let saved = match save_config(&state.core.config_dir, &payload.backend_url) {
         Ok(cfg) => cfg,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
+    let (_addr, target_origin) = match ensure_listener_for_backend(
+        &state.core,
+        &saved.backend_url,
+        ConfigSource::Saved,
+        true,
+    )
+    .await
     {
-        let mut active = state.active_backend.write().await;
-        active.url = saved.backend_url.clone();
-        active.source = ConfigSource::Saved;
-    }
+        Ok(pair) => pair,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
 
-    let probe = probe_backend(&state.probe_client, &saved.backend_url).await;
+    let probe = probe_backend(&state.core.probe_client, &saved.backend_url).await;
     Json(DesktopStatusResponse {
         backend_url: saved.backend_url,
         source: ConfigSource::Saved,
-        app_version: state.app_version.clone(),
+        app_version: state.core.app_version.clone(),
+        target_origin,
         probe,
     })
     .into_response()
 }
 
 async fn handle_desktop_reset(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) = verify_desktop_mutation(&state, &headers) {
         return resp;
     }
 
-    if let Err(err) = remove_saved_config(&state.config_dir) {
+    if let Err(err) = remove_saved_config(&state.core.config_dir) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
     let resolved = resolve_backend_config(
-        &state.config_dir,
-        state.env_backend_url.as_deref(),
+        &state.core.config_dir,
+        state.core.env_backend_url.as_deref(),
     );
-    {
-        let mut active = state.active_backend.write().await;
-        active.url = resolved.backend_url.clone();
-        active.source = resolved.source;
-    }
 
-    let probe = probe_backend(&state.probe_client, &resolved.backend_url).await;
+    let (_addr, target_origin) = match ensure_listener_for_backend(
+        &state.core,
+        &resolved.backend_url,
+        resolved.source,
+        false,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+
+    let probe = probe_backend(&state.core.probe_client, &resolved.backend_url).await;
     Json(DesktopStatusResponse {
         backend_url: resolved.backend_url,
         source: resolved.source,
-        app_version: state.app_version.clone(),
+        app_version: state.core.app_version.clone(),
+        target_origin,
         probe,
     })
     .into_response()
 }
 
 async fn handle_fallback(
-    State(state): State<Arc<BridgeState>>,
+    State(state): State<ListenerState>,
     req: Request,
 ) -> Response {
     if !is_loopback_host(req.headers(), state.listen_port) {
@@ -444,8 +704,14 @@ async fn handle_fallback(
     }
 
     if is_backend_path(&path) {
-        let target_base = state.active_backend.read().await.url.clone();
-        return proxy_http_request(&state.proxy_client, &target_base, req, true).await;
+        let (target_base, cookie_prefix) = state.resolve_target();
+        return proxy_http_request(
+            &state.core.proxy_client,
+            &target_base,
+            req,
+            Some(&cookie_prefix),
+        )
+        .await;
     }
 
     let is_root_document = matches!(*req.method(), Method::GET | Method::HEAD)
@@ -459,8 +725,8 @@ async fn handle_fallback(
             .unwrap_or(false);
 
         if !force_app {
-            let active_url = state.active_backend.read().await.url.clone();
-            let probe = probe_backend(&state.probe_client, &active_url).await;
+            let (target_base, _) = state.resolve_target();
+            let probe = probe_backend(&state.core.probe_client, &target_base).await;
             if !probe.is_compatible() {
                 return Response::builder()
                     .status(StatusCode::FOUND)
@@ -483,7 +749,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-async fn handle_websocket_proxy(state: Arc<BridgeState>, req: Request) -> Response {
+async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let path_and_query = req
         .uri()
@@ -491,11 +757,12 @@ async fn handle_websocket_proxy(state: Arc<BridgeState>, req: Request) -> Respon
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    let upstream_http_base = if is_backend_path(&path) {
-        state.active_backend.read().await.url.clone()
+    let (upstream_http_base, cookie_prefix) = if is_backend_path(&path) {
+        let (url, prefix) = state.resolve_target();
+        (url, Some(prefix))
     } else {
-        match &state.asset_source {
-            AssetSource::ViteDevProxy { dev_url } => dev_url.clone(),
+        match &state.core.asset_source {
+            AssetSource::ViteDevProxy { dev_url } => (dev_url.clone(), None),
             _ => {
                 return json_error(
                     StatusCode::NOT_FOUND,
@@ -514,7 +781,10 @@ async fn handle_websocket_proxy(state: Arc<BridgeState>, req: Request) -> Respon
         .headers()
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .and_then(|raw| match &cookie_prefix {
+            Some(prefix) => filter_request_cookies_for_backend(raw, prefix),
+            None => Some(raw.to_string()),
+        });
     let forwarded_auth = req
         .headers()
         .get("risu-auth")
@@ -655,7 +925,9 @@ fn build_ws_target_url(base_url: &str, path_and_query: &str) -> Result<String, S
     } else if let Some(rest) = base.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
-        return Err(format!("Unsupported backend URL scheme for WebSocket: {base_url}"));
+        return Err(format!(
+            "Unsupported backend URL scheme for WebSocket: {base_url}"
+        ));
     };
     let joined = format!("{ws_base}{path_and_query}");
     Url::parse(&joined)
@@ -682,8 +954,9 @@ async fn proxy_http_request(
     client: &reqwest::Client,
     target_base: &str,
     req: Request,
-    is_backend: bool,
+    backend_cookie_prefix: Option<&str>,
 ) -> Response {
+    let is_backend = backend_cookie_prefix.is_some();
     let (parts, body) = req.into_parts();
     let target_url = match build_http_target_url(target_base, &parts.uri) {
         Ok(url) => url,
@@ -697,11 +970,25 @@ async fn proxy_http_request(
 
     let mut outgoing = client.request(reqwest_method, &target_url);
 
+    let mut combined_cookies: Vec<String> = Vec::new();
     for (name, value) in &parts.headers {
         if is_hop_by_hop_header(name) {
             continue;
         }
+        if name == header::COOKIE {
+            if let Some(prefix) = backend_cookie_prefix {
+                if let Ok(raw) = value.to_str() {
+                    if let Some(filtered) = filter_request_cookies_for_backend(raw, prefix) {
+                        combined_cookies.push(filtered);
+                    }
+                }
+                continue;
+            }
+        }
         outgoing = outgoing.header(name.as_str(), value.as_bytes());
+    }
+    if !combined_cookies.is_empty() {
+        outgoing = outgoing.header(header::COOKIE.as_str(), combined_cookies.join("; "));
     }
 
     if !matches!(parts.method, Method::GET | Method::HEAD) {
@@ -739,11 +1026,13 @@ async fn proxy_http_request(
                 continue;
             }
             if name == header::SET_COOKIE {
-                if let Ok(raw_cookie) = value.to_str() {
-                    let rewritten = rewrite_set_cookie_for_loopback(raw_cookie);
-                    if let Ok(hv) = HeaderValue::from_str(&rewritten) {
-                        headers_mut.append(header::SET_COOKIE, hv);
-                        continue;
+                if let Some(prefix) = backend_cookie_prefix {
+                    if let Ok(raw_cookie) = value.to_str() {
+                        let rewritten = rewrite_set_cookie_for_backend(raw_cookie, prefix);
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            headers_mut.append(header::SET_COOKIE, hv);
+                            continue;
+                        }
                     }
                 }
             }
@@ -758,16 +1047,16 @@ async fn proxy_http_request(
 }
 
 async fn serve_frontend(
-    state: &BridgeState,
+    state: &ListenerState,
     req: Request,
     inject_globals: bool,
 ) -> Response {
-    match &state.asset_source {
+    match &state.core.asset_source {
         AssetSource::ViteDevProxy { dev_url } => {
             if inject_globals {
-                return serve_vite_injected_html(&state.proxy_client, dev_url, req).await;
+                return serve_vite_injected_html(&state.core.proxy_client, dev_url, req).await;
             }
-            proxy_http_request(&state.proxy_client, dev_url, req, false).await
+            proxy_http_request(&state.core.proxy_client, dev_url, req, None).await
         }
         AssetSource::TauriBundled(app_handle) => {
             if !matches!(*req.method(), Method::GET | Method::HEAD) {
@@ -949,12 +1238,33 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_set_cookie_for_loopback_safely() {
+    fn namespaces_and_filters_cookies_per_backend() {
+        let prefix_a = backend_cookie_prefix("http://127.0.0.1:6001");
+        let prefix_b = backend_cookie_prefix("http://127.0.0.1:6002");
+
         let raw = "risu-session=abc123; HttpOnly; SameSite=Strict; Secure; Domain=risu.example.com; Max-Age=604800; Path=/";
-        let rewritten = rewrite_set_cookie_for_loopback(raw);
+        let rewritten_a = rewrite_set_cookie_for_backend(raw, &prefix_a);
         assert_eq!(
-            rewritten,
-            "risu-session=abc123; HttpOnly; SameSite=Strict; Max-Age=604800; Path=/"
+            rewritten_a,
+            format!("{prefix_a}risu-session=abc123; HttpOnly; SameSite=Strict; Max-Age=604800; Path=/")
+        );
+
+        let mixed_cookie_header = format!(
+            "unprefixed=leak; {prefix_a}risu-session=tokenA; {prefix_b}risu-session=tokenB"
+        );
+        assert_eq!(
+            filter_request_cookies_for_backend(&mixed_cookie_header, &prefix_a).as_deref(),
+            Some("risu-session=tokenA")
+        );
+        assert_eq!(
+            filter_request_cookies_for_backend(&mixed_cookie_header, &prefix_b).as_deref(),
+            Some("risu-session=tokenB")
+        );
+
+        let only_a_cookie = format!("{prefix_a}risu-session=tokenA");
+        assert_eq!(
+            filter_request_cookies_for_backend(&only_a_cookie, &prefix_b),
+            None
         );
     }
 }

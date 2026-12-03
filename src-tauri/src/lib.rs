@@ -17,8 +17,7 @@ const MENU_BACKEND_SETUP: &str = "desktop_backend_setup";
 const MENU_RELOAD: &str = "desktop_reload";
 
 struct DesktopBridgeState {
-    base_url: String,
-    _handle: Mutex<BridgeHandle>,
+    handle: Mutex<BridgeHandle>,
 }
 
 fn resolve_config_dir(app: &tauri::App) -> Result<PathBuf, String> {
@@ -33,11 +32,19 @@ fn resolve_config_dir(app: &tauri::App) -> Result<PathBuf, String> {
         .map_err(|err| format!("Failed to resolve Tauri app config directory: {err}"))
 }
 
-fn resolve_bridge_port() -> u16 {
+fn resolve_fixed_bridge_port() -> Option<u16> {
     std::env::var(ENV_BRIDGE_PORT)
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(0)
+        .filter(|p| *p > 0)
+}
+
+fn resolve_addr_file() -> Option<PathBuf> {
+    std::env::var(ENV_BRIDGE_ADDR_FILE)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
@@ -79,7 +86,11 @@ fn navigate_main_window(app: &tauri::AppHandle, path: &str) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let target = format!("{}{}", state.base_url, path);
+    let base_url = match state.handle.lock() {
+        Ok(guard) => guard.active_base_url(),
+        Err(_) => return,
+    };
+    let target = format!("{base_url}{path}");
     // Allow intentional desktop navigation without triggering the web app's beforeunload prompt.
     let _ = window.eval("globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true;");
     if let Ok(url) = Url::parse(&target) {
@@ -112,28 +123,21 @@ pub fn run() {
 
             let app_version = app.package_info().version.to_string();
             let bridge_handle = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
-                bind_port: resolve_bridge_port(),
+                fixed_port: resolve_fixed_bridge_port(),
                 config_dir,
                 env_backend_url,
                 asset_source,
                 app_version,
+                addr_file: resolve_addr_file(),
             }))
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
 
-            let base_url = bridge_handle.base_url.clone();
-            if let Ok(addr_file) = std::env::var(ENV_BRIDGE_ADDR_FILE) {
-                let trimmed = addr_file.trim();
-                if !trimmed.is_empty() {
-                    let _ = std::fs::write(trimmed, format!("{base_url}\n"));
-                }
-            }
-
+            let base_url = bridge_handle.active_base_url();
             let initial_url = Url::parse(&format!("{base_url}/"))
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
             app.manage(DesktopBridgeState {
-                base_url,
-                _handle: Mutex::new(bridge_handle),
+                handle: Mutex::new(bridge_handle),
             });
 
             let menu = build_desktop_menu(app)?;

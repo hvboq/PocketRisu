@@ -280,6 +280,11 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     const btnRetry = document.getElementById('btn-retry');
     const btnReset = document.getElementById('btn-reset');
 
+    let inputDirty = false;
+    input.addEventListener('input', () => {{
+      inputDirty = true;
+    }});
+
     function setBusy(busy) {{
       btnSave.disabled = busy;
       btnTest.disabled = busy;
@@ -326,22 +331,23 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     }}
 
     async function loadStatus(autoOpenIfReady) {{
-      setBusy(true);
+      if (autoOpenIfReady) setBusy(true);
       try {{
         const res = await fetch('/__desktop/api/status', {{ cache: 'no-store' }});
         const data = await res.json();
-        if (!input.value) {{
+        if (!inputDirty && !input.value) {{
           input.value = data.backendUrl || DEFAULT_BACKEND_URL;
         }}
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
         if (autoOpenIfReady && data.probe && data.probe.kind === 'compatible') {{
-          window.location.assign('/');
+          const target = data.targetOrigin || window.location.origin;
+          window.location.assign(`${{target}}/`);
         }}
       }} catch (err) {{
         renderError(`Failed to query desktop bridge status: ${{err}}`);
       }} finally {{
-        setBusy(false);
+        if (autoOpenIfReady) setBusy(false);
       }}
     }}
 
@@ -382,8 +388,11 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
         input.value = data.backendUrl;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
+        const target = data.targetOrigin || window.location.origin;
         if (data.probe && data.probe.kind === 'compatible') {{
-          window.location.assign('/');
+          window.location.assign(`${{target}}/`);
+        }} else if (target !== window.location.origin) {{
+          window.location.assign(`${{target}}/__desktop/setup`);
         }}
       }} catch (err) {{
         renderError(err.message || String(err));
@@ -403,6 +412,10 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
         input.value = data.backendUrl;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
+        const target = data.targetOrigin || window.location.origin;
+        if (target !== window.location.origin) {{
+          window.location.assign(`${{target}}/__desktop/setup`);
+        }}
       }} catch (err) {{
         renderError(err.message || String(err));
       }} finally {{

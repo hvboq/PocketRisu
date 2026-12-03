@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -12,10 +13,16 @@ pub const ENV_BRIDGE_ADDR_FILE: &str = "POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE";
 
 const CONFIG_FILENAME: &str = "backend.json";
 
+/// Stable non-privileged loopback port band below the IANA/Windows ephemeral port range (49152..65535).
+pub const STABLE_ORIGIN_PORT_BASE: u16 = 31_000;
+pub const STABLE_ORIGIN_PORT_SPAN: u16 = 16_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendConfig {
     pub backend_url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backend_ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +40,7 @@ pub struct ResolvedBackendConfig {
     pub source: ConfigSource,
     pub env_override: Option<String>,
     pub saved_url: Option<String>,
+    pub backend_ports: BTreeMap<String, u16>,
 }
 
 /// Validates and normalizes a self-hosted PocketRisu backend base URL.
@@ -78,6 +86,32 @@ pub fn validate_and_normalize_backend_url(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// Stable 64-bit FNV-1a hash used to derive deterministic per-backend origin ports and cookie namespaces.
+fn fnv1a_64(input: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Returns the deterministic preferred loopback port for a normalized backend URL.
+pub fn deterministic_port_for_backend(normalized_backend_url: &str) -> u16 {
+    let offset = (fnv1a_64(normalized_backend_url) % u64::from(STABLE_ORIGIN_PORT_SPAN)) as u16;
+    STABLE_ORIGIN_PORT_BASE + offset
+}
+
+/// Returns the deterministic per-backend cookie name prefix (`__pr_<16hex>_`).
+///
+/// RFC 6265 scopes browser cookies by host rather than port, so prefixing cookies per backend
+/// guarantees session cookies from one self-hosted server can never be forwarded to another.
+pub fn backend_cookie_prefix(normalized_backend_url: &str) -> String {
+    format!("__pr_{:016x}_", fnv1a_64(normalized_backend_url))
+}
+
 pub fn config_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join(CONFIG_FILENAME)
 }
@@ -87,13 +121,21 @@ pub fn load_saved_config(config_dir: &Path) -> Option<BackendConfig> {
     let raw = fs::read_to_string(path).ok()?;
     let parsed: BackendConfig = serde_json::from_str(&raw).ok()?;
     let normalized = validate_and_normalize_backend_url(&parsed.backend_url).ok()?;
+    let mut normalized_ports = BTreeMap::new();
+    for (url_key, port) in parsed.backend_ports {
+        if port >= 1024 {
+            if let Ok(clean_key) = validate_and_normalize_backend_url(&url_key) {
+                normalized_ports.insert(clean_key, port);
+            }
+        }
+    }
     Some(BackendConfig {
         backend_url: normalized,
+        backend_ports: normalized_ports,
     })
 }
 
-pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<BackendConfig, String> {
-    let normalized = validate_and_normalize_backend_url(backend_url)?;
+fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), String> {
     fs::create_dir_all(config_dir).map_err(|err| {
         format!(
             "Failed to create config directory '{}': {err}",
@@ -101,10 +143,7 @@ pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<BackendConfig
         )
     })?;
 
-    let cfg = BackendConfig {
-        backend_url: normalized,
-    };
-    let serialized = serde_json::to_string_pretty(&cfg)
+    let serialized = serde_json::to_string_pretty(cfg)
         .map_err(|err| format!("Failed to serialize backend config: {err}"))?;
 
     let path = config_file_path(config_dir);
@@ -113,9 +152,39 @@ pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<BackendConfig
             "Failed to write backend config '{}': {err}",
             path.display()
         )
-    })?;
+    })
+}
 
+pub fn save_config(config_dir: &Path, backend_url: &str) -> Result<BackendConfig, String> {
+    let normalized = validate_and_normalize_backend_url(backend_url)?;
+    let existing_ports = load_saved_config(config_dir)
+        .map(|c| c.backend_ports)
+        .unwrap_or_default();
+
+    let cfg = BackendConfig {
+        backend_url: normalized,
+        backend_ports: existing_ports,
+    };
+    write_config_file(config_dir, &cfg)?;
     Ok(cfg)
+}
+
+/// Persists a backend's stable loopback port without altering the saved active `backend_url`.
+pub fn persist_backend_port(
+    config_dir: &Path,
+    backend_url: &str,
+    port: u16,
+) -> Result<(), String> {
+    let normalized = validate_and_normalize_backend_url(backend_url)?;
+    let mut cfg = load_saved_config(config_dir).unwrap_or_else(|| BackendConfig {
+        backend_url: DEFAULT_BACKEND_URL.to_string(),
+        backend_ports: BTreeMap::new(),
+    });
+    if cfg.backend_ports.get(&normalized).copied() == Some(port) {
+        return Ok(());
+    }
+    cfg.backend_ports.insert(normalized, port);
+    write_config_file(config_dir, &cfg)
 }
 
 pub fn remove_saved_config(config_dir: &Path) -> Result<(), String> {
@@ -135,9 +204,11 @@ pub fn resolve_backend_config(
     config_dir: &Path,
     env_override_raw: Option<&str>,
 ) -> ResolvedBackendConfig {
-    let saved_url = load_saved_config(config_dir).map(|c| c.backend_url);
-    let env_override = env_override_raw
-        .and_then(|raw| validate_and_normalize_backend_url(raw).ok());
+    let saved = load_saved_config(config_dir);
+    let saved_url = saved.as_ref().map(|c| c.backend_url.clone());
+    let backend_ports = saved.map(|c| c.backend_ports).unwrap_or_default();
+    let env_override =
+        env_override_raw.and_then(|raw| validate_and_normalize_backend_url(raw).ok());
 
     if let Some(ref url) = env_override {
         return ResolvedBackendConfig {
@@ -145,6 +216,7 @@ pub fn resolve_backend_config(
             source: ConfigSource::Env,
             env_override,
             saved_url,
+            backend_ports,
         };
     }
 
@@ -154,6 +226,7 @@ pub fn resolve_backend_config(
             source: ConfigSource::Saved,
             env_override: None,
             saved_url,
+            backend_ports,
         };
     }
 
@@ -162,6 +235,7 @@ pub fn resolve_backend_config(
         source: ConfigSource::Default,
         env_override: None,
         saved_url: None,
+        backend_ports,
     }
 }
 
@@ -192,7 +266,27 @@ mod tests {
     }
 
     #[test]
-    fn resolves_env_saved_default_precedence() {
+    fn derives_stable_distinct_ports_and_cookie_prefixes() {
+        let a = "http://127.0.0.1:6001";
+        let b = "http://127.0.0.1:6002";
+
+        let port_a = deterministic_port_for_backend(a);
+        let port_b = deterministic_port_for_backend(b);
+        assert_eq!(port_a, deterministic_port_for_backend(a));
+        assert!(port_a >= STABLE_ORIGIN_PORT_BASE);
+        assert!(port_a < STABLE_ORIGIN_PORT_BASE + STABLE_ORIGIN_PORT_SPAN);
+        assert_ne!(port_a, port_b);
+
+        let prefix_a = backend_cookie_prefix(a);
+        let prefix_b = backend_cookie_prefix(b);
+        assert_eq!(prefix_a, backend_cookie_prefix(a));
+        assert!(prefix_a.starts_with("__pr_"));
+        assert!(prefix_a.ends_with('_'));
+        assert_ne!(prefix_a, prefix_b);
+    }
+
+    #[test]
+    fn resolves_env_saved_default_precedence_and_preserves_port_map() {
         let dir = tempfile::tempdir().unwrap();
 
         let default_res = resolve_backend_config(dir.path(), None);
@@ -200,14 +294,26 @@ mod tests {
         assert_eq!(default_res.backend_url, DEFAULT_BACKEND_URL);
 
         save_config(dir.path(), "http://127.0.0.1:6123/").unwrap();
+        persist_backend_port(dir.path(), "http://127.0.0.1:6123", 35123).unwrap();
+        save_config(dir.path(), "http://127.0.0.1:6124/").unwrap();
+        persist_backend_port(dir.path(), "http://127.0.0.1:6124", 35124).unwrap();
+
         let saved_res = resolve_backend_config(dir.path(), None);
         assert_eq!(saved_res.source, ConfigSource::Saved);
-        assert_eq!(saved_res.backend_url, "http://127.0.0.1:6123");
+        assert_eq!(saved_res.backend_url, "http://127.0.0.1:6124");
+        assert_eq!(
+            saved_res.backend_ports.get("http://127.0.0.1:6123").copied(),
+            Some(35123)
+        );
+        assert_eq!(
+            saved_res.backend_ports.get("http://127.0.0.1:6124").copied(),
+            Some(35124)
+        );
 
         let env_res = resolve_backend_config(dir.path(), Some("http://127.0.0.1:6999/"));
         assert_eq!(env_res.source, ConfigSource::Env);
         assert_eq!(env_res.backend_url, "http://127.0.0.1:6999");
-        assert_eq!(env_res.saved_url.as_deref(), Some("http://127.0.0.1:6123"));
+        assert_eq!(env_res.saved_url.as_deref(), Some("http://127.0.0.1:6124"));
 
         remove_saved_config(dir.path()).unwrap();
         let after_reset = resolve_backend_config(dir.path(), None);
