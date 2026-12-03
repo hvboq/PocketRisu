@@ -18,7 +18,7 @@ pnpm build
 cargo run --locked --manifest-path server/rust/Cargo.toml -- --port 0 --dist dist
 ```
 
-Use the listening address printed at startup. Static serving is only a smoke test; unported routes return `404`.
+Use the listening address printed at startup. Pass only a trusted frontend build directory. Static serving is only a smoke test and accepts canonical portable paths; it never serves `/api` or `/healthz` content from `dist`. Unported routes return `404`.
 
 ## Offline backup checks
 

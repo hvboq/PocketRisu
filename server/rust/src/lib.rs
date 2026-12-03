@@ -2,9 +2,11 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
+use axum::extract::Request;
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, any_service, get};
 use axum::Router;
 use tower_http::services::ServeDir;
 
@@ -105,9 +107,48 @@ pub fn build_router(dist: Option<&Path>) -> Router {
         .route("/api/{*path}", any(api_not_found));
 
     match dist {
-        Some(dir) => router.fallback_service(ServeDir::new(dir)),
+        Some(dir) => router.fallback_service(
+            any_service(ServeDir::new(dir)).layer(middleware::from_fn(require_canonical_path)),
+        ),
         None => router,
     }
+}
+
+async fn require_canonical_path(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if is_canonical_path(path) {
+        next.run(request).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+fn is_canonical_path(path: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let mut segments = path.split('/');
+    let first = segments.next().unwrap_or_default();
+    if ["api", "healthz"]
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    // Accept Vite's portable filenames only. Avoid normalization aliases
+    // before ServeDir interprets the path using host filesystem rules.
+    std::iter::once(first).chain(segments).all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b'+' | b'~')
+            })
+    })
 }
 
 async fn healthz() -> impl IntoResponse {

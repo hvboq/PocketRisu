@@ -294,6 +294,9 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
     assert_eq!(js.status, 200);
     assert_eq!(js.body, "console.log('synthetic');");
 
+    let noncanonical_asset = server.request("GET", "/assets//app.js");
+    assert_eq!(noncanonical_asset.status, 404);
+
     let missing_asset = server.request("GET", "/assets/missing.js");
     assert_eq!(missing_asset.status, 404);
     missing_asset.assert_not_html();
