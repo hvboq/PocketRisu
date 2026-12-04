@@ -76,6 +76,8 @@ const MASK_PATTERNS = [
     // OAuth tokens, AWS session tokens, plugin-supplied custom headers), so
     // match on the FIELD NAME instead.
     { re: /"(x-goog-api-key|x-goog-iam-authorization-token)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_API_KEY]"' },
+    { re: /(x-goog-api-key\s*[:=]\s*)['"]?[^'"\s,;)}{]+/gi, replacement: '$1[REDACTED_API_KEY]' },
+    { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth[-_]?key|sig|signature)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     { re: /"(x-amz-security-token|x-amz-credential|x-amz-signature)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_TOKEN]"' },
     { re: /"(cookie|set-cookie)"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED_COOKIE]"' },
     { re: /"([a-z0-9_-]*(?:secret|password|passwd|private[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?key|session[-_]?key))"\s*:\s*"[^"]*"/gi, replacement: '"$1":"[REDACTED]"' },
@@ -111,12 +113,12 @@ function truncate(value, maxBytes) {
 
 // ─── Insert ──────────────────────────────────────────────────────────────────
 function insertEntry(entry) {
-    const timestamp = typeof entry.timestamp === 'number' ? entry.timestamp : Date.now();
+    const timestamp = typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now();
     const level = ['error', 'warning', 'info'].includes(entry.level) ? entry.level : 'info';
     const origin = entry.origin === 'server' ? 'server' : 'client';
-    const message = maskSensitive(String(entry.message ?? '')).slice(0, 1000);
+    const message = maskSensitive(String(entry.message ?? '').slice(0, 4000)).slice(0, 1000);
     const description = entry.description != null
-        ? truncate(maskSensitive(String(entry.description)), MAX_DESCRIPTION_BYTES)
+        ? truncate(maskSensitive(String(entry.description).slice(0, MAX_DESCRIPTION_BYTES * 2)), MAX_DESCRIPTION_BYTES)
         : null;
     const source = entry.source ? String(entry.source).slice(0, 64) : null;
     const count = Number.isInteger(entry.count) && entry.count > 0 ? entry.count : 1;
@@ -253,11 +255,21 @@ function makeServerLogger() {
             }
         }
     }
+    function maskConsoleArgs(args) {
+        return args.map((a) => {
+            if (typeof a === 'string') return maskSensitive(a);
+            if (a instanceof Error) return maskSensitive(formatErrorWithCause(a));
+            if (a && typeof a === 'object') {
+                try { return maskSensitive(JSON.stringify(a)); } catch { return maskSensitive(String(a)); }
+            }
+            return a;
+        });
+    }
     // varargs-compatible — drop-in for console.error / console.warn
     return {
-        error: (...args) => { log('error', args); markLogged(args); console.error(...args); },
-        warning: (...args) => { log('warning', args); markLogged(args); console.warn(...args); },
-        warn: (...args) => { log('warning', args); markLogged(args); console.warn(...args); },
+        error: (...args) => { log('error', args); markLogged(args); console.error(...maskConsoleArgs(args)); },
+        warning: (...args) => { log('warning', args); markLogged(args); console.warn(...maskConsoleArgs(args)); },
+        warn: (...args) => { log('warning', args); markLogged(args); console.warn(...maskConsoleArgs(args)); },
         info: (...args) => { log('info', args); },
     };
 }

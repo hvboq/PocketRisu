@@ -57,12 +57,14 @@ function migrateFromSaveDir() {
     const hexRegex = /^[0-9a-fA-F]+$/;
     let files;
     try {
-        files = fs.readdirSync(savePath);
+        files = fs.readdirSync(savePath, { withFileTypes: true });
     } catch {
         return;
     }
 
-    const hexFiles = files.filter(f => hexRegex.test(f));
+    const hexFiles = files
+        .filter((d) => d.isFile() && hexRegex.test(d.name))
+        .map((d) => d.name);
     if (hexFiles.length === 0) return;
 
     console.log(`[DB] Migrating ${hexFiles.length} file(s) from /save/ to SQLite...`);
@@ -70,6 +72,7 @@ function migrateFromSaveDir() {
     const insert = db.prepare(
         `INSERT OR IGNORE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
     );
+    const hasDbStmt = db.prepare(`SELECT 1 FROM kv WHERE key = ?`);
     const now = Date.now();
 
     const run = db.transaction(() => {
@@ -80,8 +83,11 @@ function migrateFromSaveDir() {
             const key = Buffer.from(hexFiles[i], 'hex').toString('utf-8');
             const value = fs.readFileSync(path.join(savePath, hexFiles[i]));
             // Route the DB blob through chunking so an oversized legacy
-            // database.bin migrates instead of hitting the BLOB bind limit.
-            if (key === DB_BLOB_KEY) chunkStore.putValue(key, value);
+            // database.bin migrates instead of hitting the BLOB bind limit,
+            // while matching INSERT OR IGNORE semantics so existing DB data is never clobbered.
+            if (key === DB_BLOB_KEY) {
+                if (!hasDbStmt.get(DB_BLOB_KEY)) chunkStore.putValue(key, value);
+            }
             else insert.run(key, value, now);
         }
     });

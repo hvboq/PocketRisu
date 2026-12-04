@@ -36,6 +36,7 @@ RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2
 
 TAG=$(echo "$RELEASE_JSON" | grep -o '"tag_name":[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
 [ -n "$TAG" ] || error "Could not determine latest version."
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]] || error "Invalid release tag: $TAG"
 info "Latest version: $TAG"
 
 # ── Download source archive ────────────────────────────────────────────────────
@@ -146,13 +147,20 @@ if ! command -v cloudflared >/dev/null 2>&1; then
         if [ -n "$CF_ARCH" ]; then
             CF_DEST="$INSTALL_DIR/bin/cloudflared"
             mkdir -p "$INSTALL_DIR/bin"
+            download_quiet() {
+                if command -v curl >/dev/null 2>&1; then
+                    curl -fsSL "$1" -o "$2" 2>/dev/null
+                else
+                    wget -qO "$2" "$1" 2>/dev/null
+                fi
+            }
             if [ "$CF_OS" = "darwin" ]; then
                 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz"
                 info "Installing cloudflared..."
-                if curl -fsSL "$CF_URL" -o /tmp/cloudflared.tgz 2>/dev/null; then
-                    tar -xzf /tmp/cloudflared.tgz -C "$INSTALL_DIR/bin/"
+                if download_quiet "$CF_URL" "$TMP_DIR/cloudflared.tgz"; then
+                    tar -xzf "$TMP_DIR/cloudflared.tgz" -C "$INSTALL_DIR/bin/"
                     chmod +x "$CF_DEST"
-                    rm -f /tmp/cloudflared.tgz
+                    rm -f "$TMP_DIR/cloudflared.tgz"
                     info "cloudflared installed successfully."
                 else
                     warn "Failed to install cloudflared. Remote access feature will be unavailable."
@@ -160,7 +168,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
             else
                 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
                 info "Installing cloudflared..."
-                if curl -fsSL "$CF_URL" -o "$CF_DEST" 2>/dev/null; then
+                if download_quiet "$CF_URL" "$CF_DEST"; then
                     chmod +x "$CF_DEST"
                     info "cloudflared installed successfully."
                 else

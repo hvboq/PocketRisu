@@ -594,25 +594,32 @@ function normalizeJSON(value) {
 }
 
 // Strip auth/control and hop-by-hop headers before forwarding a client-supplied
-// header object upstream. Shared by server.cjs (/proxy2, proxy-stream) and
-// model-jobs.cjs — a single copy of the security strip-list. Keys are passed
-// through as-is (no case normalization); the strip-set matches lowercase names.
+// header object upstream. Shared by server.cjs (/proxy, /proxy2, proxy-stream)
+// and model-jobs.cjs — a single copy of the security strip-list. Keys are
+// lowercased so mixed-case headers cannot bypass stripping.
+const STRIPPED_FORWARD_HEADERS = new Set([
+    'risu-auth',
+    'risu-timeout-ms',
+    'risu-url',
+    'risu-header',
+    'risu-location',
+    'cookie',
+    'host',
+    'connection',
+    'content-length',
+]);
+
 function normalizeForwardHeaders(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
-        if (typeof key !== 'string') continue;
-        if (typeof value === 'string') {
-            normalized[key] = value;
-        }
+        if (typeof key !== 'string' || typeof value !== 'string') continue;
+        const lowerKey = key.toLowerCase();
+        if (STRIPPED_FORWARD_HEADERS.has(lowerKey)) continue;
+        normalized[lowerKey] = value;
     }
-    delete normalized['risu-auth'];
-    delete normalized['risu-timeout-ms'];
-    delete normalized['host'];
-    delete normalized['connection'];
-    delete normalized['content-length'];
     return normalized;
 }
 

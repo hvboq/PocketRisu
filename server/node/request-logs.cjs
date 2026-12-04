@@ -98,19 +98,22 @@ function dayKey(timestamp) {
 }
 
 function normalizeEntry(entry) {
-    const timestamp = typeof entry.timestamp === 'number' ? entry.timestamp : Date.now();
+    const timestamp = typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now();
     const category = CATEGORIES.includes(entry.category) ? entry.category : 'other';
     const source = SOURCES.includes(entry.source) ? entry.source : 'other';
     const route = ROUTES.includes(entry.route) ? entry.route : null;
 
     const headers = entry.requestHeaders != null
-        ? truncateTail(maskSensitive(String(entry.requestHeaders)), MAX_HEADER_BYTES)
+        ? truncateTail(maskSensitive(String(entry.requestHeaders).slice(0, MAX_HEADER_BYTES * 2)), MAX_HEADER_BYTES)
         : { text: null, truncated: false };
-    const body = entry.requestBody != null
-        ? truncateBody(maskSensitive(String(entry.requestBody)), MAX_BODY_BYTES)
-        : { text: null, truncated: false };
+    let body = { text: null, truncated: false };
+    if (entry.requestBody != null) {
+        const preBody = truncateBody(String(entry.requestBody), MAX_BODY_BYTES);
+        const maskedBody = truncateBody(maskSensitive(preBody.text), MAX_BODY_BYTES);
+        body = { text: maskedBody.text, truncated: preBody.truncated || maskedBody.truncated };
+    }
     const response = entry.responseBody != null
-        ? truncateTail(maskSensitive(String(entry.responseBody)), MAX_BODY_BYTES)
+        ? truncateTail(maskSensitive(String(entry.responseBody).slice(0, MAX_BODY_BYTES * 2)), MAX_BODY_BYTES)
         : { text: null, truncated: false };
 
     const sizeBytes = Buffer.byteLength(headers.text ?? '', 'utf8')
@@ -128,7 +131,7 @@ function normalizeEntry(entry) {
         // Masked like every other free-text column: several providers put the
         // API key in the query string (Gemini `?key=`, registry profiles with
         // query auth), so an unmasked URL is a cleartext credential on disk.
-        url: str(maskSensitive(entry.url ?? ''), 2048) ?? '',
+        url: str(maskSensitive(String(entry.url ?? '').slice(0, 8192)), 2048) ?? '',
         method: str(entry.method, 16),
         status: toInt(entry.status),
         success: entry.success ? 1 : 0,
@@ -146,7 +149,7 @@ function normalizeEntry(entry) {
         responseBody: response.text,
         responseType: str(entry.responseType, 32),
         errorMessage: entry.errorMessage != null
-            ? maskSensitive(String(entry.errorMessage)).slice(0, 2000)
+            ? maskSensitive(String(entry.errorMessage).slice(0, 8000)).slice(0, 2000)
             : null,
         truncated: (headers.truncated || body.truncated || response.truncated) ? 1 : 0,
         sizeBytes,

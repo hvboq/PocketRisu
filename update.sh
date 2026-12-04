@@ -32,6 +32,7 @@ RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2
 
 LATEST=$(echo "$RELEASE_JSON" | grep -o '"tag_name":[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4)
 [ -n "$LATEST" ] || error "Could not determine latest version."
+[[ "$LATEST" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]] || error "Invalid release tag: $LATEST"
 
 if [ "$CURRENT" = "$LATEST" ]; then
     info "Already up to date ($CURRENT)."
@@ -129,7 +130,9 @@ while IFS= read -r -d '' entry; do
 done < <(find "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 -print0)
 
 # Move new files in
-mv "$EXTRACTED_DIR"/* "$EXTRACTED_DIR"/.[!.]* "$SCRIPT_DIR/" 2>/dev/null || true
+while IFS= read -r -d '' entry; do
+    mv "$entry" "$SCRIPT_DIR/"
+done < <(find "$EXTRACTED_DIR" -mindepth 1 -maxdepth 1 -print0)
 
 # Record what this release shipped for the next update's managed-entry check
 cp "$TMP_DIR/new-manifest" "$MANIFEST_FILE"

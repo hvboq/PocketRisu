@@ -7,11 +7,10 @@
  */
 
 const https = require('https');
-const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const REPO = 'PocketRisu/PocketRisu';
 const ROOT = path.resolve(__dirname, '..');
@@ -84,37 +83,79 @@ const MAX_REDIRECTS = 10;
 function httpsGet(url, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const get = url.startsWith('https') ? https.get : http.get;
-        get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
+        let parsed;
+        try {
+            parsed = new URL(url);
+        } catch {
+            return reject(new Error('Invalid URL'));
+        }
+        if (parsed.protocol !== 'https:') {
+            return reject(new Error(`Refusing non-HTTPS URL: ${parsed.protocol}`));
+        }
+        const req = https.get(parsed, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return httpsGet(res.headers.location, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try {
+                    nextUrl = new URL(res.headers.location, parsed).href;
+                } catch {
+                    return reject(new Error('Invalid redirect location'));
+                }
+                return httpsGet(nextUrl, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
             res.on('end', () => resolve(Buffer.concat(chunks)));
             res.on('error', reject);
-        }).on('error', reject);
+        });
+        req.setTimeout(60_000, () => req.destroy(new Error('Request timed out')));
+        req.on('error', reject);
     });
 }
 
 function downloadToFile(url, dest, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const file = fs.createWriteStream(dest);
-        const get = url.startsWith('https') ? https.get : http.get;
-        get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
+        let parsed;
+        try {
+            parsed = new URL(url);
+        } catch {
+            return reject(new Error('Invalid URL'));
+        }
+        if (parsed.protocol !== 'https:') {
+            return reject(new Error(`Refusing non-HTTPS URL: ${parsed.protocol}`));
+        }
+        let settled = false;
+        let file = null;
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            if (file) {
+                try { file.destroy(); } catch {}
+                try { fs.rmSync(dest, { force: true }); } catch {}
+            }
+            reject(err);
+        };
+        const req = https.get(parsed, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                file.close();
-                fs.unlinkSync(dest);
-                return downloadToFile(res.headers.location, dest, redirectCount + 1).then(resolve, reject);
+                res.resume();
+                let nextUrl;
+                try {
+                    nextUrl = new URL(res.headers.location, parsed).href;
+                } catch {
+                    return reject(new Error('Invalid redirect location'));
+                }
+                return downloadToFile(nextUrl, dest, redirectCount + 1).then(resolve, reject);
             }
             if (res.statusCode !== 200) {
-                file.close();
+                res.resume();
                 return reject(new Error(`HTTP ${res.statusCode}`));
             }
+            file = fs.createWriteStream(dest);
             const total = parseInt(res.headers['content-length'] || '0', 10);
             let downloaded = 0;
             res.on('data', (chunk) => {
@@ -125,9 +166,19 @@ function downloadToFile(url, dest, redirectCount = 0) {
                 }
             });
             res.pipe(file);
-            file.on('finish', () => { file.close(); process.stdout.write('\n'); resolve(); });
-            file.on('error', reject);
-        }).on('error', reject);
+            res.on('error', fail);
+            file.on('finish', () => {
+                if (settled) return;
+                settled = true;
+                file.close(() => {
+                    process.stdout.write('\n');
+                    resolve();
+                });
+            });
+            file.on('error', fail);
+        });
+        req.setTimeout(60_000, () => req.destroy(new Error('Request timed out')));
+        req.on('error', fail);
     });
 }
 
@@ -255,17 +306,26 @@ async function main() {
     }
     fs.mkdirSync(tmpDir, { recursive: true });
 
-    const downloadPath = path.join(tmpDir, asset.name);
-    log(`Downloading ${asset.name}...`);
+    const rawAssetName = typeof asset.name === 'string' ? asset.name : '';
+    const safeAssetName = path.basename(rawAssetName);
+    if (!safeAssetName || safeAssetName !== rawAssetName || safeAssetName.includes('..') || /[\\/]/.test(safeAssetName)) {
+        error(`Invalid release asset name: ${rawAssetName}`);
+    }
+    const downloadPath = path.join(tmpDir, safeAssetName);
+    log(`Downloading ${safeAssetName}...`);
     await downloadToFile(asset.browser_download_url, downloadPath);
 
     log('Extracting...');
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
-    if (asset.name.endsWith('.zip')) {
-        execSync(`powershell -Command "Expand-Archive -Path '${downloadPath}' -DestinationPath '${extractedPath}' -Force"`, { stdio: 'inherit' });
+    if (safeAssetName.endsWith('.zip')) {
+        execFileSync(
+            'powershell',
+            ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:PR_ZIP_SRC -DestinationPath $env:PR_ZIP_DST -Force'],
+            { stdio: 'inherit', env: { ...process.env, PR_ZIP_SRC: downloadPath, PR_ZIP_DST: extractedPath } },
+        );
     } else {
-        execSync(`tar -xzf "${downloadPath}" -C "${extractedPath}"`, { stdio: 'inherit' });
+        execFileSync('tar', ['-xzf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
     }
 
     const extractedDir = path.join(tmpDir, 'extracted');

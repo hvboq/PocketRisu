@@ -55,10 +55,24 @@ function stripAssetManifests(dbObj, store, { activate = true } = {}) {
         return store.putManifest(kind, ownerId, items, { activate: true });
     }
 
+    function uniqueOwnerId(seenIds, baseId, index) {
+        let candidate = baseId;
+        if (seenIds.has(candidate)) {
+            candidate = `${baseId}#dup-${index}`;
+            let n = 1;
+            while (seenIds.has(candidate)) {
+                candidate = `${baseId}#dup-${index}-${n++}`;
+            }
+        }
+        seenIds.add(candidate);
+        return candidate;
+    }
+
     if (Array.isArray(dbObj.modules)) {
+        const seenModuleIds = new Set();
         out.modules = dbObj.modules.map((module, index) => {
             if (!module || !Array.isArray(module.assets) || module.assets.length === 0) return module;
-            const ownerId = moduleOwnerId(module, index);
+            const ownerId = uniqueOwnerId(seenModuleIds, moduleOwnerId(module, index), index);
             try {
                 const descriptor = enrichDescriptor(
                     putCanonical('module', ownerId, module.assets),
@@ -76,11 +90,12 @@ function stripAssetManifests(dbObj, store, { activate = true } = {}) {
     }
 
     if (Array.isArray(dbObj.characters)) {
+        const seenCharIds = new Set();
         out.characters = dbObj.characters.map((character, index) => {
             if (!character || !Array.isArray(character.additionalAssets) || character.additionalAssets.length === 0) {
                 return character;
             }
-            const ownerId = characterOwnerId(character, index);
+            const ownerId = uniqueOwnerId(seenCharIds, characterOwnerId(character, index), index);
             try {
                 const descriptor = enrichDescriptor(
                     putCanonical('character', ownerId, character.additionalAssets),
@@ -98,10 +113,11 @@ function stripAssetManifests(dbObj, store, { activate = true } = {}) {
     }
 
     if (Array.isArray(dbObj.personas)) {
+        const seenPersonaIds = new Set();
         out.personas = dbObj.personas.map((persona, index) => {
             const embedded = persona?.embeddedModule;
             if (!embedded || !Array.isArray(embedded.assets) || embedded.assets.length === 0) return persona;
-            const ownerId = personaOwnerId(persona, index);
+            const ownerId = uniqueOwnerId(seenPersonaIds, personaOwnerId(persona, index), index);
             try {
                 const descriptor = enrichDescriptor(
                     putCanonical('persona-module', ownerId, embedded.assets),
