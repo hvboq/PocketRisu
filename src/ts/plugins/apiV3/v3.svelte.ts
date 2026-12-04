@@ -678,17 +678,34 @@ const assertPluginUrlAllowed = (url: string) => {
     if(typeof url !== 'string'){
         throw new Error('Invalid URL');
     }
-    const hostnames: string[] = [];
-    for(const base of [undefined, location.href]){
-        try {
-            hostnames.push(new URL(url, base).hostname.toLowerCase().replace(/\.+$/, ''));
-        } catch {}
-    }
-    if(hostnames.length === 0){
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
         throw new Error('Invalid URL');
     }
+    if(parsed.protocol !== 'http:' && parsed.protocol !== 'https:'){
+        throw new Error('Requests must use http or https.');
+    }
+    if(typeof location !== 'undefined' && parsed.origin === location.origin){
+        throw new Error('Requests to same origin are blocked for security reasons.');
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const bareHost = hostname.replace(/^\[|\]$/g, '');
+    if(
+        bareHost === 'localhost' ||
+        bareHost.endsWith('.localhost') ||
+        bareHost === '0.0.0.0' ||
+        bareHost === '::1' ||
+        bareHost === '::' ||
+        bareHost.startsWith('127.') ||
+        bareHost.startsWith('169.254.') ||
+        bareHost.startsWith('fe80:')
+    ){
+        throw new Error('Requests to local or link-local hosts are blocked for security reasons.');
+    }
     for(const blocked of urlBlacklist){
-        if(hostnames.some((hostname) => hostname === blocked || hostname.endsWith('.' + blocked))){
+        if(bareHost === blocked || bareHost.endsWith('.' + blocked)){
             throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
         }
     }
@@ -739,6 +756,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         ...(options ?? {}),
         ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
         logPlugin: plugin.name,
+        omitCredentials: true,
     })
     return {
 

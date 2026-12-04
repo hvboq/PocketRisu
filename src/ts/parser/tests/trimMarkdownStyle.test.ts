@@ -150,4 +150,19 @@ describe('trimMarkdown style handling', () => {
             expect(body.querySelector('[onmouseover]')).toBeNull()
         }
     })
+
+    it('scopes rules nested inside @layer blocks to .chattext', async () => {
+        const input = `<style>@layer theme { .box { color: red; } }</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).toContain('@layer')
+        expect(out).toContain('.chattext .x-risu-box{color:red;}')
+    })
+
+    it('neutralizes external @import urls in restored styles', async () => {
+        const input = `<style>@import url("https://evil.example/leak.css"); .box { color: red; }</style><div class="box">x</div>`
+        const out = await ParseMarkdown(input, null, 'back')
+        expect(out).not.toContain('evil.example')
+        expect(out).toContain('data:,')
+        expect(out).toContain('.chattext .x-risu-box{color:red;}')
+    })
 })
