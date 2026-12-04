@@ -52,6 +52,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 ## Optional Environment Variables
 
 - `POCKETRISU_BACKEND_URL` — Override the target backend URL on launch (for example `http://127.0.0.1:6123`).
+- `POCKETRISU_BACKEND_CA_CERT` — Path to a PEM-encoded CA certificate to trust for self-hosted/LAN HTTPS backends (applied to both backend probes and HTTP proxy requests).
 - `POCKETRISU_DESKTOP_CONFIG_DIR` — Override where `backend.json` is stored (useful for isolated testing).
 - `POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR` — Override WebView profile storage directory (useful for isolated testing).
 - `POCKETRISU_DESKTOP_BRIDGE_PORT` — Bind the loopback bridge on a specific port instead of an ephemeral OS port (`0`).

@@ -1,9 +1,12 @@
 use crate::config::{
-    backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
-    remove_saved_config, resolve_backend_config, save_config, validate_and_normalize_backend_url,
-    ConfigSource, ENV_BRIDGE_PORT, STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
+    backend_cookie_prefix, clear_saved_backend_url_with_port, deterministic_port_for_backend,
+    load_saved_config, persist_backend_port, resolve_backend_config, save_config_and_port,
+    validate_and_normalize_backend_url, ConfigSource, DEFAULT_BACKEND_URL, ENV_BRIDGE_PORT,
+    STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
-use crate::probe::{build_probe_client, probe_backend, ProbeOutcome};
+use crate::probe::{
+    build_probe_client_with_ca, load_custom_ca_cert_from_env, probe_backend, ProbeOutcome,
+};
 use crate::setup_page::render_setup_page;
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
@@ -73,6 +76,7 @@ struct SharedBridgeCore {
     addr_file: Option<PathBuf>,
     active: StdRwLock<ActiveSelection>,
     listeners: TokioMutex<HashMap<String, ManagedListener>>,
+    config_mutation_lock: TokioMutex<()>,
 }
 
 #[derive(Clone)]
@@ -168,17 +172,22 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         &options.config_dir,
         options.env_backend_url.as_deref(),
     );
+    let ca_cert = load_custom_ca_cert_from_env()?;
 
-    let proxy_client = reqwest::Client::builder()
+    let mut proxy_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .no_gzip()
         .no_brotli()
         .no_deflate()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ref cert) = ca_cert {
+        proxy_builder = proxy_builder.add_root_certificate(cert.clone());
+    }
+    let proxy_client = proxy_builder
         .build()
         .map_err(|err| format!("Failed to construct HTTP proxy client: {err}"))?;
 
-    let probe_client = build_probe_client(Duration::from_secs(4))?;
+    let probe_client = build_probe_client_with_ca(Duration::from_secs(4), ca_cert)?;
     let desktop_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     let core = Arc::new(SharedBridgeCore {
@@ -198,14 +207,17 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
             port: 0,
         }),
         listeners: TokioMutex::new(HashMap::new()),
+        config_mutation_lock: TokioMutex::new(()),
     });
 
-    let (addr, origin) = ensure_listener_for_backend(
+    let (addr, origin) = ensure_listener_and_activate(
         &core,
         &resolved.backend_url,
         resolved.source,
+        ListenerPersistMode::PersistPortOnly,
     )
-    .await?;
+    .await
+    .map_err(|err| err.into_message())?;
 
     Ok(BridgeHandle {
         addr,
@@ -299,12 +311,41 @@ async fn bind_stable_loopback_port(
     ))
 }
 
-async fn ensure_listener_for_backend(
+#[derive(Clone, Copy)]
+enum ListenerPersistMode {
+    PersistPortOnly,
+    SaveConfigAndPort,
+    ClearSavedUrl,
+}
+
+enum ListenerEnsureError {
+    Conflict(String),
+    Storage(String),
+}
+
+impl ListenerEnsureError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Conflict(msg) | Self::Storage(msg) => msg,
+        }
+    }
+
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+async fn ensure_listener_and_activate(
     core: &Arc<SharedBridgeCore>,
     backend_url: &str,
     source: ConfigSource,
-) -> Result<(SocketAddr, String), String> {
-    let normalized = validate_and_normalize_backend_url(backend_url)?;
+    persist_mode: ListenerPersistMode,
+) -> Result<(SocketAddr, String), ListenerEnsureError> {
+    let normalized =
+        validate_and_normalize_backend_url(backend_url).map_err(ListenerEnsureError::Conflict)?;
     let listener_key = if core.fixed_port.is_some() {
         "__fixed__".to_string()
     } else {
@@ -313,20 +354,48 @@ async fn ensure_listener_for_backend(
 
     let (addr, origin) = {
         let mut listeners = core.listeners.lock().await;
-        if let Some(existing) = listeners.get(&listener_key) {
-            (existing.addr, existing.origin.clone())
+        let (addr, origin, pending_spawn) = if let Some(existing) = listeners.get(&listener_key) {
+            (existing.addr, existing.origin.clone(), None)
         } else {
             let tcp = bind_stable_loopback_port(&core.config_dir, &normalized, core.fixed_port)
-                .await?;
+                .await
+                .map_err(ListenerEnsureError::Conflict)?;
             let addr = tcp
                 .local_addr()
-                .map_err(|err| format!("Failed to inspect local bridge address: {err}"))?;
+                .map_err(|err| {
+                    ListenerEnsureError::Conflict(format!(
+                        "Failed to inspect local bridge address: {err}"
+                    ))
+                })?;
             let origin = format!("http://127.0.0.1:{}", addr.port());
+            (addr, origin, Some(tcp))
+        };
 
-            if core.fixed_port.is_none() {
-                persist_backend_port(&core.config_dir, &normalized, addr.port())?;
+        // Persist configuration BEFORE spawning a new listener or updating core.active, so a
+        // disk error or port conflict never leaves active routing diverged from saved state.
+        let port_to_persist = if pending_spawn.is_some() && core.fixed_port.is_none() {
+            Some(addr.port())
+        } else {
+            None
+        };
+        match persist_mode {
+            ListenerPersistMode::PersistPortOnly => {
+                if let Some(port) = port_to_persist {
+                    persist_backend_port(&core.config_dir, &normalized, port)
+                        .map_err(ListenerEnsureError::Storage)?;
+                }
             }
+            ListenerPersistMode::SaveConfigAndPort => {
+                save_config_and_port(&core.config_dir, &normalized, port_to_persist)
+                    .map_err(ListenerEnsureError::Storage)?;
+            }
+            ListenerPersistMode::ClearSavedUrl => {
+                clear_saved_backend_url_with_port(&core.config_dir, &normalized, port_to_persist)
+                    .map_err(ListenerEnsureError::Storage)?;
+            }
+        }
 
+        if let Some(tcp) = pending_spawn {
             let target = if core.fixed_port.is_some() {
                 ListenerTarget::DynamicActive
             } else {
@@ -362,8 +431,9 @@ async fn ensure_listener_for_backend(
                     shutdown_tx: Some(shutdown_tx),
                 },
             );
-            (addr, origin)
         }
+
+        (addr, origin)
     };
 
     if let Ok(mut active) = core.active.write() {
@@ -431,14 +501,52 @@ pub fn inject_desktop_globals(html: &str) -> String {
     format!("{SNIPPET}{html}")
 }
 
+pub fn backend_base_path(normalized_backend_url: &str) -> String {
+    let Ok(parsed) = Url::parse(normalized_backend_url) else {
+        return String::new();
+    };
+    let trimmed = parsed.path().trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn backend_origin(normalized_backend_url: &str) -> Option<String> {
+    let parsed = Url::parse(normalized_backend_url).ok()?;
+    let host = parsed.host_str()?;
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{formatted_host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{formatted_host}", parsed.scheme())),
+    }
+}
+
 /// Rewrites an upstream `Set-Cookie` header for the loopback bridge:
 /// - Namespaces the cookie name with the backend-specific `cookie_prefix` so cookies from
 ///   different self-hosted backends cannot leak across ports on `127.0.0.1` (RFC 6265 scopes
 ///   cookies by host, not port).
 /// - Strips `Secure` and `Domain=...` so HTTPS/remote self-hosted backends work seamlessly over
 ///   the local `http://127.0.0.1` loopback leg while keeping `HttpOnly`, `SameSite`, `Max-Age`,
-///   `Expires`, and `Path` intact.
+///   and `Expires` intact.
 pub fn rewrite_set_cookie_for_backend(raw: &str, cookie_prefix: &str) -> String {
+    rewrite_set_cookie_for_backend_with_path(raw, cookie_prefix, "")
+}
+
+/// Rewrites an upstream `Set-Cookie` header like [`rewrite_set_cookie_for_backend`], and also
+/// strips a configured backend `base_path` (for example `/subpath`) from `Path=...` attributes
+/// so cookies apply to root-relative requests on the local desktop bridge.
+pub fn rewrite_set_cookie_for_backend_with_path(
+    raw: &str,
+    cookie_prefix: &str,
+    base_path: &str,
+) -> String {
+    let normalized_base_path = base_path.trim_end_matches('/');
     let mut parts = raw.split(';');
     let Some(first) = parts.next() else {
         return raw.to_string();
@@ -464,6 +572,19 @@ pub fn rewrite_set_cookie_for_backend(raw: &str, cookie_prefix: &str) -> String 
         let lower = trimmed.to_ascii_lowercase();
         if lower == "secure" || lower.starts_with("domain=") {
             continue;
+        }
+        if !normalized_base_path.is_empty() && lower.starts_with("path=") {
+            let path_val = trimmed[5..].trim();
+            if path_val == normalized_base_path {
+                out.push("Path=/".to_string());
+                continue;
+            }
+            if let Some(rest) = path_val.strip_prefix(normalized_base_path) {
+                if rest.starts_with('/') {
+                    out.push(format!("Path={rest}"));
+                    continue;
+                }
+            }
         }
         out.push(trimmed.to_string());
     }
@@ -502,7 +623,7 @@ pub fn filter_request_cookies_for_backend(
 
 fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
     let Some(host_val) = headers.get(header::HOST) else {
-        return true;
+        return false;
     };
     let Ok(host) = host_val.to_str() else {
         return false;
@@ -511,8 +632,72 @@ fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
     let expected_localhost = format!("localhost:{expected_port}");
     host.eq_ignore_ascii_case(&expected_ip)
         || host.eq_ignore_ascii_case(&expected_localhost)
-        || host.eq_ignore_ascii_case("127.0.0.1")
-        || host.eq_ignore_ascii_case("localhost")
+        || (expected_port == 80
+            && (host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")))
+}
+
+fn is_bridge_loopback_origin(raw_origin: &str, listen_port: u16) -> bool {
+    let expected_ip = format!("http://127.0.0.1:{listen_port}");
+    let expected_localhost = format!("http://localhost:{listen_port}");
+    raw_origin.eq_ignore_ascii_case(&expected_ip)
+        || raw_origin.eq_ignore_ascii_case(&expected_localhost)
+}
+
+fn is_bridge_loopback_referer(raw_referer: &str, listen_port: u16) -> bool {
+    for prefix in [
+        format!("http://127.0.0.1:{listen_port}"),
+        format!("http://localhost:{listen_port}"),
+    ] {
+        if raw_referer.len() >= prefix.len()
+            && raw_referer[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
+            let rest = &raw_referer[prefix.len()..];
+            if rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_backend_redirect_location(
+    loc: &str,
+    target_base: &str,
+    base_path: &str,
+) -> Option<String> {
+    let target_trimmed = target_base.trim_end_matches('/');
+    if let Some(rest) = loc.strip_prefix(target_trimmed) {
+        if rest.is_empty() {
+            return Some("/".to_string());
+        }
+        if rest.starts_with('/') {
+            return Some(rest.to_string());
+        }
+        if rest.starts_with('?') || rest.starts_with('#') {
+            return Some(format!("/{rest}"));
+        }
+    }
+
+    let normalized_base_path = base_path.trim_end_matches('/');
+    if !normalized_base_path.is_empty() {
+        if let Some(rest) = loc.strip_prefix(normalized_base_path) {
+            if rest.is_empty() {
+                return Some("/".to_string());
+            }
+            if rest.starts_with('/') {
+                return Some(rest.to_string());
+            }
+            if rest.starts_with('?') || rest.starts_with('#') {
+                return Some(format!("/{rest}"));
+            }
+        }
+    }
+
+    None
 }
 
 fn verify_desktop_mutation(state: &ListenerState, headers: &HeaderMap) -> Result<(), Response> {
@@ -658,25 +843,23 @@ async fn handle_desktop_config(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
-    let (_addr, target_origin) = match ensure_listener_for_backend(
+    let _mutation_guard = state.core.config_mutation_lock.lock().await;
+
+    let (_addr, target_origin) = match ensure_listener_and_activate(
         &state.core,
         &normalized,
         ConfigSource::Saved,
+        ListenerPersistMode::SaveConfigAndPort,
     )
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return json_error(StatusCode::CONFLICT, err),
+        Err(err) => return json_error(err.status_code(), err.into_message()),
     };
 
-    let saved_url = match save_config(&state.core.config_dir, &normalized) {
-        Ok(url) => url,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
-    };
-
-    let probe = probe_backend(&state.core.probe_client, &saved_url).await;
+    let probe = probe_backend(&state.core.probe_client, &normalized).await;
     Json(DesktopStatusResponse {
-        backend_url: saved_url,
+        backend_url: normalized,
         source: ConfigSource::Saved,
         app_version: state.core.app_version.clone(),
         target_origin,
@@ -693,30 +876,36 @@ async fn handle_desktop_reset(
         return resp;
     }
 
-    if let Err(err) = remove_saved_config(&state.core.config_dir) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
-    }
+    let _mutation_guard = state.core.config_mutation_lock.lock().await;
 
-    let resolved = resolve_backend_config(
-        &state.core.config_dir,
-        state.core.env_backend_url.as_deref(),
-    );
+    let env_override = state
+        .core
+        .env_backend_url
+        .as_deref()
+        .and_then(|raw| validate_and_normalize_backend_url(raw).ok());
+    let (target_url, target_source) = match env_override {
+        Some(url) => (url, ConfigSource::Env),
+        None => (DEFAULT_BACKEND_URL.to_string(), ConfigSource::Default),
+    };
 
-    let (_addr, target_origin) = match ensure_listener_for_backend(
+    // Bind and activate the post-reset backend BEFORE removing saved config so a 409 Conflict
+    // on the default/env port never leaves the user with neither a working route nor saved URL.
+    let (_addr, target_origin) = match ensure_listener_and_activate(
         &state.core,
-        &resolved.backend_url,
-        resolved.source,
+        &target_url,
+        target_source,
+        ListenerPersistMode::ClearSavedUrl,
     )
     .await
     {
         Ok(pair) => pair,
-        Err(err) => return json_error(StatusCode::CONFLICT, err),
+        Err(err) => return json_error(err.status_code(), err.into_message()),
     };
 
-    let probe = probe_backend(&state.core.probe_client, &resolved.backend_url).await;
+    let probe = probe_backend(&state.core.probe_client, &target_url).await;
     Json(DesktopStatusResponse {
-        backend_url: resolved.backend_url,
-        source: resolved.source,
+        backend_url: target_url,
+        source: target_source,
         app_version: state.core.app_version.clone(),
         target_origin,
         probe,
@@ -745,7 +934,7 @@ async fn handle_fallback(
             &state.core.proxy_client,
             &target_base,
             req,
-            Some(&cookie_prefix),
+            Some((&cookie_prefix, state.listen_port)),
         )
         .await;
     }
@@ -841,10 +1030,6 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         Err(rejection) => return rejection.into_response(),
     };
 
-    if !protocols.is_empty() {
-        ws_upgrade = ws_upgrade.protocols(protocols.clone());
-    }
-
     let mut upstream_req = match upstream_ws_url.into_client_request() {
         Ok(r) => r,
         Err(err) => {
@@ -873,7 +1058,7 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         }
     }
 
-    let (upstream_stream, _) = match tokio_tungstenite::connect_async(upstream_req).await {
+    let (upstream_stream, upstream_resp) = match tokio_tungstenite::connect_async(upstream_req).await {
         Ok(pair) => pair,
         Err(err) => {
             return json_error(
@@ -882,6 +1067,16 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
             );
         }
     };
+
+    if let Some(selected) = upstream_resp
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ws_upgrade = ws_upgrade.protocols([selected.to_string()]);
+    }
 
     ws_upgrade.on_upgrade(move |client_socket| async move {
         pump_websockets(client_socket, upstream_stream).await;
@@ -990,9 +1185,14 @@ async fn proxy_http_request(
     client: &reqwest::Client,
     target_base: &str,
     req: Request,
-    backend_cookie_prefix: Option<&str>,
+    backend_ctx: Option<(&str, u16)>,
 ) -> Response {
-    let is_backend = backend_cookie_prefix.is_some();
+    let is_backend = backend_ctx.is_some();
+    let backend_cookie_prefix = backend_ctx.map(|(prefix, _)| prefix);
+    let target_origin = backend_ctx.and_then(|_| backend_origin(target_base));
+    let base_path = backend_ctx
+        .map(|_| backend_base_path(target_base))
+        .unwrap_or_default();
     let (parts, body) = req.into_parts();
     let target_url = match build_http_target_url(target_base, &parts.uri) {
         Ok(url) => url,
@@ -1019,6 +1219,38 @@ async fn proxy_http_request(
                     }
                 }
                 continue;
+            }
+        }
+        if name == header::ORIGIN {
+            if let Some((_, listen_port)) = backend_ctx {
+                if let Ok(raw_origin) = value.to_str() {
+                    if is_bridge_loopback_origin(raw_origin, listen_port) {
+                        if let Some(ref upstream_origin) = target_origin {
+                            outgoing = outgoing.header(header::ORIGIN.as_str(), upstream_origin);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if name == header::REFERER {
+            if let Some((_, listen_port)) = backend_ctx {
+                if let Ok(raw_referer) = value.to_str() {
+                    if is_bridge_loopback_referer(raw_referer, listen_port) {
+                        let same_origin = target_origin
+                            .as_deref()
+                            .map(|origin| {
+                                origin.eq_ignore_ascii_case(&format!(
+                                    "http://127.0.0.1:{listen_port}"
+                                )) || origin
+                                    .eq_ignore_ascii_case(&format!("http://localhost:{listen_port}"))
+                            })
+                            .unwrap_or(false);
+                        if !same_origin {
+                            continue;
+                        }
+                    }
+                }
             }
         }
         outgoing = outgoing.header(name.as_str(), value.as_bytes());
@@ -1064,9 +1296,25 @@ async fn proxy_http_request(
             if name == header::SET_COOKIE {
                 if let Some(prefix) = backend_cookie_prefix {
                     if let Ok(raw_cookie) = value.to_str() {
-                        let rewritten = rewrite_set_cookie_for_backend(raw_cookie, prefix);
+                        let rewritten = rewrite_set_cookie_for_backend_with_path(
+                            raw_cookie,
+                            prefix,
+                            &base_path,
+                        );
                         if let Ok(hv) = HeaderValue::from_str(&rewritten) {
                             headers_mut.append(header::SET_COOKIE, hv);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if status.is_redirection() && name == header::LOCATION && is_backend {
+                if let Ok(raw_loc) = value.to_str() {
+                    if let Some(rewritten) =
+                        rewrite_backend_redirect_location(raw_loc, target_base, &base_path)
+                    {
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            headers_mut.append(header::LOCATION, hv);
                             continue;
                         }
                     }
@@ -1300,6 +1548,81 @@ mod tests {
         let only_a_cookie = format!("{prefix_a}risu-session=tokenA");
         assert_eq!(
             filter_request_cookies_for_backend(&only_a_cookie, &prefix_b),
+            None
+        );
+    }
+
+    #[test]
+    fn strips_backend_subpath_from_cookie_path_and_keeps_unrelated_paths() {
+        let prefix = backend_cookie_prefix("https://risu.example.com/pocket");
+        let base_path = backend_base_path("https://risu.example.com/pocket");
+        assert_eq!(base_path, "/pocket");
+
+        let exact = rewrite_set_cookie_for_backend_with_path(
+            "risu-session=abc; HttpOnly; Secure; Path=/pocket",
+            &prefix,
+            &base_path,
+        );
+        assert_eq!(exact, format!("{prefix}risu-session=abc; HttpOnly; Path=/"));
+
+        let nested = rewrite_set_cookie_for_backend_with_path(
+            "risu-session=abc; Path=/pocket/api",
+            &prefix,
+            &base_path,
+        );
+        assert_eq!(nested, format!("{prefix}risu-session=abc; Path=/api"));
+
+        let unrelated = rewrite_set_cookie_for_backend_with_path(
+            "risu-session=abc; Path=/pocket-other",
+            &prefix,
+            &base_path,
+        );
+        assert_eq!(
+            unrelated,
+            format!("{prefix}risu-session=abc; Path=/pocket-other")
+        );
+    }
+
+    #[test]
+    fn enforces_strict_loopback_host_header_and_rewrites_backend_redirects() {
+        let mut missing_host = HeaderMap::new();
+        assert!(!is_loopback_host(&missing_host, 31001));
+        missing_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+        assert!(!is_loopback_host(&missing_host, 31001));
+        assert!(is_loopback_host(&missing_host, 80));
+
+        let mut wrong_port = HeaderMap::new();
+        wrong_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:31002"));
+        assert!(!is_loopback_host(&wrong_port, 31001));
+
+        let mut valid_host = HeaderMap::new();
+        valid_host.insert(header::HOST, HeaderValue::from_static("localhost:31001"));
+        assert!(is_loopback_host(&valid_host, 31001));
+
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://risu.example.com/subpath/api/done?ok=1",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/api/done?ok=1")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "/subpath/api/done",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/api/done")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://evil.example/login",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            ),
             None
         );
     }

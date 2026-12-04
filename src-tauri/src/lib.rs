@@ -91,10 +91,15 @@ fn navigate_main_window(app: &tauri::AppHandle, path: &str) {
         Err(_) => return,
     };
     let target = format!("{base_url}{path}");
-    // Allow intentional desktop navigation without triggering the web app's beforeunload prompt.
-    let _ = window.eval("globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true;");
-    if let Ok(url) = Url::parse(&target) {
-        let _ = window.navigate(url);
+    if Url::parse(&target).is_ok() {
+        if let Ok(target_json) = serde_json::to_string(&target) {
+            // Set the navigation bypass flag and perform navigation atomically inside JS so
+            // window.navigate() can never race ahead of eval() and trigger beforeunload.
+            let script = format!(
+                "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
+            );
+            let _ = window.eval(&script);
+        }
     }
 }
 
@@ -102,8 +107,7 @@ fn navigate_main_window(app: &tauri::AppHandle, path: &str) {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let config_dir = resolve_config_dir(app)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            let config_dir = resolve_config_dir(app).map_err(std::io::Error::other)?;
             let env_backend_url = std::env::var(ENV_BACKEND_URL)
                 .ok()
                 .filter(|v| !v.trim().is_empty());
@@ -130,7 +134,7 @@ pub fn run() {
                 app_version,
                 addr_file: resolve_addr_file(),
             }))
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            .map_err(std::io::Error::other)?;
 
             let base_url = bridge_handle.active_base_url();
             let initial_url = Url::parse(&format!("{base_url}/"))

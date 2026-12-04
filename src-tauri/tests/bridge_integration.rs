@@ -8,12 +8,15 @@ use futures_util::{SinkExt, StreamExt};
 use pocketrisu_desktop_lib::bridge::{start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER};
 use pocketrisu_desktop_lib::config::{
     backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
+    save_config, DEFAULT_BACKEND_URL,
 };
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
 async fn spawn_mock_server(router: Router) -> SocketAddr {
@@ -681,4 +684,251 @@ async fn rejects_occupied_persisted_port_without_silently_replacing_saved_origin
     assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(saved_port));
 
     drop(blocker);
+}
+
+#[tokio::test]
+async fn subpath_backend_rewrites_cookie_paths_origin_referer_and_redirects() {
+    let addr_cell = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+    let addr_for_redirect = Arc::clone(&addr_cell);
+
+    let router = Router::new()
+        .route(
+            "/subpath/api/test_auth",
+            get(|| async { Json(json!({ "status": "incorrect" })) }),
+        )
+        .route(
+            "/subpath/api/session",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        header::SET_COOKIE,
+                        "risu-session=subtok; HttpOnly; SameSite=Strict; Secure; Path=/subpath",
+                    )
+                    .body(Body::from(r#"{"ok":true}"#))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/subpath/api/echo-headers",
+            get(|headers: HeaderMap| async move {
+                let get_h = |name: header::HeaderName| {
+                    headers
+                        .get(&name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                Json(json!({
+                    "origin": get_h(header::ORIGIN),
+                    "referer": get_h(header::REFERER),
+                    "cookie": get_h(header::COOKIE),
+                }))
+            }),
+        )
+        .route(
+            "/subpath/api/redirect",
+            get(move || {
+                let addr = addr_for_redirect.get().copied().unwrap();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, format!("http://{addr}/subpath/api/done?ok=1"))
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let _ = addr_cell.set(backend_addr);
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let backend_url = format!("http://{backend_addr}/subpath");
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Cookie Path=/subpath is rewritten to Path=/
+    let session_resp = client
+        .post(format!("{}/api/session", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    let set_cookie = session_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let expected_prefix = backend_cookie_prefix(&backend_url);
+    assert!(set_cookie.starts_with(&format!("{expected_prefix}risu-session=subtok")));
+    assert!(set_cookie.contains("Path=/"), "cookie was: {set_cookie}");
+    assert!(!set_cookie.contains("Path=/subpath"), "cookie was: {set_cookie}");
+
+    // 2. Loopback Origin is rewritten to upstream origin and loopback Referer is stripped
+    let cookie_pair = extract_cookie_pair(&set_cookie);
+    let echo: Value = client
+        .get(format!("{}/api/echo-headers", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header(header::REFERER, format!("{}/chat/1", bridge.base_url))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echo["origin"], format!("http://{backend_addr}"));
+    assert_eq!(echo["referer"], "");
+    assert_eq!(echo["cookie"], "risu-session=subtok");
+
+    // 3. Backend 302 Location targeting the subpath is rewritten to relative bridge path
+    let redir_resp = client
+        .get(format!("{}/api/redirect", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        redir_resp.headers().get(header::LOCATION).unwrap(),
+        "/api/done?ok=1"
+    );
+}
+
+#[tokio::test]
+async fn reset_preserves_saved_config_when_default_backend_port_is_occupied() {
+    let saved_backend = "http://127.0.0.1:16105".to_string();
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let occupied_default_port = blocker.local_addr().unwrap().port();
+    persist_backend_port(config_dir.path(), DEFAULT_BACKEND_URL, occupied_default_port).unwrap();
+    save_config(config_dir.path(), &saved_backend).unwrap();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: None,
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let reset_resp = client
+        .post(format!("{}/__desktop/api/reset", bridge.base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::CONFLICT);
+
+    let saved = load_saved_config(config_dir.path()).unwrap();
+    assert_eq!(saved.backend_url.as_deref(), Some(saved_backend.as_str()));
+    assert_eq!(bridge.active_backend_url(), saved_backend);
+    drop(blocker);
+}
+
+#[tokio::test]
+async fn negotiates_only_upstream_selected_websocket_subprotocol() {
+    let ws_router = Router::new().route(
+        "/proxy-stream-jobs/{id}/ws",
+        get(|ws: WebSocketUpgrade| async move {
+            ws.protocols(["proto-b"]).on_upgrade(|mut socket| async move {
+                let _ = socket.send(Message::Text("ok".into())).await;
+            })
+        }),
+    );
+    let backend_addr = spawn_mock_server(ws_router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/proxy-stream-jobs/job-subproto/ws",
+        bridge.addr.port()
+    );
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("sec-websocket-protocol", "proto-a, proto-b".parse().unwrap());
+
+    let (mut stream, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("proto-b")
+    );
+    let msg = stream.next().await.unwrap().unwrap();
+    assert_eq!(msg.to_text().unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn rejects_missing_or_mismatched_host_header_on_bridge() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some("http://127.0.0.1:16106".to_string()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    for raw_req in [
+        "GET /__desktop/api/status HTTP/1.1\r\nConnection: close\r\n\r\n".to_string(),
+        "GET /__desktop/api/status HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    ] {
+        let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for bad Host, got: {resp}"
+        );
+    }
 }
