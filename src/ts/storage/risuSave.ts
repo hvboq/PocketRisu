@@ -423,14 +423,25 @@ export class RisuSaveDecoder {
         //@ts-expect-error Database has required fields, but we initialize empty and populate incrementally during decode
         let db:Database = {}
         const loadedBlocks = new Set<string>();
+        const MAX_RESOLVED_REMOTES = 10000;
+        let resolvedRemotes = 0;
         while (offset < data.length) {
+            const blockStart = offset;
             try {
+                if (offset + 3 > data.length) {
+                    console.warn('Truncated RisuSave block header, stopping decode');
+                    break;
+                }
                 const type = data[offset];
                 const compression = data[offset + 1] === 1;
                 offset += 2;
 
                 const nameLength = data[offset];
                 offset += 1;
+                if (offset + nameLength + 4 > data.length) {
+                    console.warn('Truncated RisuSave block name/length, stopping decode');
+                    break;
+                }
                 const name = new TextDecoder().decode(data.subarray(offset, offset + nameLength));
                 offset += nameLength;
 
@@ -440,6 +451,10 @@ export class RisuSaveDecoder {
                 const length = new Uint32Array(newArrayBuf)[0];
                 offset += 4;
 
+                if (length > data.length - offset) {
+                    console.warn(`Truncated RisuSave block payload for ${name}, stopping decode`);
+                    break;
+                }
                 let blockData = data.subarray(offset, offset + length);
                 offset += length;
 
@@ -462,6 +477,10 @@ export class RisuSaveDecoder {
                     content: new TextDecoder().decode(blockData)
                 })   
             } catch (error) {
+                console.warn('Error reading RisuSave block:', error);
+                if (offset <= blockStart) {
+                    break;
+                }
                 continue
             }
         }
@@ -540,6 +559,9 @@ export class RisuSaveDecoder {
                     break;
                 }
                 case RisuSaveType.REMOTE:{
+                    if (++resolvedRemotes > MAX_RESOLVED_REMOTES) {
+                        throw new Error(`Exceeded maximum resolved remote blocks (${MAX_RESOLVED_REMOTES})`);
+                    }
                     const remoteInfo:{
                         v:number
                         type:RisuSaveType
@@ -572,7 +594,10 @@ export class RisuSaveDecoder {
                         data:any
                         key:string
                     } = JSON.parse(this.blocks[key].content);
-                    db[componentData.key] = componentData.data;
+                    if (!componentData?.key || componentData.key === '__proto__' || componentData.key === 'constructor' || componentData.key === 'prototype') {
+                        break;
+                    }
+                    (db as any)[componentData.key] = componentData.data;
                     break;
                 }
                 default:{

@@ -245,12 +245,20 @@ class RisuSaveDecoder {
             let type = -1;
             let name = '';
             try {
+                if (offset + 3 > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block header') });
+                    break;
+                }
                 type = data[offset];
                 const compression = data[offset + 1] === 1;
                 offset += 2;
 
                 const nameLength = data[offset];
                 offset += 1;
+                if (offset + nameLength + 4 > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block name or length') });
+                    break;
+                }
                 name = new TextDecoder().decode(data.subarray(offset, offset + nameLength));
                 offset += nameLength;
 
@@ -259,6 +267,10 @@ class RisuSaveDecoder {
                 new Uint8Array(newArrayBuf).set(lengthSubUint8Buf);
                 const length = new Uint32Array(newArrayBuf)[0];
                 offset += 4;
+                if (offset + length > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block payload') });
+                    break;
+                }
 
                 let blockData = data.subarray(offset, offset + length);
                 offset += length;
@@ -283,6 +295,8 @@ class RisuSaveDecoder {
         // this.blocks during iteration, and `for…in` semantics on a mutated
         // array are implementation-defined. The client decoder already uses
         // a numeric loop for the same reason.
+        const resolvedRemotes = new Set();
+        const MAX_RESOLVED_REMOTES = 10000;
         for (let i = 0; i < this.blocks.length; i++) {
             const key = i;
             try {
@@ -328,7 +342,12 @@ class RisuSaveDecoder {
                     }
                     case RisuSaveType.ROOT_COMPONENT: {
                         const componentData = JSON.parse(this.blocks[key].content);
-                        db[componentData.key] = componentData.data;
+                        if (typeof componentData?.key === 'string'
+                            && componentData.key !== '__proto__'
+                            && componentData.key !== 'constructor'
+                            && componentData.key !== 'prototype') {
+                            db[componentData.key] = componentData.data;
+                        }
                         break;
                     }
                     case RisuSaveType.REMOTE: {
@@ -338,6 +357,10 @@ class RisuSaveDecoder {
                         // that drops characters saved by upstream RisuAI.
                         if (!resolveRemote) break;
                         const remoteInfo = JSON.parse(this.blocks[key].content);
+                        if (!remoteInfo?.name || resolvedRemotes.has(remoteInfo.name) || resolvedRemotes.size >= MAX_RESOLVED_REMOTES) {
+                            break;
+                        }
+                        resolvedRemotes.add(remoteInfo.name);
                         const resolved = await resolveRemote(remoteInfo.name, remoteInfo.type);
                         if (!resolved) {
                             logger.warn(`[RisuSaveDecoder] Remote block ${remoteInfo.name} could not be resolved`);
@@ -634,7 +657,6 @@ function hasHeaderCaseInsensitive(headers, targetLower) {
     }
     return false;
 }
-
 function normalizeForwardHeaders(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};

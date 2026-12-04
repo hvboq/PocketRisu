@@ -809,11 +809,24 @@ export class NodeStorage{
     private async runAuthCheck(){
 
         if(!this.authChecked){
-            const data = await authRequest('/api/test_auth',{
+            const { ok, status, data } = await authRequest('/api/test_auth',{
                 headers: {
                     'risu-auth': this.cachedJwt?.token ?? ''
                 }
-            }, (res) => res.json())
+            }, async (res) => ({
+                ok: res.ok,
+                status: res.status,
+                data: await res.json().catch(() => null),
+            }))
+
+            if (!ok || !data || typeof data.status !== 'string') {
+                throw new StorageRequestError(
+                    `Authentication check failed (HTTP ${status})`,
+                    'GET /api/test_auth',
+                    status,
+                    typeof data?.error === 'string' ? data.error : undefined
+                )
+            }
 
             if(data.status === 'unset'){
                 const input = await digestPassword(await alertInput(language.setNodePassword, undefined, undefined, { hideText: true }))
@@ -841,11 +854,18 @@ export class NodeStorage{
                 await this.initSession()
                 return
             }
-            else{
+            else if(data.status === 'success'){
                 if (data.token) {
                     this.cachedJwt = { token: data.token, expiresAt: Date.now() + 5 * 60 * 1000 }
                 }
                 this.authChecked = true
+            }
+            else {
+                throw new StorageRequestError(
+                    `Unexpected authentication status: ${data.status}`,
+                    'GET /api/test_auth',
+                    status
+                )
             }
         }
         await this.initSession()

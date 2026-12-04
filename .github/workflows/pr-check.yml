@@ -52,6 +52,11 @@ jobs:
       - name: install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify server-deps sync
+        run: |
+          node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
+          diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+
       - name: Run svelte-check
         run: pnpm check
 

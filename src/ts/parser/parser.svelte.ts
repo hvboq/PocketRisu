@@ -1255,7 +1255,7 @@ export function parseMarkdownSafe(data:string, arg:{
 }
 
 
-const styleRegex = /\<style\>(.+?)\<\/style\>/gms
+const styleRegex = /<style\b[^>]*>([\s\S]*?)<\/style>/gi
 function encodeStyle(txt:string){
     return txt.replaceAll(styleRegex, (f, c1) => {
         return "<risu-style>" + Buffer.from(c1).toString('hex') + "</risu-style>"
@@ -1292,7 +1292,7 @@ function decodeStyleRule(rule:CssAtRuleAST){
         }
     }
     if(rule.type === 'import'){
-       rule.import = 'data:,'
+        rule.import = 'data:,'
     }
     return rule
 }
@@ -2175,7 +2175,7 @@ export function applyMarkdownToNode(node: Node) {
             let markdown = renderMarkdown(md, text);
             if (markdown !== text) {
                 const span = node.ownerDocument.createElement('span');
-                span.innerHTML = markdown;
+                span.innerHTML = DOMPurify.sanitize(markdown, trimPurifyConfig);
                 
                 // inherit inline style from the parent node
                 const parentStyle = (node.parentNode as HTMLElement)?.style;

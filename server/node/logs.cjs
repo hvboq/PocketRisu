@@ -70,7 +70,7 @@ const MASK_PATTERNS = [
     // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=..., ?auth=..., ?sig=...)
     { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth(?:[-_]?key)?|sig|signature)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Authorization header values (non-JSON form)
-    { re: /(Authorization\s*[:=]\s*)[^\s,;)}{]+/gi, replacement: '$1[REDACTED_TOKEN]' },
+    { re: /(Authorization\s*[:=]\s*)[^\s,;)}{&#]+/gi, replacement: '$1[REDACTED_TOKEN]' },
     // Header-style api key fields (x-goog-api-key, x-api-key, api-key, api_key, apikey) — non-JSON form
     { re: /((?:x-goog-|x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{&#]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Vendor-specific and generic secret-bearing JSON fields. Value-shape
@@ -92,6 +92,8 @@ const MASK_PATTERNS = [
     { re: /AIza[0-9A-Za-z_\-]{35}/g, replacement: '[REDACTED_API_KEY]' },
     // OpenAI-style keys (catch remaining sk- after Anthropic pattern handled)
     { re: /sk-[A-Za-z0-9_\-]{20,}/g, replacement: '[REDACTED_API_KEY]' },
+    // Query-string credentials (e.g., ?key=..., ?token=..., ?api_key=...)
+    { re: /([?&](?:api[-_]?key|key|token|access_token|auth)=)[^&\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
 ];
 
 function maskSensitive(value) {

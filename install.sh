@@ -77,7 +77,7 @@ rmdir "$KEEP_PATH" 2>/dev/null || true
 if [ -e "$KEEP_PATH" ]; then
     # Left by an interrupted install: put it into this one.
     if [ -d "$INSTALL_DIR" ]; then
-        if [ -d "$INSTALL_DIR/save" ] || [ -d "$INSTALL_DIR/backups" ]; then
+        if [ -d "$INSTALL_DIR/save" ] || [ -d "$INSTALL_DIR/backups" ] || [ -d "$INSTALL_DIR/server/node/ssl/certificate" ]; then
             error "$KEEP_PATH is left from an interrupted install, and $INSTALL_DIR has its own save/ or backups/ too. Keep the ones you want somewhere safe, remove $KEEP_PATH, run again, then move them back into $INSTALL_DIR."
         fi
         error "$KEEP_PATH holds the save/ and backups/ of an interrupted install. Remove $INSTALL_DIR, which has neither, then run again to restore them."
@@ -98,6 +98,10 @@ elif [ -d "$INSTALL_DIR" ]; then
     if [ -d "$INSTALL_DIR/backups" ]; then
         mv "$INSTALL_DIR/backups" "$KEEP_DIR/backups"
     fi
+    if [ -d "$INSTALL_DIR/server/node/ssl/certificate" ]; then
+        mkdir -p "$KEEP_DIR/ssl"
+        mv "$INSTALL_DIR/server/node/ssl/certificate" "$KEEP_DIR/ssl/certificate"
+    fi
     rm -rf "$INSTALL_DIR"
 fi
 
@@ -112,6 +116,12 @@ if [ -n "$KEEP_DIR" ]; then
     if [ -d "$KEEP_DIR/backups" ]; then
         mv "$KEEP_DIR/backups" "$INSTALL_DIR/backups"
         info "Restored existing backups/ data."
+    fi
+    if [ -d "$KEEP_DIR/ssl/certificate" ]; then
+        mkdir -p "$INSTALL_DIR/server/node/ssl"
+        mv "$KEEP_DIR/ssl/certificate" "$INSTALL_DIR/server/node/ssl/certificate"
+        rmdir "$KEEP_DIR/ssl" 2>/dev/null || true
+        info "Restored existing SSL certificate data."
     fi
     # Everything is back; a stray file left in it must not stop the install.
     rmdir "$KEEP_DIR" 2>/dev/null || warn "Remove $KEEP_DIR before the next install (save/ and backups/ are already restored)."
@@ -156,6 +166,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
             }
             if [ "$CF_OS" = "darwin" ]; then
                 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz"
+                CF_TGZ="$TMP_DIR/cloudflared.tgz"
                 info "Installing cloudflared..."
                 if download_quiet "$CF_URL" "$TMP_DIR/cloudflared.tgz"; then
                     tar -xzf "$TMP_DIR/cloudflared.tgz" -C "$INSTALL_DIR/bin/"
@@ -163,6 +174,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
                     rm -f "$TMP_DIR/cloudflared.tgz"
                     info "cloudflared installed successfully."
                 else
+                    rm -f "$CF_TGZ"
                     warn "Failed to install cloudflared. Remote access feature will be unavailable."
                 fi
             else

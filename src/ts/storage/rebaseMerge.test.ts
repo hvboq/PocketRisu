@@ -4,7 +4,7 @@ import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguo
 const clone = <T,>(value: T): T => structuredClone(value)
 const passChats = (chats: any[]) => chats
 const chr = (chaId: string, fields: Record<string, any> = {}) => ({ chaId, name: chaId.toUpperCase(), chats: [], ...fields })
-const toSave = (over: Partial<{ character: string[]; chat: [string, string][]; botPreset: boolean; modules: boolean }> = {}) => ({
+const toSave = (over: Partial<{ character: string[]; chat: [string, string][]; botPreset: boolean; modules: boolean; plugins: boolean }> = {}) => ({
     character: [], chat: [], root: false, botPreset: false, modules: false, plugins: false, pluginCustomStorage: false, ...over,
 })
 

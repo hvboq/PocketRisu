@@ -487,11 +487,11 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
                         // reconstruct the p tag
                         node.innerHTML = "";
                         for (const sentence of sentences) {
-                            const newNode = document.createElement("span");
+                            const newNode = dom.createElement("span");
                             newNode.textContent = sentence;
                             node.appendChild(newNode);
                             await translateNodeText(newNode, true);
-                            node.appendChild(document.createElement("br"));
+                            node.appendChild(dom.createElement("br"));
                         }
                     } else {
                         // Single sentence

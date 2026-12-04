@@ -63,6 +63,11 @@ const { spawn, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
 
+const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+let activeHttpServer = null;
+let activeHttpsMode = false;
+let shuttingDown = false;
+
 // Install process-level error handlers before any other init so early crashes get logged.
 installProcessHandlers();
 
@@ -295,8 +300,10 @@ function snapshotPluginSizer() {
 
 function deleteSnapshot(key) {
     const id = snapshotPluginId(key);
-    kvDel(key);
-    pluginStorage.dropSnapshot(id);
+    sqliteDb.transaction(() => {
+        kvDel(key);
+        pluginStorage.dropSnapshot(id);
+    })();
 }
 
 // Current snapshot count + two totals:
@@ -396,10 +403,11 @@ async function writePendingDb(source = 'flush') {
     clearTimeout(saveTimers[DB_HEX_KEY]);
     delete saveTimers[DB_HEX_KEY];
     const cold = !dbCache[DB_HEX_KEY];
+    let didPersist = false;
     try {
         if (dbCache[DB_HEX_KEY]) {
             await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
-            clearPersistFailure();
+            didPersist = true;
         } else if (fullChatStore && fullChatStore.size > 0) {
             // No stripped cache but chat store has data — merge and persist directly
             const raw = kvGet('database/database.bin');
@@ -415,20 +423,24 @@ async function writePendingDb(source = 'flush') {
                     }
                     throw err;
                 }
-                clearPersistFailure();
+                didPersist = true;
             }
         }
     } catch (error) {
+        logger.error(`[${source}] Error saving database.bin:`, error);
         recordPersistFailure(error, source);
         // The timer was the only record that memory is ahead of disk.
         if (cold) retryColdPersistLater(source);
         else retryDatabasePersistLater(source);
         throw error;
     }
-    try {
-        createBackupAndRotate();
-    } catch (backupErr) {
-        logger.warn(`[${source}] Backup rotation failed:`, backupErr);
+    if (didPersist) {
+        clearPersistFailure();
+        try {
+            createBackupAndRotate();
+        } catch (backupError) {
+            logger.warn(`[${source}] Backup rotation failed:`, backupError);
+        }
     }
 }
 
@@ -455,7 +467,7 @@ function retryColdPersistLater(source) {
     const timer = setTimeout(() => {
         queueStorageOperation(async () => {
             if (saveTimers[DB_HEX_KEY] !== timer) return;
-            await flushPendingDb();
+            await flushPendingDb(`${source}:retry`);
         }).catch((error) => logger.error(`[${source}] Retry failed:`, error));
     }, PERSIST_RETRY_MS);
     saveTimers[DB_HEX_KEY] = timer;
@@ -1451,9 +1463,12 @@ app.post('/api/termux-notify', async (req, res) => {
     });
 });
 
+const RAW_BINARY_EXACT_PATHS = new Set(['/api/write', '/proxy', '/proxy2']);
+const RAW_BINARY_PREFIX_PATHS = ['/api/chat-content/', '/hub-proxy/'];
 app.use((req, res, next) => {
-    // Skip express.raw() for backup import — it must stream, not buffer into memory
-    if (req.path === '/api/backup/import') return next();
+    const p = req.path;
+    const needsRaw = RAW_BINARY_EXACT_PATHS.has(p) || RAW_BINARY_PREFIX_PATHS.some((prefix) => p.startsWith(prefix));
+    if (!needsRaw) return next();
     return express.raw({ type: 'application/octet-stream', limit: '2gb' })(req, res, next);
 });
 app.use(express.text({ limit: '100mb' }));
@@ -1475,7 +1490,7 @@ if(!existsSync(savePath)){
 // stay where they were); only future backups land at the new path.
 const DEFAULT_BACKUPS_DIR = path.join(process.cwd(), "backups");
 const BACKUP_PATH_CONFIG_KEY = 'config/server-backup-path';
-const MANAGED_BACKUP_PATH_ROOTS = new Set(['server', 'dist', 'scripts', 'bin', 'node_modules', '.update-tmp']);
+const MANAGED_BACKUP_PATH_ROOTS = new Set(['server', 'dist', 'scripts', 'bin', 'node_modules', '.update-tmp', 'save']);
 // Plaintext marker the updater reads to preserve a custom in-tree backup dir
 // during in-place updates. KV lives inside the SQLite DB so the updater (which
 // runs without npm deps) can't read it; this marker bridges that gap.
@@ -1499,8 +1514,26 @@ function writeBackupPathMarker(absPath) {
     }
 }
 
+function resolveRealAncestorPath(targetPath) {
+    const fsSync = require('fs');
+    let cur = path.resolve(targetPath);
+    const tail = [];
+    while (!existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+    }
+    try {
+        cur = fsSync.realpathSync(cur);
+    } catch { /* fall back to resolved path */ }
+    return path.join(cur, ...tail);
+}
+
 function isManagedBackupPath(absPath) {
-    const rel = path.relative(process.cwd(), absPath);
+    const cwdReal = resolveRealAncestorPath(process.cwd());
+    const targetReal = resolveRealAncestorPath(absPath);
+    const rel = path.relative(cwdReal, targetReal);
     if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
     if (!rel) return true;
     return MANAGED_BACKUP_PATH_ROOTS.has(rel.split(path.sep)[0]);
@@ -1735,16 +1768,18 @@ function getSelfUpdateAssetInfo(version) {
 function isSafeInlayId(id) {
     return typeof id === 'string' &&
         id.length > 0 &&
+        !id.startsWith('.') &&
+        !id.endsWith('.') &&
+        !id.includes('..') &&
+        !id.includes(':') &&
         !id.includes('\0') &&
         !id.includes('/') &&
-        !id.includes('\\') &&
-        id !== '.' &&
-        id !== '..';
+        !id.includes('\\');
 }
 
 function normalizeInlayExt(ext) {
     if (typeof ext !== 'string') return 'bin';
-    const normalized = ext.trim().toLowerCase().replace(/^\.+/, '').replace(/[\/\\\0]/g, '');
+    const normalized = ext.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     return normalized || 'bin';
 }
 
@@ -1789,12 +1824,6 @@ function getInlayThumbPath(id, version) {
 
 async function ensureInlayDir() {
     await fs.mkdir(inlayDir, { recursive: true });
-}
-
-function ensureInlayDirSync() {
-    if (!existsSync(inlayDir)) {
-        mkdirSync(inlayDir, { recursive: true });
-    }
 }
 
 function getMimeFromExt(ext, buffer) {
@@ -1857,29 +1886,6 @@ async function resolveInlayFilePath(id) {
     }
 }
 
-function resolveInlayFilePathSync(id) {
-    if (!isSafeInlayId(id)) return null;
-    try {
-        const raw = readFileSync(getInlaySidecarPath(id), 'utf-8');
-        const parsed = JSON.parse(raw);
-        const ext = normalizeInlayExt(parsed?.ext);
-        const candidate = getInlayFilePath(id, ext);
-        if (existsSync(candidate)) return candidate;
-    } catch {}
-    // Fallback: scan directory
-    try {
-        const entries = readdirSync(inlayDir, { withFileTypes: true });
-        const match = entries.find((entry) => (
-            entry.isFile() &&
-            entry.name.startsWith(`${id}.`) &&
-            entry.name !== `${id}.meta.json`
-        ));
-        return match ? path.join(inlayDir, match.name) : null;
-    } catch {
-        return null;
-    }
-}
-
 async function readInlayFile(id) {
     const filePath = await resolveInlayFilePath(id);
     if (!filePath) return null;
@@ -1905,18 +1911,6 @@ async function writeInlaySidecar(id, info) {
         width: typeof info?.width === 'number' ? info.width : undefined,
     };
     await fs.writeFile(getInlaySidecarPath(id), JSON.stringify(sidecar));
-}
-
-function writeInlaySidecarSync(id, info) {
-    ensureInlayDirSync();
-    const sidecar = {
-        ext: normalizeInlayExt(info?.ext),
-        name: typeof info?.name === 'string' ? info.name : id,
-        type: typeof info?.type === 'string' ? info.type : 'image',
-        height: typeof info?.height === 'number' ? info.height : undefined,
-        width: typeof info?.width === 'number' ? info.width : undefined,
-    };
-    writeFileSync(getInlaySidecarPath(id), JSON.stringify(sidecar));
 }
 
 async function writeInlayFile(id, ext, buffer, info = null) {
@@ -1947,17 +1941,6 @@ async function writeInlayFile(id, ext, buffer, info = null) {
     }
 }
 
-function writeInlayFileSync(id, ext, buffer, info = null) {
-    ensureInlayDirSync();
-    deleteInlayRawFileSync(id);
-    const normalizedExt = normalizeInlayExt(ext);
-    writeFileSync(getInlayFilePath(id, normalizedExt), Buffer.from(buffer));
-    writeInlaySidecarSync(id, {
-        ...(info || {}),
-        ext: normalizedExt,
-    });
-}
-
 async function deleteInlayRawFile(id) {
     const filePath = await resolveInlayFilePath(id);
     if (!filePath) return;
@@ -1966,33 +1949,9 @@ async function deleteInlayRawFile(id) {
     await fs.unlink(filePath).catch(() => {});
 }
 
-function deleteInlayRawFileSync(id) {
-    const filePath = resolveInlayFilePathSync(id);
-    if (!filePath) return;
-    try {
-        unlinkSync(getInlayThumbPath(id, inlaySourceVersion(statSync(filePath))));
-    } catch {
-        // ignore
-    }
-    try {
-        unlinkSync(filePath);
-    } catch {
-        // ignore
-    }
-}
-
 async function deleteInlayFile(id) {
     await deleteInlayRawFile(id);
     await fs.unlink(getInlaySidecarPath(id)).catch(() => {});
-}
-
-function deleteInlayFileSync(id) {
-    deleteInlayRawFileSync(id);
-    try {
-        unlinkSync(getInlaySidecarPath(id));
-    } catch {
-        // ignore
-    }
 }
 
 async function listInlayFiles() {
@@ -2005,8 +1964,10 @@ async function listInlayFiles() {
             !entry.name.endsWith('.meta.json')
         ))
         .map((entry) => {
-            const ext = normalizeInlayExt(path.extname(entry.name).slice(1));
-            const id = entry.name.slice(0, -(ext.length + 1));
+            const dotIdx = entry.name.lastIndexOf('.');
+            const id = dotIdx === -1 ? entry.name : entry.name.slice(0, dotIdx);
+            const rawExt = dotIdx === -1 ? '' : entry.name.slice(dotIdx + 1);
+            const ext = normalizeInlayExt(rawExt);
             return { id, ext, filePath: path.join(inlayDir, entry.name) };
         })
         .filter((entry) => isSafeInlayId(entry.id));
@@ -2134,6 +2095,7 @@ async function fetchLatestRelease(lang) {
 // Sessions are persisted to disk so they survive server restarts.
 const SESSION_FILE = path.join(process.cwd(), 'save', '__sessions')
 const sessions = new Map() // token → expiresAt (ms)
+const MAX_SESSIONS = 64
 
 function loadSessions() {
     try {
@@ -2142,12 +2104,18 @@ function loadSessions() {
         for (const [token, exp] of JSON.parse(raw)) {
             if (exp > now) sessions.set(token, exp)
         }
+        while (sessions.size > MAX_SESSIONS) {
+            sessions.delete(sessions.keys().next().value)
+        }
     } catch { /* file missing or corrupt – start fresh */ }
 }
 
 function saveSessions() {
-    try { writeFileSync(SESSION_FILE, JSON.stringify([...sessions]), { mode: 0o600 }) }
-    catch { /* non-critical */ }
+    try {
+        const tmp = `${SESSION_FILE}.${process.pid}.tmp`
+        writeFileSync(tmp, JSON.stringify([...sessions]), { encoding: 'utf-8', mode: 0o600 })
+        require('fs').renameSync(tmp, SESSION_FILE)
+    } catch { /* non-critical */ }
 }
 
 loadSessions()
@@ -2344,6 +2312,15 @@ const loginRouteLimiter = rateLimit({
     validate: { xForwardedForHeader: false }
 });
 
+const refreshRouteLimiter = rateLimit({
+    windowMs: 30 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many refresh attempts. Please wait and try again later.' },
+    validate: { xForwardedForHeader: false }
+});
+
 // Hex `file-path` headers are case-insensitive to decode but dbCache is keyed
 // by the raw string, so an upper-case header would get its own cache entry
 // and dodge every check that reads the canonical (lower-case) key.
@@ -2353,12 +2330,6 @@ function normalizeFilePathHeader(value) {
 
 function isHex(str) {
     return hexRegex.test(str.toUpperCase().trim());
-}
-
-async function hashJSON(json){
-    const hash = nodeCrypto.createHash('sha256');
-    hash.update(JSON.stringify(json));
-    return hash.digest('hex');
 }
 
 // NodeOnly: server-issued JWT (see jwt_secret comment above)
@@ -2483,15 +2454,32 @@ function isPrivateIPv4Host(hostname) {
     if (a === 0) return true;
     if (a === 192 && b === 168) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 169 && b === 254) return true;
+    if (a === 169 && b === 254) {
+        // Exclude cloud metadata endpoint 169.254.169.254 from "local network" allowlist.
+        return !(octets[2] === 169 && octets[3] === 254);
+    }
     return false;
+}
+
+function decodeHexMappedIpv4(mapped) {
+    const parts = mapped.split(':');
+    if (parts.length !== 2) return null;
+    const hi = Number.parseInt(parts[0], 16);
+    const lo = Number.parseInt(parts[1], 16);
+    if (!Number.isInteger(hi) || !Number.isInteger(lo) || hi < 0 || hi > 0xffff || lo < 0 || lo > 0xffff) {
+        return null;
+    }
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
 function isLocalNetworkHost(hostname) {
     if (typeof hostname !== 'string' || hostname.trim() === '') {
         return false;
     }
-    const normalizedHost = hostname.toLowerCase().replace(/\.$/, '').split('%')[0];
+    const bare = hostname.startsWith('[') && hostname.endsWith(']')
+        ? hostname.slice(1, -1)
+        : hostname;
+    const normalizedHost = bare.toLowerCase().replace(/\.$/, '').split('%')[0];
     if (normalizedHost === 'localhost' || normalizedHost === '::1' || normalizedHost.endsWith('.local')) {
         return true;
     }
@@ -2510,7 +2498,11 @@ function isLocalNetworkHost(hostname) {
     if (net.isIP(normalizedHost) === 6) {
         if (normalizedHost.startsWith('::ffff:')) {
             const mapped = normalizedHost.substring(7);
-            return net.isIP(mapped) === 4 && isPrivateIPv4Host(mapped);
+            if (net.isIP(mapped) === 4) {
+                return isPrivateIPv4Host(mapped);
+            }
+            const dotted = decodeHexMappedIpv4(mapped);
+            return dotted !== null && isPrivateIPv4Host(dotted);
         }
         if (normalizedHost.startsWith('fc') || normalizedHost.startsWith('fd')) {
             return true;
@@ -2899,10 +2891,12 @@ function toColdStorageBackupName(storageKey) {
     return `${normalizeColdStorageStorageKey(storageKey)}.json`;
 }
 
+const COLD_STORAGE_MAX_GUNZIP_BYTES = 512 * 1024 * 1024;
+
 function parseColdStorageJsonBuffer(buffer, sourceLabel, options = {}) {
     const { allowPlainJson = false } = options;
     try {
-        const decompressed = zlib.gunzipSync(buffer);
+        const decompressed = zlib.gunzipSync(buffer, { maxOutputLength: COLD_STORAGE_MAX_GUNZIP_BYTES });
         return {
             coldData: JSON.parse(decompressed.toString('utf-8')),
             format: 'gzip',
@@ -3109,6 +3103,7 @@ async function importBackupFromSource(dataSource, options) {
 
 async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
     const BATCH_SIZE = 5000;
+    const BATCH_MAX_BYTES = 64 * 1024 * 1024;
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
     // database.risudat) far exceeds chunk size.
@@ -3125,7 +3120,8 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     let encryptedMarker = false;
     let assetsRestored = 0;
     let bytesReceived = 0;
-    let batchCount = 0;
+    let pendingKvWrites = [];
+    let pendingKvBytes = 0;
     const seenEntryNames = new Set();
     const importedInlayIds = new Set();
     const importedSidecarIds = new Set();
@@ -3196,21 +3192,12 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     // within the last few minutes, leaving no pre-import copy to restore.
     preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
 
-    let pendingKvBatch = [];
-    let pendingKvBatchBytes = 0;
     const flushKvBatch = sqliteDb.transaction((items) => {
-        for (const { storageKey, storageValue } of items) {
-            if (kvGetUpdatedAt(storageKey) === null) createdKeys.add(storageKey);
-            kvSet(storageKey, storageValue);
-            importedKeys.add(storageKey);
+        for (const item of items) {
+            if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
+            kvSet(item.key, item.value);
         }
     });
-    function commitPendingKvBatch() {
-        if (pendingKvBatch.length === 0) return;
-        flushKvBatch(pendingKvBatch);
-        pendingKvBatch = [];
-        pendingKvBatchBytes = 0;
-    }
 
     try {
         for await (const chunk of dataSource) {
@@ -3327,19 +3314,19 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                                 parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
                             )
                             : data;
-                        pendingKvBatch.push({ storageKey, storageValue });
-                        pendingKvBatchBytes += storageValue.length;
+                        importedKeys.add(storageKey);
+                        pendingKvWrites.push({ key: storageKey, value: Buffer.from(storageValue) });
+                        pendingKvBytes += storageValue.length;
                         assetsRestored += 1;
                     }
                 }
-
-                batchCount++;
-                if (batchCount >= BATCH_SIZE || pendingKvBatchBytes >= 16 * 1024 * 1024) {
-                    commitPendingKvBatch();
-                    batchCount = 0;
-                }
             });
-            commitPendingKvBatch();
+
+            if (pendingKvWrites.length >= BATCH_SIZE || pendingKvBytes >= BATCH_MAX_BYTES) {
+                flushKvBatch(pendingKvWrites);
+                pendingKvWrites = [];
+                pendingKvBytes = 0;
+            }
 
             if (remaining.length === 0) {
                 nextEntryThreshold = 8;
@@ -3358,6 +3345,9 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                         nextEntryThreshold = headerEnd;
                     } else {
                         const dataLen = remaining.readUInt32LE(4 + nameLen);
+                        if (maxBytes > 0 && bytesReceived - remaining.length + headerEnd + dataLen > maxBytes) {
+                            throw new Error(`Backup exceeds max allowed size (${maxBytes} bytes)`);
+                        }
                         nextEntryThreshold = headerEnd + dataLen;
                     }
                 }
@@ -3379,19 +3369,27 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         // left /api/read failing with 500 on every boot — infinite loading
         // with no way back from the UI.
         await assertBackupDatabaseDecodable(pendingDatabase);
+
         for (const [id, info] of legacyInlayInfoMap.entries()) {
             if (importedInlayIds.has(id) && !importedSidecarIds.has(id)) {
                 writeStagingSidecarSync(id, info);
             }
         }
         sqliteDb.transaction(() => {
-            commitPendingKvBatch();
+            if (pendingKvWrites.length > 0) {
+                for (const item of pendingKvWrites) {
+                    if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
+                    kvSet(item.key, item.value);
+                }
+                pendingKvWrites = [];
+                pendingKvBytes = 0;
+            }
             kvSet('database/database.bin', pendingDatabase);
             // Backup = full replace, same as assets/. The .bin carries plugin
             // storage inside database.risudat (export reassembles it there, never
             // as kv entries), so decodeDatabaseWithPersistentChatIds below
             // re-splits it. Cleared only in the FINAL transaction, after the
-            // stream validated: entries are committed in BATCH_SIZE batches, so a
+            // stream validated: entries are committed in batches, so a
             // delete in the first batch would survive a later truncation failure
             // and leave the old database.bin with its plugin rows gone. Dropping
             // the marker with the prefix makes the re-split a first migration
@@ -3507,36 +3505,42 @@ app.get('/', async (req, res, next) => {
 })
 
 async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = false, maxExpiredAgeSec = 7 * 24 * 60 * 60} = {}){
+    const fail = (status, error) => {
+        if (returnOnlyStatus) return false;
+        res.status(status).send({ error });
+        return false;
+    };
     try {
         if(!jwtSecret){
-            if(returnOnlyStatus) return false;
-            res.status(500).send({ error:'Server auth misconfigured' });
-            return false;
+            return fail(500, 'Server auth misconfigured');
         }
         const authHeader = req.headers['risu-auth'];
 
         if(typeof authHeader !== 'string' || !authHeader){
             console.log('No auth header')
-            if(returnOnlyStatus){
-                return false;
-            }
-            res.status(400).send({
-                error:'No auth header'
-            });
-            return false
+            return fail(400, 'No auth header');
         }
 
         const segments = authHeader.split('.');
         if (segments.length !== 3 || !segments[0] || !segments[1] || !segments[2]) {
-            if (returnOnlyStatus) return false;
-            res.status(400).send({ error: 'Invalid Token' });
-            return false;
+            return fail(400, 'Invalid Token');
         }
         const [
             jsonHeaderB64,
             jsonPayloadB64,
             signatureB64,
         ] = segments;
+
+        // Verify signature before parsing JSON payload or checking claims.
+        const expectedSig = nodeCrypto.createHmac('sha256', jwtSecret)
+            .update(`${jsonHeaderB64}.${jsonPayloadB64}`)
+            .digest()
+        const actualSig = Buffer.from(signatureB64, 'base64url')
+
+        if(expectedSig.length !== actualSig.length || !nodeCrypto.timingSafeEqual(expectedSig, actualSig)){
+            console.log('Invalid signature')
+            return fail(400, 'Invalid Signature');
+        }
 
         let jsonHeader;
         let jsonPayload;
@@ -3547,74 +3551,33 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
             //iat, exp
             jsonPayload = JSON.parse(Buffer.from(jsonPayloadB64, 'base64url').toString('utf-8'));
         } catch {
-            if (returnOnlyStatus) return false;
-            res.status(400).send({ error: 'Invalid Token' });
-            return false;
+            return fail(400, 'Invalid Token');
         }
 
-        //check signature (HMAC-SHA256) before trusting payload claims
-        if(!jsonHeader || jsonHeader.alg !== "HS256"){
+        if (!jsonHeader || jsonHeader.alg !== "HS256") {
             console.log('Unsupported algorithm')
-            if(returnOnlyStatus){
-                return false;
-            }
-            res.status(400).send({
-                error:'Unsupported Algorithm'
-            });
-            return false
+            return fail(400, 'Unsupported Algorithm');
         }
 
-        const expectedSig = nodeCrypto.createHmac('sha256', jwtSecret)
-            .update(`${jsonHeaderB64}.${jsonPayloadB64}`)
-            .digest()
-        const actualSig = Buffer.from(signatureB64, 'base64url')
-
-        if(expectedSig.length !== actualSig.length || !nodeCrypto.timingSafeEqual(expectedSig, actualSig)){
-            console.log('Invalid signature')
-            if(returnOnlyStatus){
-                return false;
-            }
-            res.status(400).send({
-                error:'Invalid Signature'
-            });
-            return false
-        }
-
-        if(!jsonPayload || typeof jsonPayload.exp !== 'number' || !Number.isFinite(jsonPayload.exp)){
-            if (returnOnlyStatus) return false;
-            res.status(400).send({ error: 'Invalid Token' });
-            return false;
+        if (!jsonPayload || typeof jsonPayload.exp !== 'number' || !Number.isFinite(jsonPayload.exp)) {
+            return fail(400, 'Invalid Token');
         }
 
         //check expiration
         const now = Math.floor(Date.now() / 1000);
-        if(!allowExpired){
-            if(jsonPayload.exp < now){
+        if (!allowExpired) {
+            if (jsonPayload.exp < now) {
                 console.log('Token expired')
-                if(returnOnlyStatus){
-                    return false;
-                }
-                res.status(400).send({
-                    error:'Token Expired'
-                });
-                return false
+                return fail(400, 'Token Expired');
             }
         } else if (maxExpiredAgeSec > 0 && (now - jsonPayload.exp) > maxExpiredAgeSec) {
-            if (returnOnlyStatus) return false;
-            res.status(400).send({ error: 'Token Expired' });
-            return false;
+            return fail(400, 'Token Expired');
         }
 
         return true
     } catch (error) {
         console.log(error)
-        if(returnOnlyStatus){
-            return false;
-        }
-        res.status(500).send({
-            error:'Internal Server Error'
-        });
-        return false
+        return fail(500, 'Internal Server Error');
     }
 }
 
@@ -3673,6 +3636,20 @@ function sendProxyResponseHeaders(originalResponse, res) {
     res.status(originalResponse.status);
 }
 
+function isAllowedServerRegisterHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/\.+$/, '');
+    return h === 'sv.risuai.xyz' || h === 'risuai.xyz' || h === 'sionyw.com'
+        || h.endsWith('.risuai.xyz') || h.endsWith('.sionyw.com');
+}
+
+function isBlockedProxyMetadataHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+    return h === '169.254.169.254'
+        || h === '::ffff:169.254.169.254'
+        || h === '::ffff:a9fe:a9fe'
+        || h === 'metadata.google.internal';
+}
+
 const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
@@ -3684,6 +3661,22 @@ const reverseProxyFunc = async (req, res, next) => {
         });
         return;
     }
+    if (isBlockedProxyMetadataHost(parsedTargetUrl.hostname)) {
+        return res.status(400).send({ error: 'Disallowed target URL' });
+    }
+
+    let rawHeader;
+    if (req.headers['risu-header']) {
+        try {
+            rawHeader = JSON.parse(decodeURIComponent(req.headers['risu-header']));
+        } catch {
+            return res.status(400).send({ error: 'Invalid risu-header' });
+        }
+    } else {
+        rawHeader = req.headers;
+    }
+    const header = normalizeForwardHeaders(rawHeader);
+
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
     // A client-configured total timeout longer than the default idle bound
@@ -3699,13 +3692,16 @@ const reverseProxyFunc = async (req, res, next) => {
             clientIp: req.ip,
         });
 
-        if (req.headers['authorization']?.startsWith('X-SERVER-REGISTER')) {
+        if (req.method !== 'GET' && req.method !== 'HEAD'
+            && req.headers['authorization']?.startsWith('X-SERVER-REGISTER')) {
             for (const key of Object.keys(header)) {
                 if (key.toLowerCase() === 'authorization') {
                     delete header[key];
                 }
             }
-            if (parsedTargetUrl.origin === 'https://sv.risuai.xyz' && existsSync(authCodePath)) {
+            if (parsedTargetUrl.protocol === 'https:'
+                && isAllowedServerRegisterHost(parsedTargetUrl.hostname)
+                && existsSync(authCodePath)) {
                 const authCode = await fs.readFile(authCodePath, {
                     encoding: 'utf-8'
                 });
@@ -3763,75 +3759,6 @@ const reverseProxyFunc = async (req, res, next) => {
         // Express error middleware knows to skip. The cause chain is preserved
         // via formatErrorWithCause in normalizeArgs.
         logger.error(`[Proxy] ${req.method} ${urlParam}`, err);
-        next(err);
-        return;
-    } finally {
-        idle.cleanup();
-        timeout.cleanup();
-    }
-}
-
-const reverseProxyFunc_get = async (req, res, next) => {
-    if(!await checkAuth(req, res)){
-        return;
-    }
-    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
-    if (urlError) {
-        res.status(400).send({
-            error: urlError
-        });
-        return;
-    }
-    const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
-    const timeout = createTimeoutController(timeoutMs);
-    // A client-configured total timeout longer than the default idle bound
-    // (localNetworkTimeoutSec up to 3600s) must not be undercut by it.
-    const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
-    const idle = createIdleWatchdog(idleMs, timeout.signal);
-    abortUpstreamOnClientClose(res, idle);
-    let originalResponse;
-    try {
-        const header = buildReverseProxyHeaders(req.headers, {
-            risuHeaderRaw: req.headers['risu-header'],
-            clientIp: req.ip,
-        });
-        // make request to original server
-        originalResponse = await fetch(urlParam, {
-            method: 'GET',
-            headers: header,
-            signal: idle.signal
-        });
-        sendProxyResponseHeaders(originalResponse, res);
-        // send response body to client (204/304 responses have null body)
-        if (originalResponse.body) {
-            await pipeline(originalResponse.body, idle.transform(), res);
-        } else {
-            res.end();
-        }
-    }
-    catch (err) {
-        if (err?.statusCode === 400) {
-            if (!res.headersSent) {
-                res.status(400).send({ error: err.message });
-            }
-            return;
-        }
-        if (err?.name === 'AbortError') {
-            // The client left; there is no one to send an error to.
-            if (res.destroyed) return;
-            if (!res.headersSent) {
-                res.status(504).send({
-                    error: idle.idle()
-                        ? `Proxy upstream sent nothing for ${idleMs}ms`
-                        : timeoutMs
-                            ? `Proxy request timed out after ${timeoutMs}ms`
-                            : 'Proxy request aborted'
-                });
-            } else {
-                res.end();
-            }
-            return;
-        }
         next(err);
         return;
     } finally {
@@ -3908,6 +3835,8 @@ async function hubProxyFunc(req, res) {
         'content-length',
         'transfer-encoding',
         'set-cookie',
+        'content-security-policy',
+        'content-security-policy-report-only',
     ];
 
     try {
@@ -3941,28 +3870,30 @@ async function hubProxyFunc(req, res) {
         }
         const requestBody = serializeForwardBody(req.method, req.body, req.headers['content-type']);
 
-        let finalResponse = await fetch(externalURL, {
+        const response = await fetch(externalURL, {
             method: req.method,
             headers: headersToSend,
             body: requestBody,
             redirect: 'manual',
-            signal: AbortSignal.timeout(30_000),
+            signal: AbortSignal.timeout(60_000),
             duplex: 'half'
         });
 
-        if (finalResponse.status >= 300 && finalResponse.status < 400 && finalResponse.headers.get('location')) {
-            const redirectUrl = new URL(finalResponse.headers.get('location'), externalURL);
+        let finalResponse = response;
+        if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
+            const redirectUrl = new URL(response.headers.get('location'), externalURL);
             if (redirectUrl.origin !== hubOrigin) {
+                await response.body?.cancel().catch(() => {});
                 res.status(502).send({ error: 'Hub redirected to a different origin' });
                 return;
             }
-            const newHeaders = { ...headersToSend };
+            await response.body?.cancel().catch(() => {});
             finalResponse = await fetch(redirectUrl, {
                 method: req.method,
-                headers: newHeaders,
+                headers: { ...headersToSend },
                 body: requestBody,
                 redirect: 'manual',
-                signal: AbortSignal.timeout(30_000),
+                signal: AbortSignal.timeout(60_000),
                 duplex: 'half'
             });
         }
@@ -3993,26 +3924,25 @@ async function hubProxyFunc(req, res) {
     }
 }
 
-app.get('/proxy', reverseProxyFunc_get);
-app.get('/proxy2', reverseProxyFunc_get);
-app.get('/hub-proxy/*', hubProxyFunc);
+app.get('/proxy', asyncRoute(reverseProxyFunc));
+app.get('/proxy2', asyncRoute(reverseProxyFunc));
+app.get('/hub-proxy/*', asyncRoute(hubProxyFunc));
 
-app.post('/proxy', reverseProxyFunc);
-app.post('/proxy2', reverseProxyFunc);
-app.put('/proxy', reverseProxyFunc);
-app.put('/proxy2', reverseProxyFunc);
-app.patch('/proxy', reverseProxyFunc);
-app.patch('/proxy2', reverseProxyFunc);
-app.delete('/proxy', reverseProxyFunc);
-app.delete('/proxy2', reverseProxyFunc);
-app.post('/hub-proxy/*', hubProxyFunc);
+app.post('/proxy', asyncRoute(reverseProxyFunc));
+app.post('/proxy2', asyncRoute(reverseProxyFunc));
+app.put('/proxy', asyncRoute(reverseProxyFunc));
+app.put('/proxy2', asyncRoute(reverseProxyFunc));
+app.patch('/proxy', asyncRoute(reverseProxyFunc));
+app.patch('/proxy2', asyncRoute(reverseProxyFunc));
+app.delete('/proxy', asyncRoute(reverseProxyFunc));
+app.delete('/proxy2', asyncRoute(reverseProxyFunc));
+app.post('/hub-proxy/*', asyncRoute(hubProxyFunc));
 
 // --- Proxy Stream Job endpoints ---
-app.post('/proxy-stream-jobs', async (req, res, next) => {
-    try {
-        if (!await checkProxyAuth(req, res)) {
-            return;
-        }
+app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
+    if (!await checkProxyAuth(req, res)) {
+        return;
+    }
 
         const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
         const url = sanitizeTargetUrl(rawUrl);
@@ -4051,33 +3981,26 @@ app.post('/proxy-stream-jobs', async (req, res, next) => {
             clientIp: req.ip
         });
 
-        res.send({
-            jobId: job.id,
-            heartbeatSec: job.heartbeatSec
-        });
-    } catch (err) {
-        next(err);
-    }
-});
+    res.send({
+        jobId: job.id,
+        heartbeatSec: job.heartbeatSec
+    });
+}));
 
-app.delete('/proxy-stream-jobs/:jobId', async (req, res, next) => {
-    try {
-        if (!await checkProxyAuth(req, res)) {
-            return;
-        }
-        const job = proxyStreamJobs.get(req.params.jobId);
-        if (!job) {
-            res.send({ success: true });
-            return;
-        }
-        job.abortController.abort();
-        markJobDone(job);
-        cleanupJob(job.id);
-        res.send({ success: true });
-    } catch (err) {
-        next(err);
+app.delete('/proxy-stream-jobs/:jobId', asyncRoute(async (req, res) => {
+    if (!await checkProxyAuth(req, res)) {
+        return;
     }
-});
+    const job = proxyStreamJobs.get(req.params.jobId);
+    if (!job) {
+        res.send({ success: true });
+        return;
+    }
+    job.abortController.abort();
+    markJobDone(job);
+    cleanupJob(job.id);
+    res.send({ success: true });
+}));
 
 // --- Model Job endpoints (durable server-side model-preset relay) ---
 // Recorder pattern: the server makes the provider request, streams the bytes
@@ -4100,75 +4023,61 @@ modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 //     }
 // })
 
-app.get('/api/test_auth', async (req, res, next) => {
-    try {
-        res.setHeader('cache-control', 'no-store');
-        if(!password){
-            res.send({status: 'unset'})
-        }
-        else if(!await checkAuth(req, res, true)){
-            // JWT missing/invalid – fall back to session cookie (survives page refresh)
-            const sessionToken = parseSessionCookie(req)
-            if (sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now()) {
-                res.send({status: 'success', token: createServerJwt()})
-            } else {
-                res.send({status: 'incorrect'})
-            }
-        }
-        else{
+app.get('/api/test_auth', asyncRoute(async(req, res) => {
+    res.setHeader('cache-control', 'no-store');
+    if(!password){
+        res.send({status: 'unset'})
+    }
+    else if(!await checkAuth(req, res, true)){
+        // JWT missing/invalid – fall back to session cookie (survives page refresh)
+        const sessionToken = parseSessionCookie(req)
+        if (sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now()) {
             res.send({status: 'success', token: createServerJwt()})
+        } else {
+            res.send({status: 'incorrect'})
         }
-    } catch (error) {
-        next(error);
     }
-})
+    else{
+        res.send({status: 'success', token: createServerJwt()})
+    }
+}))
 
-app.post('/api/login', loginRouteLimiter, async (req, res, next) => {
-    try {
-        res.setHeader('cache-control', 'no-store');
-        if(password === ''){
-            res.status(400).send({error: 'Password not set'})
-            return;
-        }
-        if(typeof req.body?.password !== 'string'){
-            res.status(400).send({error: 'Password must be a string'})
-            return;
-        }
-        if(timingSafeStringEqual(req.body.password.trim(), password.trim())){
-            res.send({status:'success', token: createServerJwt()})
-        }
-        else{
-            res.status(400).send({error: 'Password incorrect'})
-        }
-    } catch (error) {
-        next(error);
+app.post('/api/login', loginRouteLimiter, asyncRoute(async (req, res) => {
+    res.setHeader('cache-control', 'no-store');
+    if(password === ''){
+        res.status(400).send({error: 'Password not set'})
+        return;
     }
-})
+    if(typeof req.body?.password !== 'string'){
+        res.status(400).send({error: 'Password must be a string'})
+        return;
+    }
+    if(timingSafeStringEqual(req.body.password.trim(), password.trim())){
+        res.send({status:'success', token: createServerJwt()})
+    }
+    else{
+        res.status(400).send({error: 'Password incorrect'})
+    }
+}))
 
 // NodeOnly: token refresh endpoint (pairs with server-side JWT)
-app.post('/api/token/refresh', async (req, res, next) => {
-    try {
-        res.setHeader('cache-control', 'no-store');
-        if (!await checkAuth(req, res, false, {allowExpired: true})) return
-        res.json({ token: createServerJwt() })
-    } catch (error) {
-        next(error);
-    }
-})
+app.post('/api/token/refresh', refreshRouteLimiter, asyncRoute(async (req, res) => {
+    res.setHeader('cache-control', 'no-store');
+    if (!await checkAuth(req, res, false, {allowExpired: true})) return
+    res.json({ token: createServerJwt() })
+}))
 
 // Reload-on-return check: side-effect-free writer-lock state for this session.
 // The client calls it when the tab regains visibility/focus and reloads ONLY
 // on 'stale' — before the user has done anything, so nothing is lost.
-app.get('/api/session/lock-status', async (req, res) => {
+app.get('/api/session/lock-status', asyncRoute(async (req, res) => {
     if (!await checkAuth(req, res)) return
     const id = req.headers['x-session-id']
     // During an account import every open page reloads into the import screen.
     res.json({ state: risuAccountImport.isBlocking() ? 'stale' : sessionLock.peek(typeof id === 'string' ? id : '') })
-})
+}))
 
-// "Keep using this tab" from the deactivated dialog: hands the write lock to
-// the id the tab boots with after its reload (session-lock.cjs claim()).
-app.post('/api/session/claim', async (req, res) => {
+app.post('/api/session/claim', asyncRoute(async (req, res) => {
     if (!await checkAuth(req, res)) return
     if (risuAccountImport.isBlocking()) {
         res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
@@ -4183,11 +4092,6 @@ app.post('/api/session/claim', async (req, res) => {
         res.status(409).json({ error: 'Session id already in use' })
         return
     }
-    // Writes accepted before the claim may still be under way. Answer once
-    // they have landed, so the reload that follows reads them instead of a
-    // copy it would later save over them: it boots as the holder, so no
-    // stale check would stop it. If they take too long, refuse and give the
-    // lock back; the client then keeps its old id and that page stays stale.
     if (!await whenSessionWritesIdle(() => {})) {
         sessionLock.unclaim(id)
         res.status(503).json({ error: 'Earlier writes are still in progress' })
@@ -4196,35 +4100,33 @@ app.post('/api/session/claim', async (req, res) => {
     await queueStorageOperation(async () => {})
     console.log('[Session] Write lock claimed by user request')
     res.json({ ok: true })
-})
+}))
 
-// ── Session cookie issuance (F-0) ──────────────────────────────────────────
-// Called once after JWT auth succeeds. Issues a long-lived cookie so that
-// <img src="/api/asset/..."> requests can be authenticated without JS.
-app.post('/api/session', async (req, res) => {
+app.post('/api/session', asyncRoute(async (req, res) => {
     if (!await checkAuth(req, res)) return
     const clientSessionId = req.headers['x-session-id']
     if (typeof clientSessionId === 'string') {
-        // Registers the boot; takes the lock only if nobody holds it. The
-        // page reads its data after this answer, so writes still under way
-        // land first; if they take too long, the boot counts as stale.
         const register = () => sessionLock.register(clientSessionId)
         if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
         console.log('[Session] Session boot registered')
     }
     const token = nodeCrypto.randomBytes(32).toString('hex')
     const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
-    sessions.set(token, expiresAt)
-    // Prune stale sessions (bounded by single-user usage, safe to do inline)
+    const now = Date.now()
     for (const [t, exp] of sessions) {
-        if (exp < Date.now()) sessions.delete(t)
+        if (exp < now) sessions.delete(t)
     }
+    while (sessions.size >= MAX_SESSIONS) {
+        sessions.delete(sessions.keys().next().value)
+    }
+    sessions.set(token, expiresAt)
     saveSessions()
     const maxAge = 7 * 24 * 60 * 60 // seconds
-    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
-    res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}; Path=/${isHttps ? '; Secure' : ''}`)
+    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+    const secureFlag = isHttps ? '; Secure' : ''
+    res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict${secureFlag}; Max-Age=${maxAge}; Path=/`)
     res.json({ ok: true })
-})
+}))
 
 // ── Direct asset serving (F-1) ─────────────────────────────────────────────
 // Serves KV-stored assets as proper HTTP responses with long-term caching.
@@ -4316,8 +4218,21 @@ async function generateThumbnail(buffer) {
 
 const ALLOWED_ASSET_KEY_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'remotes/'];
 
+function safeAssetMime(mime) {
+    const lower = String(mime || '').split(';')[0].trim().toLowerCase();
+    if (!lower || lower === 'text/html' || lower === 'application/xhtml+xml'
+        || lower === 'image/svg+xml' || lower === 'text/xml' || lower === 'application/xml'
+        || lower.includes('javascript') || lower.includes('ecmascript')) {
+        return 'application/octet-stream';
+    }
+    return lower;
+}
+
 app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
     try {
+        if (!isHex(req.params.hexKey || '')) {
+            return res.status(400).set('Cache-Control', 'no-store').end()
+        }
         const key = Buffer.from(req.params.hexKey, 'hex').toString('utf-8')
         if (!ALLOWED_ASSET_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))) {
             return res.status(403).set('Cache-Control', 'no-store').json({ error: 'Forbidden asset key' })
@@ -4329,10 +4244,13 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             if (file) {
                 const etag = `"${Math.floor(file.mtimeMs)}"`
                 if (req.headers['if-none-match'] === etag) {
-                    return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
+                    return res.status(304).set({
+                        'Cache-Control': 'private, max-age=31536000, immutable',
+                        'X-Content-Type-Options': 'nosniff',
+                    }).end()
                 }
                 res.set({
-                    'Content-Type': file.mime,
+                    'Content-Type': safeAssetMime(file.mime),
                     'Cache-Control': 'private, max-age=31536000, immutable',
                     'X-Content-Type-Options': 'nosniff',
                     'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -4354,7 +4272,10 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             const stat = await fs.stat(filePath)
             const etag = `"thumb-${Math.floor(stat.mtimeMs)}"`
             if (req.headers['if-none-match'] === etag) {
-                return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
+                return res.status(304).set({
+                    'Cache-Control': 'private, max-age=31536000, immutable',
+                    'X-Content-Type-Options': 'nosniff',
+                }).end()
             }
             const thumb = await getInlayThumbnail(id, filePath, inlaySourceVersion(stat))
             res.set({
@@ -4373,7 +4294,10 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
 
         const etag = `"${updatedAt}"`
         if (req.headers['if-none-match'] === etag) {
-            return res.status(304).set('Cache-Control', 'private, max-age=31536000, immutable').end()
+            return res.status(304).set({
+                'Cache-Control': 'private, max-age=31536000, immutable',
+                'X-Content-Type-Options': 'nosniff',
+            }).end()
         }
 
         const data = kvGet(key)
@@ -4381,7 +4305,7 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
 
         const { binary, contentType } = resolveAssetPayload(key, data)
         res.set({
-            'Content-Type': contentType,
+            'Content-Type': safeAssetMime(contentType),
             'Cache-Control': 'private, max-age=31536000, immutable',
             'X-Content-Type-Options': 'nosniff',
             'Content-Security-Policy': "default-src 'none'; sandbox",
@@ -4396,6 +4320,12 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
 
 app.post('/api/crypto', async (req, res) => {
     try {
+        if (typeof req.body?.data !== 'string') {
+            return res.status(400).send({ error: 'Invalid input' });
+        }
+        if (req.body.data.length > 1024 * 1024) {
+            return res.status(413).send({ error: 'Input too large' });
+        }
         const hash = nodeCrypto.createHash('sha256')
         hash.update(Buffer.from(req.body.data, 'utf-8'))
         res.send(hash.digest('hex'))
@@ -4492,25 +4422,20 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 })
 
 
-app.post('/api/set_password', async (req, res, next) => {
-    try {
-        if(password === ''){
-            const nextPassword = typeof req.body?.password === 'string' ? req.body.password : '';
-            if (!nextPassword.trim()) {
-                res.status(400).send({ error: 'Invalid password' });
-                return;
-            }
-            password = nextPassword;
-            writeFileSync(passwordPath, password, { encoding: 'utf-8', mode: 0o600 })
-            res.send({status: 'success'})
+app.post('/api/set_password', asyncRoute(async (req, res) => {
+    if(password === ''){
+        const rawPw = typeof req.body?.password === 'string' ? req.body.password : '';
+        if (rawPw.trim().length === 0) {
+            return res.status(400).send({ error: 'Invalid password' });
         }
-        else{
-            res.status(400).send("already set")
-        }
-    } catch (error) {
-        next(error);
+        password = rawPw;
+        writeFileSync(passwordPath, password, { encoding: 'utf-8', mode: 0o600 });
+        res.send({status: 'success'})
     }
-})
+    else{
+        res.status(400).send("already set")
+    }
+}))
 
 app.get('/api/read', async (req, res, next) => {
     if(!await checkAuth(req, res)){
@@ -4528,9 +4453,22 @@ app.get('/api/read', async (req, res, next) => {
     }
     try {
         const key = Buffer.from(filePath, 'hex').toString('utf-8');
-        // Flush pending patches before reading database.bin
         if (key === 'database/database.bin') {
             await flushPendingDb();
+            if (!dbCache[filePath]) {
+                await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
+            }
+            if (!dbCache[filePath]) {
+                return res.send();
+            }
+            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+            dbEtag = computeBufferEtag(value);
+            if (req.headers['if-none-match'] === dbEtag) {
+                return res.status(304).end();
+            }
+            res.setHeader('x-db-etag', dbEtag);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            return res.send(value);
         }
         let value = null;
         if (key.startsWith('inlay/')) {
@@ -4544,30 +4482,6 @@ app.get('/api/read', async (req, res, next) => {
         if (value === null) {
             res.send();
         } else {
-            // Strip chat payloads and asset manifests from database.bin — the
-            // client gets stubs and descriptors only.
-            if (key === 'database/database.bin') {
-                try {
-                    // Cold load runs under the storage queue so it cannot
-                    // race a cold /api/patch (see loadDbCacheIfMissing). A
-                    // warm cache is served directly without queueing, so a
-                    // read can never re-activate a superseded manifest.
-                    if (!dbCache[filePath]) {
-                        await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
-                    }
-                    value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-                } catch (e) {
-                    // Log the Error itself (not just e.message) so logger.*
-                    // tags it and the Express middleware won't re-log after next().
-                    logger.error('[Read] Failed to strip chats from database.bin', e);
-                    return next(e);
-                }
-                dbEtag = computeBufferEtag(value);
-                if (req.headers['if-none-match'] === dbEtag) {
-                    return res.status(304).end();
-                }
-                res.setHeader('x-db-etag', dbEtag);
-            }
             res.setHeader('Content-Type', 'application/octet-stream');
             res.send(value);
         }
@@ -4631,6 +4545,9 @@ app.get('/api/remove', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     if (!filePath) {
         res.status(400).send({ error:'File path required' });
@@ -4641,29 +4558,40 @@ app.get('/api/remove', async (req, res, next) => {
         return;
     }
     try {
-        const key = Buffer.from(filePath, 'hex').toString('utf-8');
-        if (key.startsWith('assets/') || key.startsWith('remotes/')) {
-            return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
-        }
-        if (key.startsWith('inlay/')) {
-            const id = key.slice('inlay/'.length)
-            await deleteInlayFile(id)
+        await queueStorageOperation(async () => {
+            const key = Buffer.from(filePath, 'hex').toString('utf-8');
+            if (key.startsWith('assets/') || key.startsWith('remotes/')) {
+                return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
+            }
+            if (key === DB_BLOB_KEY) {
+                invalidateDbCache();
+            } else {
+                if (saveTimers[filePath]) {
+                    clearTimeout(saveTimers[filePath]);
+                    delete saveTimers[filePath];
+                }
+                delete dbCache[filePath];
+            }
+            if (key.startsWith('inlay/')) {
+                const id = key.slice('inlay/'.length)
+                await deleteInlayFile(id)
+                kvDel(key);
+                kvDel(`inlay_thumb/${id}`);
+                kvDel(`inlay_info/${id}`);
+                return res.send({ success: true });
+            }
+            if (key.startsWith('inlay_info/')) {
+                await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
+            }
+            // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
+            // would orphan them (never GC'd, never counted).
+            if (isSnapshotKey(key)) {
+                deleteSnapshot(key);
+                return res.send({ success: true });
+            }
             kvDel(key);
-            kvDel(`inlay_thumb/${id}`);
-            kvDel(`inlay_info/${id}`);
-            return res.send({ success: true });
-        }
-        if (key.startsWith('inlay_info/')) {
-            await fs.unlink(getInlaySidecarPath(key.slice('inlay_info/'.length))).catch(() => {});
-        }
-        // A DB snapshot owns a plugin-storage map row + blobs; a raw kvDel
-        // would orphan them (never GC'd, never counted).
-        if (isSnapshotKey(key)) {
-            deleteSnapshot(key);
-            return res.send({ success: true });
-        }
-        kvDel(key);
-        res.send({ success: true });
+            res.send({ success: true });
+        });
     } catch (error) {
         next(error);
     }
@@ -4772,6 +4700,9 @@ app.post('/api/write', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     const fileContent = req.body;
     if (!filePath || !fileContent) {
@@ -4838,6 +4769,8 @@ app.post('/api/write', async (req, res, next) => {
                     // eslint-disable-next-line no-var
                     var persistedView;
                     const incomingDb = await decodeRisuSave(fileContent);
+                    await loadDbCacheIfMissing();
+                    await ensureChatStore();
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
                     if (archiveConflict) {
                         logger.warn(`[Write] Rejected: ${archiveConflict}`);
@@ -4848,7 +4781,6 @@ app.post('/api/write', async (req, res, next) => {
                         });
                         return;
                     }
-                    await ensureChatStore();
                     let fullDb = hydrateDatabaseForDisk(incomingDb);
                     // Same archive-row restore as persistDbCacheWithChats: a
                     // full write must not land a reactivated character's
@@ -4960,6 +4892,11 @@ app.post('/api/write', async (req, res, next) => {
                 }
             } else {
                 kvSet(key, fileContent);
+                if (saveTimers[filePath]) {
+                    clearTimeout(saveTimers[filePath]);
+                    delete saveTimers[filePath];
+                }
+                delete dbCache[filePath];
             }
 
             // Update ETag, backup, and invalidate cache after database.bin write
@@ -4979,7 +4916,12 @@ app.post('/api/write', async (req, res, next) => {
                     delete saveTimers[DB_HEX_KEY];
                 }
                 dbEtag = persistedEtag;
-                createBackupAndRotate();
+                clearPersistFailure();
+                try {
+                    createBackupAndRotate();
+                } catch (backupError) {
+                    logger.warn('[Write] Backup rotation failed:', backupError);
+                }
             }
 
             res.send({
@@ -4998,9 +4940,15 @@ app.post('/api/write', async (req, res, next) => {
 // device, so gating it on the write lock made a phone going to background
 // steal (or trip over) the lock without any user action.
 app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         await queueStorageOperation(async () => {
-            await flushPendingDb();
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
+            await flushPendingDb('flush');
             res.send({
                 success: true,
                 etag: dbEtag ?? undefined
@@ -5021,6 +4969,9 @@ app.post('/api/patch', async (req, res, next) => {
         return;
     }
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
     let patch = req.body.patch;
     const expectedHash = req.body.expectedHash;
@@ -5308,8 +5259,10 @@ app.post('/api/patch', async (req, res, next) => {
                                 }
                                 throw err;
                             }
+                            clearPersistFailure();
                         } catch (error) {
                             logger.error(`[Patch] Error saving ${decodedKey}:`, error);
+                            recordPersistFailure(error, `patch:${decodedKey}`);
                         } finally {
                             if (saveTimers[filePath] === timer) delete saveTimers[filePath];
                         }
@@ -5483,12 +5436,27 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
 // ─── Bulk asset endpoints (3-2-B) ─────────────────────────────────────────────
 const BULK_BATCH = 50;
 
+const BULK_READ_MAX_KEYS = 2000;
+const BULK_READ_MAX_BYTES = 256 * 1024 * 1024;
+const BULK_WRITE_RESERVED_PREFIXES = [
+    'inlay/',
+    'inlay_info/',
+    'inlay_thumb/',
+    'config/',
+    'plugin-storage-snapshot/',
+    'plugin-storage-blob/',
+];
+
 app.post('/api/assets/bulk-read', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     try {
         const keys = req.body; // string[] — decoded key strings
         if(!Array.isArray(keys)){
             res.status(400).send({ error: 'Body must be a JSON array of keys' });
+            return;
+        }
+        if (keys.length > BULK_READ_MAX_KEYS) {
+            res.status(413).send({ error: `Too many keys requested in bulk-read (max ${BULK_READ_MAX_KEYS})` });
             return;
         }
 
@@ -5502,8 +5470,9 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
             for (let i = 0; i < keys.length; i += BULK_BATCH) {
                 const batch = keys.slice(i, i + BULK_BATCH);
                 for (const key of batch) {
+                    if (typeof key !== 'string' || !key) continue;
                     let value = null;
-                    if (typeof key === 'string' && key.startsWith('inlay_info/')) {
+                    if (key.startsWith('inlay_info/')) {
                         value = await readInlayInfoPayload(key.slice('inlay_info/'.length));
                     }
                     if (value === null) {
@@ -5512,8 +5481,12 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
                     if (value !== null) {
                         const keyBuf = Buffer.from(key, 'utf-8');
                         const valBuf = Buffer.from(value);
-                        entries.push({ keyBuf, valBuf });
                         totalSize += 4 + keyBuf.length + 4 + valBuf.length;
+                        if (totalSize > BULK_READ_MAX_BYTES) {
+                            res.status(413).send({ error: 'Bulk-read response exceeds maximum allowed size' });
+                            return;
+                        }
+                        entries.push({ keyBuf, valBuf });
                     }
                 }
             }
@@ -5531,18 +5504,26 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
         } else {
             // Legacy JSON+base64 fallback
             const results = [];
+            let totalSize = 2;
             for (let i = 0; i < keys.length; i += BULK_BATCH) {
                 const batch = keys.slice(i, i + BULK_BATCH);
                 for (const key of batch) {
+                    if (typeof key !== 'string' || !key) continue;
                     let value = null;
-                    if (typeof key === 'string' && key.startsWith('inlay_info/')) {
+                    if (key.startsWith('inlay_info/')) {
                         value = await readInlayInfoPayload(key.slice('inlay_info/'.length));
                     }
                     if (value === null) {
                         value = kvGet(key);
                     }
                     if (value !== null) {
-                        results.push({ key, value: Buffer.from(value).toString('base64') });
+                        const valBuf = Buffer.from(value);
+                        totalSize += Buffer.byteLength(key, 'utf-8') + Math.ceil(valBuf.length * 4 / 3) + 32;
+                        if (totalSize > BULK_READ_MAX_BYTES) {
+                            res.status(413).send({ error: 'Bulk-read response exceeds maximum allowed size' });
+                            return;
+                        }
+                        results.push({ key, value: valBuf.toString('base64') });
                     }
                 }
             }
@@ -5554,29 +5535,43 @@ app.post('/api/assets/bulk-read', async (req, res, next) => {
 app.post('/api/assets/bulk-write', async (req, res, next) => {
     if(!await checkAuth(req, res)){ return; }
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const entries = req.body; // {key: string, value: base64}[]
         if(!Array.isArray(entries)){
             res.status(400).send({ error: 'Body must be a JSON array of {key, value}' });
             return;
         }
-        // database.bin goes through /api/write. Written here it would skip
-        // every guard and leave dbCache and the chat store describing the
-        // old one, which the next flush writes back over it.
-        if(entries.some((entry) => entry?.key === DB_BLOB_KEY)){
-            res.status(400).send({ error: 'database/database.bin cannot be written through bulk-write' });
-            return;
+        for (const entry of entries) {
+            const key = entry?.key;
+            if (typeof key !== 'string' || !key || typeof entry?.value !== 'string') {
+                res.status(400).send({ error: 'Each bulk-write entry requires string key and base64 value' });
+                return;
+            }
+            // database.bin goes through /api/write, and internal namespaces go through
+            // dedicated validated endpoints.
+            if (key === DB_BLOB_KEY || BULK_WRITE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+                res.status(400).send({ error: `Key cannot be written through bulk-write: ${key}` });
+                return;
+            }
         }
-        for(let i = 0; i < entries.length; i += BULK_BATCH){
-            const batch = entries.slice(i, i + BULK_BATCH);
-            const writeBatch = sqliteDb.transaction(() => {
-                for(const { key, value } of batch){
-                    kvSet(key, Buffer.from(value, 'base64'));
-                }
-            });
-            writeBatch();
-        }
-        res.json({ success: true, count: entries.length });
+        await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
+            for(let i = 0; i < entries.length; i += BULK_BATCH){
+                const batch = entries.slice(i, i + BULK_BATCH);
+                const writeBatch = sqliteDb.transaction(() => {
+                    for(const { key, value } of batch){
+                        kvSet(key, Buffer.from(value, 'base64'));
+                    }
+                });
+                writeBatch();
+            }
+            res.json({ success: true, count: entries.length });
+        });
     } catch(error){ next(error); }
 });
 
@@ -6417,8 +6412,12 @@ app.get('/api/backup/server/download/:filename', async (req, res, next) => {
         res.setHeader('content-disposition', `attachment; filename="${filename}"`);
         res.setHeader('content-length', stat.size);
         const { createReadStream } = require('fs');
-        createReadStream(filePath).pipe(res);
+        await pipeline(createReadStream(filePath), res);
     } catch (error) {
+        if (res.headersSent) {
+            if (!res.destroyed) res.destroy(error);
+            return;
+        }
         next(error);
     }
 });
@@ -6716,8 +6715,14 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
 app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
             const chaId = req.params.chaId;
             const chatIndex = parseInt(req.params.chatIndex, 10);
             const expectedChatId = req.headers['x-chat-id'];
@@ -6925,7 +6930,7 @@ app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
 
 app.post('/api/migrate/save-folder/execute', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
-    if (!checkActiveSession(req, res)) return;
+    if (!checkActiveSession(req, res, { replacesData: true })) return;
     if (importInProgress) {
         res.status(409).json({ error: 'Another import is already in progress' });
         return;
@@ -6984,11 +6989,9 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         }
         const zipBuffer = Buffer.concat(chunks);
 
+        const maxUnzipBytes = BACKUP_IMPORT_MAX_BYTES > 0 ? BACKUP_IMPORT_MAX_BYTES : 2 * 1024 * 1024 * 1024;
         const fflate = require('fflate');
         const SAVE_FOLDER_ZIP_MAX_ENTRIES = 100_000;
-        const SAVE_FOLDER_ZIP_MAX_UNCOMPRESSED_BYTES = BACKUP_IMPORT_MAX_BYTES > 0
-            ? BACKUP_IMPORT_MAX_BYTES
-            : 2 * 1024 * 1024 * 1024;
         let zipEntryCount = 0;
         let zipUncompressedBytes = 0;
         let unzipped;
@@ -7014,7 +7017,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
                         throw sizeErr;
                     }
                     zipUncompressedBytes += entrySize;
-                    if (zipUncompressedBytes > SAVE_FOLDER_ZIP_MAX_UNCOMPRESSED_BYTES) {
+                    if (zipUncompressedBytes > maxUnzipBytes) {
                         const limitErr = new Error('Decompressed zip exceeds max allowed size');
                         limitErr.statusCode = 413;
                         throw limitErr;
@@ -7031,13 +7034,23 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             return;
         }
 
+        const MIGRATE_RESERVED_PREFIXES = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
         const entries = [];
+        let actualUncompressed = 0;
         for (const [entryPath, data] of Object.entries(unzipped)) {
+            actualUncompressed += data.length;
+            if (actualUncompressed > maxUnzipBytes) {
+                res.status(413).json({ error: 'Uncompressed zip content exceeds max allowed size' });
+                return;
+            }
             if (data.length === 0) continue;
             const basename = path.basename(entryPath);
             if (!hexRegex.test(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
+                if (MIGRATE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+                    continue;
+                }
                 entries.push({ key, value: Buffer.from(data) });
             } catch { /* invalid hex filename */ }
         }
@@ -8304,7 +8317,7 @@ app.get('/api/db/stats', async (req, res, next) => {
         let backupOldest = null, backupNewest = null;
         const pluginSize = snapshotPluginSizer();
         for (const k of backupKeys) {
-            const sz = (kvSize(k) || 0) + (isSnapshotKey(k) ? pluginSize(k).bytes : 0);
+            const sz = (kvSize(k) || 0) + (isSnapshotKey(k) ? pluginSize(k).logicalBytes : 0);
             backupTotal += sz;
             const tsRaw = parseInt(k.slice(DB_BACKUP_PREFIX.length, -4), 10);
             if (Number.isFinite(tsRaw)) {
@@ -8659,6 +8672,9 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
 app.post('/api/db/optimize', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
@@ -8769,6 +8785,9 @@ app.get('/api/db/snapshots/limits', async (req, res, next) => {
 app.put('/api/db/snapshots/limits', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const rawCount = Number(req.body?.maxCount);
         const rawBytes = Number(req.body?.maxBytes);
@@ -8780,17 +8799,24 @@ app.put('/api/db/snapshots/limits', async (req, res, next) => {
         }
         const maxCount = Math.floor(rawCount);
         const maxBytes = Math.floor(rawBytes);
-        kvSet(SNAPSHOT_LIMIT_COUNT_KEY, Buffer.from(String(maxCount), 'utf-8'));
-        kvSet(SNAPSHOT_LIMIT_BYTES_KEY, Buffer.from(String(maxBytes), 'utf-8'));
-        const trim = trimSnapshotsToLimits();
-        const usage = snapshotUsage();
-        res.json({
-            maxCount, maxBytes,
-            currentCount: usage.count,
-            currentBytes: usage.bytes,
-            logicalBytes: usage.logicalBytes,
-            removed: trim.removed,
+        let payload = null;
+        await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
+            kvSet(SNAPSHOT_LIMIT_COUNT_KEY, Buffer.from(String(maxCount), 'utf-8'));
+            kvSet(SNAPSHOT_LIMIT_BYTES_KEY, Buffer.from(String(maxBytes), 'utf-8'));
+            const trim = trimSnapshotsToLimits();
+            const usage = snapshotUsage();
+            payload = {
+                maxCount, maxBytes,
+                currentCount: usage.count,
+                currentBytes: usage.bytes,
+                logicalBytes: usage.logicalBytes,
+                removed: trim.removed,
+            };
         });
+        if (payload) res.json(payload);
     } catch (err) { next(err); }
 });
 
@@ -8807,7 +8833,7 @@ app.get('/api/db/snapshots', async (req, res, next) => {
             // (kvSize reassembles via the manifest; the marker's 13 bytes are not
             // what a user wants to see for a full backup.) Trimming still sizes by
             // snapshotFootprint in db.cjs, so this display change can't over-trim.
-            return { key, size: (kvSize(key) || 0) + pluginSize(key).bytes, timestamp: ts };
+            return { key, size: (kvSize(key) || 0) + pluginSize(key).logicalBytes, timestamp: ts };
         }).sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
         res.json({ snapshots: out });
     } catch (err) { next(err); }
@@ -8816,6 +8842,9 @@ app.get('/api/db/snapshots', async (req, res, next) => {
 app.delete('/api/db/snapshots', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const key = typeof req.query?.key === 'string' ? req.query.key : '';
         // Exact snapshot shape only — never let this endpoint touch other kv
@@ -8823,7 +8852,17 @@ app.delete('/api/db/snapshots', async (req, res, next) => {
         if (!isSnapshotKey(key)) {
             return res.status(400).json({ error: 'Invalid snapshot key' });
         }
-        deleteSnapshot(key);
+        let blockedByImport = false;
+        await queueStorageOperation(async () => {
+            if (importInProgress) {
+                blockedByImport = true;
+                return;
+            }
+            deleteSnapshot(key);
+        });
+        if (blockedByImport) {
+            return res.status(409).json({ error: 'Another import is already in progress' });
+        }
         res.json({ ok: true });
     } catch (err) { next(err); }
 });
@@ -8835,6 +8874,9 @@ app.delete('/api/db/snapshots', async (req, res, next) => {
 app.post('/api/db/snapshots/restore', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const key = typeof req.body?.key === 'string' ? req.body.key : '';
         if (!isSnapshotKey(key)) {
@@ -8845,7 +8887,12 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
         let snapshotMissing = false;
+        let blockedByImport = false;
         await queueStorageOperation(async () => {
+            if (importInProgress) {
+                blockedByImport = true;
+                return;
+            }
             restoringSnapshotKey = key;
             try {
                 // Drain any pending debounced persist first — same pattern as
@@ -8890,15 +8937,19 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
                         createBackup: false,
                     });
                     await initChatStoreFromDisk(dbObj);
-                    // Migration may have rewritten database.bin — etag must
-                    // reflect the post-migration bytes the next /api/read sends.
-                    const finalRaw = kvGet(DB_BLOB_KEY);
-                    if (finalRaw) dbEtag = computeBufferEtag(Buffer.from(finalRaw));
+                    // Recompute ETag from the stripped client view so it matches what
+                    // the next /api/read serves.
+                    dbEtag = computeDatabaseEtagFromObject(
+                        normalizeJSON(stripDatabaseForClient(dbObj, { reconcileManifests: true }))
+                    );
                 }
             } catch (e) {
                 logger.warn('[Snapshot restore] post-restore decode failed:', e?.message || e);
             }
         });
+        if (blockedByImport) {
+            return res.status(409).json({ error: 'Another import is already in progress' });
+        }
         if (snapshotMissing) {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
@@ -8989,10 +9040,18 @@ app.put('/api/backup/server/path', async (req, res, next) => {
 
 // ── Inlay bulk compression endpoint ──────────────────────────────────────────
 const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
+let inlayCompressInProgress = false;
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     if (!checkActiveSession(req, res)) return;
-    const quality = typeof req.body?.quality === 'number' ? req.body.quality : 85;
+    if (inlayCompressInProgress || importInProgress) {
+        return res.status(409).json({ error: 'Inlay compression or import is already in progress' });
+    }
+    inlayCompressInProgress = true;
+    const rawQuality = Number(req.body?.quality);
+    const quality = Number.isFinite(rawQuality) ? Math.min(100, Math.max(1, Math.round(rawQuality))) : 85;
+    let clientClosed = false;
+    res.on('close', () => { clientClosed = true; });
 
     res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -9001,7 +9060,10 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     });
 
     const send = (data) => {
-        res.write(`data: ${JSON.stringify(data)}\n\n`);
+        if (clientClosed || res.writableEnded) return;
+        try {
+            res.write(`data: ${JSON.stringify(data)}\n\n`);
+        } catch {}
     };
 
     try {
@@ -9023,6 +9085,7 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
         const vips = await getVips()
 
         for (let i = 0; i < imageFiles.length; i++) {
+            if (clientClosed) break;
             const entry = imageFiles[i];
             try {
                 const original = await fs.readFile(entry.filePath);
@@ -9047,7 +9110,8 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
                 } else {
                     skipped++;
                 }
-            } catch {
+            } catch (err) {
+                logger.warn('[Inlays] Compress skipped', entry.id, err?.message || err);
                 skipped++;
             }
 
@@ -9058,8 +9122,11 @@ app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
     } catch (err) {
         try { send({ type: 'error', message: err?.message || 'Unknown error' }); } catch {}
     } finally {
+        inlayCompressInProgress = false;
         res.locals.endSessionWrite?.();
-        try { res.end(); } catch {}
+        if (!res.writableEnded) {
+            try { res.end(); } catch {}
+        }
     }
 });
 
@@ -9116,6 +9183,11 @@ let selfUpdateInProgress = false;
 
 app.post('/api/self-update', async (req, res) => {
     if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (importInProgress) {
+        res.status(409).json({ error: 'Another import is already in progress' });
+        return;
+    }
 
     if (deploymentType !== 'portable') {
         res.status(400).json({ error: 'Self-update is only available for portable deployments' });
@@ -9588,6 +9660,8 @@ app.post('/api/tunnel/start', async (req, res) => {
             tunnelError = `Failed to download cloudflared: ${e.message}`;
             return;
         }
+        // Respect stopTunnel() called while downloading.
+        if (tunnelStatus !== 'downloading') return;
         // After download, start the tunnel (response already sent)
         startTunnelProcess(cfPath);
         return;
@@ -9606,9 +9680,13 @@ function startTunnelProcess(cfPath) {
     tunnelError = null;
     tunnelUrl = null;
 
+    const tunnelArgs = activeHttpsMode
+        ? ['tunnel', '--no-tls-verify', '--url', 'https://localhost:' + port]
+        : ['tunnel', '--url', 'http://localhost:' + port];
+
     try {
-        tunnelProcess = spawn(cfPath, ['tunnel', '--url', 'http://localhost:' + port], {
-            stdio: ['ignore', 'pipe', 'pipe']
+        tunnelProcess = spawn(cfPath, tunnelArgs, {
+            stdio: ['ignore', 'ignore', 'pipe']
         });
 
         tunnelProcess.stderr.on('data', (chunk) => {
@@ -9718,7 +9796,9 @@ async function startServer() {
 
         if (httpsOptions) {
             // HTTPS
+            activeHttpsMode = true;
             server = https.createServer(httpsOptions, app);
+            activeHttpServer = server;
             setupProxyStreamWebSocket(server);
             server.listen(port, () => {
                 console.log("[Server] HTTPS server is running.");
@@ -9726,7 +9806,9 @@ async function startServer() {
             });
         } else {
             // HTTP
+            activeHttpsMode = false;
             server = http.createServer(app);
+            activeHttpServer = server;
             setupProxyStreamWebSocket(server);
             server.listen(port, () => {
                 console.log("[Server] HTTP server is running.");
@@ -9742,17 +9824,24 @@ async function startServer() {
 // Graceful shutdown: flush pending patches and checkpoint WAL before exit.
 // SIGHUP comes when the window or terminal closes (Windows console, Termux
 // session); without a listener Node dies on it at once, even under nohup.
-let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
         if (shuttingDown) return;
         shuttingDown = true;
         console.log(`[Server] Received ${sig}, flushing pending data...`);
+        if (activeHttpServer) {
+            try { activeHttpServer.close(); } catch {}
+        }
         stopTunnel();
         try {
-            await queueStorageOperation(() => flushPendingDb());
+            await queueStorageOperation(async () => {
+                await flushPendingDb('shutdown');
+            });
         } catch (e) { logger.error('[Server] Flush error:', e); }
         try { checkpointWal('TRUNCATE'); } catch { /* non-fatal */ }
+        try { sqliteDb.close(); } catch { /* non-fatal */ }
+        try { modelJobs.close(); } catch { /* non-fatal */ }
+        try { requestLogs.close(); } catch { /* non-fatal */ }
         process.exit(0);
     });
 }

@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let config = match Config::parse_args(std::env::args().skip(1)) {
+    let config = match Config::parse_args_os(std::env::args_os().skip(1)) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
             print!("{}", usage());
@@ -58,12 +58,12 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let mut hup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        let mut sighup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
+            _ = sigterm.recv() => {}
+            _ = sighup.recv() => {}
         }
     }
     #[cfg(not(unix))]

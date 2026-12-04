@@ -4,6 +4,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use pocketrisu_server::{Config, DEFAULT_PORT};
@@ -38,6 +40,8 @@ impl Drop for TempDir {
 struct RunningServer {
     child: Child,
     addr: SocketAddr,
+    _stdout_thread: thread::JoinHandle<()>,
+    _stderr_thread: thread::JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -51,14 +55,55 @@ impl RunningServer {
 
         let mut child = cmd.spawn().expect("spawn pocketrisu-server");
         let stdout = child.stdout.take().expect("capture stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let read_bytes = reader.read_line(&mut line).expect("read startup line");
-        assert!(
-            read_bytes > 0,
-            "server exited before reporting listen address (status: {:?})",
-            child.try_wait()
-        );
+        let stderr = child.stderr.take().expect("capture stderr");
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = stderr_buf_clone.lock() {
+                    guard.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let stdout_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut first_line = String::new();
+            let res = reader.read_line(&mut first_line).map(|n| (n, first_line));
+            let _ = tx.send(res);
+            let mut sink = String::new();
+            while let Ok(n) = reader.read_line(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                sink.clear();
+            }
+        });
+
+        let (read_bytes, line) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| {
+                let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for server startup ({e}); stderr: {err_out:?}")
+            })
+            .expect("read startup line");
+        if read_bytes == 0 {
+            let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            panic!(
+                "server exited before reporting listen address (status: {:?}, stderr: {err_out:?})",
+                child.try_wait()
+            );
+        }
 
         let prefix = "listening on http://";
         let trimmed = line.trim();
@@ -74,7 +119,12 @@ impl RunningServer {
             "server must bind strictly to IPv4 loopback 127.0.0.1"
         );
 
-        Self { child, addr }
+        Self {
+            child,
+            addr,
+            _stdout_thread: stdout_thread,
+            _stderr_thread: stderr_thread,
+        }
     }
 
     fn request(&self, method: &str, path: &str) -> HttpResponse {
@@ -294,8 +344,23 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
     assert_eq!(js.status, 200);
     assert_eq!(js.body, "console.log('synthetic');");
 
-    let noncanonical_asset = server.request("GET", "/assets//app.js");
-    assert_eq!(noncanonical_asset.status, 404);
+    for reserved_alias in [
+        "/API/leak.txt",
+        "/%61pi/leak.txt",
+        "//api/leak.txt",
+        "/./api/leak.txt",
+        "/api%2Fleak.txt",
+        "/HEALTHZ",
+        "/%68ealthz",
+        "/healthz/",
+        "/assets//app.js",
+    ] {
+        let resp = server.request("GET", reserved_alias);
+        assert_eq!(resp.status, 404, "expected 404 for {reserved_alias}");
+        assert!(!resp.body.contains("must-not-leak"));
+        assert!(!resp.body.contains("dist-healthz-must-not-shadow"));
+        resp.assert_not_html();
+    }
 
     let missing_asset = server.request("GET", "/assets/missing.js");
     assert_eq!(missing_asset.status, 404);
