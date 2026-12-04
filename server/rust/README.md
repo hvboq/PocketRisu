@@ -25,12 +25,11 @@ Use the listening address printed at startup. Pass only a trusted frontend build
 See [the backup CLI documentation](backup/README.md) for its supported unencrypted `.bin` format and limits. Use a backup **copy** and a new output path in a private directory. `inspect` validates the outer container only; `roundtrip` preserves the inner save bytes without decoding them or writing anything to an app database.
 
 ```sh
-cargo test --locked --manifest-path server/rust/Cargo.toml
-cargo test --locked --manifest-path server/rust/backup/Cargo.toml
-cargo build --locked --manifest-path server/rust/backup/Cargo.toml
+cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
+cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
 ```
 
-With Node.js 22.12+ (CI runs 24) and the pnpm dependencies installed, set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/backup/target/debug/pocketrisu-backup` (append `.exe` on Windows). Then run:
+With Node.js 22.12+ (CI runs 24) and the pnpm dependencies installed, set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/target/debug/pocketrisu-backup` (append `.exe` on Windows). Then run:
 
 ```sh
 pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts

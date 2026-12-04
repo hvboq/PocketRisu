@@ -1,4 +1,6 @@
+use crate::config::ENV_BACKEND_CA_CERT;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -49,13 +51,51 @@ struct HealthzPayload {
     status: Option<String>,
 }
 
-pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> {
+    let pem = std::fs::read(path).map_err(|err| {
+        format!(
+            "Failed to read custom CA certificate '{}': {err}",
+            path.display()
+        )
+    })?;
+    reqwest::Certificate::from_pem(&pem).map_err(|err| {
+        format!(
+            "Failed to parse PEM CA certificate '{}': {err}",
+            path.display()
+        )
+    })
+}
+
+pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
+    let Ok(raw) = std::env::var(ENV_BACKEND_CA_CERT) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    load_custom_ca_cert(Path::new(trimmed)).map(Some)
+}
+
+pub fn build_probe_client_with_ca(
+    timeout: Duration,
+    ca_cert: Option<reqwest::Certificate>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(cert) = ca_cert {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
         .build()
         .map_err(|err| format!("Failed to construct HTTP probe client: {err}"))
+}
+
+pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let ca_cert = load_custom_ca_cert_from_env()?;
+    build_probe_client_with_ca(timeout, ca_cert)
 }
 
 pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOutcome {
@@ -168,4 +208,51 @@ fn classify_reqwest_error(err: &reqwest::Error, base_url: &str) -> (String, Stri
         "network_error".to_string(),
         format!("Request to {base_url} failed: {err}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIDITCCAgmgAwIBAgIUaFOmS1TOkFlWzXGMMqHidDsCmLAwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVcG9ja2V0cmlzdS10ZXN0LmxvY2FsMB4XDTI2MTIwNDA4
+NTg0MFoXDTM2MTIwMTA4NTg0MFowIDEeMBwGA1UEAwwVcG9ja2V0cmlzdS10ZXN0
+LmxvY2FsMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtWi0vlfrPZN5
+ws8+TrjR2KR7FyGmrEVG/88KeHEWoJrwlu5SehFqoCtneKzx8EZ//VodBNHBpFKR
+UN8fCQ/8qfNVuFElBEZStonNQvRyYa9+H/W1omasBff+OXYQ3qf3QhyFEiHWzMM3
+VcAZxd01/Iup/x1UtNYjvQ8mk6JU8H227azNpKjQbipw07BSNVN5O/J8ZvdajXnw
+HAFWed98z69DXU37cYic54GotQR5IWV2WfEO1AtrZIV8GZ45Vkl45CtDaATtRbqe
+BKQqdZCzI5fzpBkWjm/jSLzKCQVZolmaPAA1BSSR3DpXovwFRIniyxkW4BpG90oC
+jWgugZGPvwIDAQABo1MwUTAdBgNVHQ4EFgQU5NYVJQHQgjPIMoEPJ/CMOqhoirow
+HwYDVR0jBBgwFoAU5NYVJQHQgjPIMoEPJ/CMOqhoirowDwYDVR0TAQH/BAUwAwEB
+/zANBgkqhkiG9w0BAQsFAAOCAQEATPs2RIyaWCqXv7qgh0idjnaDYjPtR1CC1fJ4
+4Oqx09dABufMK1wA5X7i2X/Rc0usWaqieuqA98vg5fbS4i8xKkU1EGrYG0JuIYSQ
+qAP/bwdJVKwQHLIJqeODV27YN+Ou+pB/eRndIgZtGq0DAUQ/TdmGOFzLqKy66gkI
+IENyrdOQjVklOvkbfUZAumMN0rwxCsQpn4I+OV9fePsPlTS1TdWeynJMop7PK1Lt
+FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
+20ogQqRkGwSumYZ/hhq60dQT5aeKJ7ySDWlpK1CqaWsjGm9fbg==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn loads_valid_pem_ca_cert_and_rejects_missing_or_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("ca.pem");
+        fs::write(&valid_path, TEST_CA_PEM).unwrap();
+
+        let cert = load_custom_ca_cert(&valid_path).expect("valid PEM should parse");
+        build_probe_client_with_ca(Duration::from_secs(4), Some(cert))
+            .expect("client with custom CA should build");
+
+        let missing_err = load_custom_ca_cert(&dir.path().join("missing.pem")).unwrap_err();
+        assert!(missing_err.contains("Failed to read custom CA certificate"));
+
+        let invalid_path = dir.path().join("bad.pem");
+        fs::write(&invalid_path, "not a pem certificate").unwrap();
+        let invalid_err = load_custom_ca_cert(&invalid_path).unwrap_err();
+        assert!(invalid_err.contains("Failed to parse PEM CA certificate"));
+    }
 }

@@ -4,7 +4,9 @@ use crate::config::{
     validate_and_normalize_backend_url, ConfigSource, DEFAULT_BACKEND_URL, ENV_BRIDGE_PORT,
     STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
-use crate::probe::{build_probe_client, probe_backend, ProbeOutcome};
+use crate::probe::{
+    build_probe_client_with_ca, load_custom_ca_cert_from_env, probe_backend, ProbeOutcome,
+};
 use crate::setup_page::render_setup_page;
 use axum::body::Body;
 use axum::extract::ws::{
@@ -235,16 +237,21 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let (control_tcp, control_addr, control_origin) =
         bind_control_listener(fixed_port, &reserved_for_control).await?;
 
-    let proxy_client = reqwest::Client::builder()
+    let ca_cert = load_custom_ca_cert_from_env()?;
+    let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .no_gzip()
         .no_brotli()
         .no_deflate()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ref cert) = ca_cert {
+        client_builder = client_builder.add_root_certificate(cert.clone());
+    }
+    let proxy_client = client_builder
         .build()
         .map_err(|err| format!("Failed to construct HTTP proxy client: {err}"))?;
 
-    let probe_client = build_probe_client(Duration::from_secs(4))?;
+    let probe_client = build_probe_client_with_ca(Duration::from_secs(4), ca_cert)?;
     let desktop_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     let core = Arc::new(SharedBridgeCore {
@@ -806,7 +813,7 @@ pub fn filter_request_cookies_for_backend(
 
 fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
     let Some(host_val) = headers.get(header::HOST) else {
-        return true;
+        return false;
     };
     let Ok(host) = host_val.to_str() else {
         return false;
@@ -815,8 +822,44 @@ fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
     let expected_localhost = format!("localhost:{expected_port}");
     host.eq_ignore_ascii_case(&expected_ip)
         || host.eq_ignore_ascii_case(&expected_localhost)
-        || host.eq_ignore_ascii_case("127.0.0.1")
-        || host.eq_ignore_ascii_case("localhost")
+        || (expected_port == 80
+            && (host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")))
+}
+
+fn rewrite_backend_redirect_location(
+    loc: &str,
+    target_base: &str,
+    base_path: &str,
+) -> Option<String> {
+    let target_trimmed = target_base.trim_end_matches('/');
+    if let Some(rest) = loc.strip_prefix(target_trimmed) {
+        if rest.is_empty() {
+            return Some("/".to_string());
+        }
+        if rest.starts_with('/') {
+            return Some(rest.to_string());
+        }
+        if rest.starts_with('?') || rest.starts_with('#') {
+            return Some(format!("/{rest}"));
+        }
+    }
+
+    let normalized_base_path = base_path.trim_end_matches('/');
+    if !normalized_base_path.is_empty() {
+        if let Some(rest) = loc.strip_prefix(normalized_base_path) {
+            if rest.is_empty() {
+                return Some("/".to_string());
+            }
+            if rest.starts_with('/') {
+                return Some(rest.to_string());
+            }
+            if rest.starts_with('?') || rest.starts_with('#') {
+                return Some(format!("/{rest}"));
+            }
+        }
+    }
+
+    None
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1587,6 +1630,18 @@ async fn proxy_http_request(
                     continue;
                 }
             }
+            if status.is_redirection() && name == header::LOCATION && is_backend {
+                if let Ok(raw_loc) = value.to_str() {
+                    if let Some(rewritten) =
+                        rewrite_backend_redirect_location(raw_loc, target_base, &backend_base_path)
+                    {
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            headers_mut.append(header::LOCATION, hv);
+                            continue;
+                        }
+                    }
+                }
+            }
             headers_mut.append(name.clone(), value.clone());
         }
     }
@@ -1956,6 +2011,51 @@ mod tests {
             )
             .as_deref(),
             Some("https://risu.example.com/risu/chat?id=1")
+        );
+    }
+
+    #[test]
+    fn enforces_strict_loopback_host_header_and_rewrites_backend_redirects() {
+        let mut missing_host = HeaderMap::new();
+        assert!(!is_loopback_host(&missing_host, 31001));
+
+        missing_host.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+        assert!(!is_loopback_host(&missing_host, 31001));
+        assert!(is_loopback_host(&missing_host, 80));
+
+        let mut wrong_port = HeaderMap::new();
+        wrong_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:31002"));
+        assert!(!is_loopback_host(&wrong_port, 31001));
+
+        let mut valid_host = HeaderMap::new();
+        valid_host.insert(header::HOST, HeaderValue::from_static("localhost:31001"));
+        assert!(is_loopback_host(&valid_host, 31001));
+
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://risu.example.com/subpath/api/done?ok=1",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/api/done?ok=1")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "/subpath/login",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/login")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://evil.example/login",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            ),
+            None
         );
     }
 }

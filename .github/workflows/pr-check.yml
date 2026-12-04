@@ -47,7 +47,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build Rust backup CLI for compat interop
-        run: cargo build --locked --manifest-path server/rust/backup/Cargo.toml
+        run: cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
 
       - name: install dependencies
         run: pnpm install --frozen-lockfile
@@ -63,11 +63,11 @@ jobs:
 
       - name: Run compatibility tests
         env:
-          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/backup/target/debug/pocketrisu-backup
+          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
         run: pnpm test:compat
 
-  rust-check:
-    name: Linux / Rust & Desktop
+  rust-checks:
+    name: Linux / Rust & Parity
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -75,12 +75,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.1
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path)" >> $GITHUB_OUTPUT
+
+      - uses: actions/cache@v4
+        name: Setup pnpm cache
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: setup rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - name: Install Tauri Linux system libraries
+      - name: install linux desktop system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -89,17 +116,25 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             pkg-config \
-            libssl-dev
+            libssl-dev \
+            patchelf
 
-      - name: Test server/rust
-        run: cargo test --locked --manifest-path server/rust/Cargo.toml
+      - name: Test Rust server workspace
+        run: cargo test --locked --manifest-path server/rust/Cargo.toml --workspace
 
-      - name: Test and clippy server/rust/backup
+      - name: Clippy Rust server workspace
+        run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Build pocketrisu-backup and run Node <-> Rust parity gate
         run: |
-          cargo test --locked --manifest-path server/rust/backup/Cargo.toml
-          cargo clippy --locked --manifest-path server/rust/backup/Cargo.toml --all-targets -- -D warnings
+          cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
+          POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
+            pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
 
-      - name: Test src-tauri desktop shell
+      - name: Test Tauri desktop crate (headless and desktop)
         run: |
+          cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          cargo clippy --locked --no-default-features --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+
+      - name: Clippy Tauri desktop crate
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

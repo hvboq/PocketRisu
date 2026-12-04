@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_BACKEND_URL: &str = "http://127.0.0.1:6001";
 pub const ENV_BACKEND_URL: &str = "POCKETRISU_BACKEND_URL";
+pub const ENV_BACKEND_CA_CERT: &str = "POCKETRISU_BACKEND_CA_CERT";
 pub const ENV_CONFIG_DIR: &str = "POCKETRISU_DESKTOP_CONFIG_DIR";
 pub const ENV_WEBVIEW_DATA_DIR: &str = "POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR";
 pub const ENV_BRIDGE_PORT: &str = "POCKETRISU_DESKTOP_BRIDGE_PORT";
@@ -527,5 +528,13 @@ mod tests {
         let saved = load_saved_config(dir.path()).unwrap();
         assert_eq!(saved.backend_url.as_deref(), Some("http://127.0.0.1:6001"));
         assert!(!saved.backend_ports.contains_key("http://127.0.0.1:6002"));
+
+        // No temporary files may remain in config_dir
+        let files: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files, vec!["backend.json"]);
     }
 }

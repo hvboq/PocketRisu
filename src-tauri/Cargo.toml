@@ -3,8 +3,9 @@ name = "pocketrisu-desktop"
 version = "1.18.0"
 description = "Tauri 2 desktop shell for PocketRisu"
 authors = ["PocketRisu"]
-edition = "2021"
 license = "GPL-3.0-only"
+publish = false
+edition = "2021"
 rust-version = "1.92"
 
 [lib]
