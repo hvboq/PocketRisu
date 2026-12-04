@@ -2,7 +2,12 @@
 name = "pocketrisu-server"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 publish = false
+
+[workspace]
+members = [".", "backup"]
+resolver = "2"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
