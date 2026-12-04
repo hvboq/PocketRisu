@@ -54,3 +54,102 @@ describe('SandboxHost.terminate', () => {
         expect(unhandled).toEqual([])
     })
 })
+
+describe('SandboxHost security hardening', () => {
+    function setupHost(apiFactory: Record<string, any>, userCode = '') {
+        const host = new SandboxHost(apiFactory)
+        const postMessage = vi.fn()
+        const iframe = document.createElement('iframe')
+        Object.defineProperty(iframe, 'contentWindow', {
+            value: { postMessage },
+            configurable: true,
+        })
+        const stop = host.run(iframe, userCode)
+        return { host, iframe, postMessage, stop }
+    }
+
+    test('run() escapes </script tags inside userCode', () => {
+        const { iframe, stop } = setupHost({}, 'console.log("</script><img src=x>")')
+        try {
+            expect(iframe.srcdoc).toContain('<\\/script><img src=x>')
+            expect(iframe.srcdoc.match(/<\/script>/gi)).toHaveLength(1)
+        } finally {
+            stop()
+        }
+    })
+
+    test('CALL_ROOT allows own methods and rejects inherited Object.prototype methods', async () => {
+        const { host, iframe, postMessage, stop } = setupHost({ ping: () => 'pong' })
+        try {
+            const handler = (host as any).messageHandlerRef as (ev: any) => Promise<void>
+            await handler({
+                source: iframe.contentWindow,
+                data: { type: 'CALL_ROOT', reqId: 'r-ok', method: 'ping', args: [] },
+            })
+            expect(postMessage).toHaveBeenLastCalledWith(
+                expect.objectContaining({ type: 'RESPONSE', reqId: 'r-ok', result: 'pong' }),
+                '*',
+                [],
+            )
+
+            for (const method of ['toString', 'constructor']) {
+                await handler({
+                    source: iframe.contentWindow,
+                    data: { type: 'CALL_ROOT', reqId: `r-${method}`, method, args: [] },
+                })
+                expect(postMessage).toHaveBeenLastCalledWith(
+                    expect.objectContaining({
+                        type: 'RESPONSE',
+                        reqId: `r-${method}`,
+                        error: expect.stringMatching(/not found/),
+                    }),
+                    '*',
+                    [],
+                )
+            }
+        } finally {
+            stop()
+        }
+    })
+
+    test('CALL_INSTANCE allows class prototype methods and blocks Object.prototype / meta properties', async () => {
+        class Greeter {
+            greet() {
+                return 'hi'
+            }
+        }
+        const { host, iframe, postMessage, stop } = setupHost({})
+        try {
+            ;(host as any).instanceRegistry.set('inst-1', new Greeter())
+            const handler = (host as any).messageHandlerRef as (ev: any) => Promise<void>
+
+            await handler({
+                source: iframe.contentWindow,
+                data: { type: 'CALL_INSTANCE', id: 'inst-1', reqId: 'i-ok', method: 'greet', args: [] },
+            })
+            expect(postMessage).toHaveBeenLastCalledWith(
+                expect.objectContaining({ type: 'RESPONSE', reqId: 'i-ok', result: 'hi' }),
+                '*',
+                [],
+            )
+
+            for (const method of ['constructor', '__proto__', 'prototype', 'toString']) {
+                await handler({
+                    source: iframe.contentWindow,
+                    data: { type: 'CALL_INSTANCE', id: 'inst-1', reqId: `i-${method}`, method, args: [] },
+                })
+                expect(postMessage).toHaveBeenLastCalledWith(
+                    expect.objectContaining({
+                        type: 'RESPONSE',
+                        reqId: `i-${method}`,
+                        error: expect.stringMatching(/is blocked/),
+                    }),
+                    '*',
+                    [],
+                )
+            }
+        } finally {
+            stop()
+        }
+    })
+})

@@ -67,12 +67,12 @@ const MASK_PATTERNS = [
     { re: /"authorization"\s*:\s*"[^"]*"/gi, replacement: '"authorization":"[REDACTED_TOKEN]"' },
     // Bearer tokens
     { re: /Bearer\s+[A-Za-z0-9_.\-+/=]{10,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
-    // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=...)
-    { re: /([?&](?:api[-_]?key|key|token|access_token)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
+    // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=..., ?auth=..., ?sig=...)
+    { re: /([?&](?:api[-_]?key|key|token|access[-_]?token|auth(?:[-_]?key)?|sig|signature)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Authorization header values (non-JSON form)
     { re: /(Authorization\s*[:=]\s*)[^\s,;)}{]+/gi, replacement: '$1[REDACTED_TOKEN]' },
-    // Header-style api key fields (x-api-key, api-key, api_key, apikey) — non-JSON form
-    { re: /((?:x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{&#]+/gi, replacement: '$1[REDACTED_API_KEY]' },
+    // Header-style api key fields (x-goog-api-key, x-api-key, api-key, api_key, apikey) — non-JSON form
+    { re: /((?:x-goog-|x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{&#]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Vendor-specific and generic secret-bearing JSON fields. Value-shape
     // patterns below miss these because the values are opaque (Google ya29.*
     // OAuth tokens, AWS session tokens, plugin-supplied custom headers), so
@@ -113,12 +113,12 @@ function truncate(value, maxBytes) {
 
 // ─── Insert ──────────────────────────────────────────────────────────────────
 function insertEntry(entry) {
-    const timestamp = typeof entry.timestamp === 'number' ? entry.timestamp : Date.now();
+    const timestamp = typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now();
     const level = ['error', 'warning', 'info'].includes(entry.level) ? entry.level : 'info';
     const origin = entry.origin === 'server' ? 'server' : 'client';
-    const message = maskSensitive(String(entry.message ?? '')).slice(0, 1000);
+    const message = maskSensitive(String(entry.message ?? '').slice(0, 4000)).slice(0, 1000);
     const description = entry.description != null
-        ? truncate(maskSensitive(String(entry.description)), MAX_DESCRIPTION_BYTES)
+        ? truncate(maskSensitive(String(entry.description).slice(0, MAX_DESCRIPTION_BYTES * 2)), MAX_DESCRIPTION_BYTES)
         : null;
     const source = entry.source ? String(entry.source).slice(0, 64) : null;
     const count = Number.isInteger(entry.count) && entry.count > 0 ? entry.count : 1;
@@ -255,11 +255,21 @@ function makeServerLogger() {
             }
         }
     }
+    function maskConsoleArgs(args) {
+        return args.map((a) => {
+            if (typeof a === 'string') return maskSensitive(a);
+            if (a instanceof Error) return maskSensitive(formatErrorWithCause(a));
+            if (a && typeof a === 'object') {
+                try { return maskSensitive(JSON.stringify(a)); } catch { return maskSensitive(String(a)); }
+            }
+            return a;
+        });
+    }
     // varargs-compatible — drop-in for console.error / console.warn
     return {
-        error: (...args) => { log('error', args); markLogged(args); console.error(...args); },
-        warning: (...args) => { log('warning', args); markLogged(args); console.warn(...args); },
-        warn: (...args) => { log('warning', args); markLogged(args); console.warn(...args); },
+        error: (...args) => { log('error', args); markLogged(args); console.error(...maskConsoleArgs(args)); },
+        warning: (...args) => { log('warning', args); markLogged(args); console.warn(...maskConsoleArgs(args)); },
+        warn: (...args) => { log('warning', args); markLogged(args); console.warn(...maskConsoleArgs(args)); },
         info: (...args) => { log('info', args); },
     };
 }

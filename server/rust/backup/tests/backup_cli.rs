@@ -5,7 +5,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pocketrisu_backup::{
-    inspect_reader, roundtrip_file, roundtrip_stream, BackupError, Limits, MAX_ENTRY_NAME_BYTES,
+    inspect_file, inspect_reader, roundtrip_file, roundtrip_stream, BackupError, Limits,
+    MAX_ENTRY_NAME_BYTES,
 };
 
 const MAGIC_RISUSAVE_RAW: &[u8] = &[0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7];
@@ -688,26 +689,35 @@ fn enforces_exact_entry_name_boundary_and_never_uses_names_as_paths() {
 }
 
 #[test]
-fn rejects_trailing_separator_output_path() {
-    let dir = TempDir::new("trailing_sep_out");
-    let input_path = dir.path().join("in.bin");
+fn rejects_directory_inspect_and_trailing_separator_output() {
+    let dir = TempDir::new("SECRET_DIR_INSPECT_CANARY");
     let db = synthetic_db(MAGIC_RISUSAVE_RAW, b"db-body");
-    let valid = encode_backup(&[("database.risudat", &db)]);
-    fs::write(&input_path, &valid).expect("write input");
+    let fixture = encode_backup(&[("database.risudat", &db)]);
+    let input_path = dir.path().join("in.bin");
+    fs::write(&input_path, &fixture).expect("write fixture");
 
-    let forward_out = Path::new("sub/");
-    assert_eq!(
-        roundtrip_file(&input_path, forward_out, Limits::default()),
-        Err(BackupError::InvalidDestination)
+    // Library + CLI inspect on a directory must fail cleanly without leaking the directory path.
+    let err = inspect_file(dir.path(), Limits::default()).unwrap_err();
+    assert!(matches!(err, BackupError::Io { operation: "open input", .. }));
+    let cli_dir = run_cli(&[Path::new("inspect"), dir.path()]);
+    assert!(!cli_dir.status.success());
+    let stderr = String::from_utf8_lossy(&cli_dir.stderr);
+    assert!(
+        !stderr.contains("SECRET_DIR_INSPECT_CANARY"),
+        "directory inspect stderr leaked path: {stderr}"
     );
 
-    let trailing_arg = format!("{}{}target/", dir.path().display(), std::path::MAIN_SEPARATOR);
-    let cli_out = run_cli(&[Path::new("roundtrip"), &input_path, Path::new(&trailing_arg)]);
-    assert!(!cli_out.status.success());
-
-    let backslash_arg = format!("{}{}target\\", dir.path().display(), std::path::MAIN_SEPARATOR);
-    let cli_win_out = run_cli(&[Path::new("roundtrip"), &input_path, Path::new(&backslash_arg)]);
-    assert!(!cli_win_out.status.success());
-
-    assert_eq!(list_dir_entries(dir.path()), vec!["in.bin"]);
+    // Trailing separator destinations must be rejected before creating any temp file.
+    for suffix in ["out.bin/", r"out.bin\"] {
+        let bad_out = PathBuf::from(format!("{}{}{}", dir.path().display(), std::path::MAIN_SEPARATOR, suffix));
+        let rt_err = roundtrip_file(&input_path, &bad_out, Limits::default()).unwrap_err();
+        assert_eq!(rt_err, BackupError::InvalidDestination);
+        let cli_rt = run_cli(&[Path::new("roundtrip"), &input_path, &bad_out]);
+        assert!(!cli_rt.status.success());
+    }
+    assert_eq!(
+        list_dir_entries(dir.path()),
+        vec!["in.bin"],
+        "trailing separator rejection must not leave temp files"
+    );
 }

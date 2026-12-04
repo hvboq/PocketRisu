@@ -23,8 +23,7 @@ pocketrisu-backup roundtrip <INPUT> <OUTPUT>
 ```
 
 - **`inspect <INPUT>`**: validates the full container in bounded memory, exits `0` for a supported complete unencrypted backup, and prints aggregate counts and byte totals only (never keys, entry names, contents, or file paths).
-- **`roundtrip <INPUT> <OUTPUT>`**: validates and streams all entries (including unknown entry types) losslessly to a temporary sibling file, syncs it, and publishes it to `<OUTPUT>` using a hard link without overwriting an existing path. The destination filesystem must support hard links; otherwise it fails rather than publishing a partial file. It never modifies `<INPUT>` and attempts to remove the temporary file when it returns. Use a private local output directory, especially on Windows where a new file inherits directory permissions.
-- Publication exposes only a complete file during normal operation. The directory entry is not guaranteed to survive power loss; keep the input and verify the output before relying on it. An interruption can leave an unpublished sibling temporary file.
+- **`roundtrip <INPUT> <OUTPUT>`**: validates and streams all entries (including unknown entry types) losslessly to a temporary sibling file, syncs it, and publishes it to `<OUTPUT>` using a hard link without overwriting an existing path. The destination filesystem must support hard links; otherwise it fails rather than publishing a partial file. Never modifies `<INPUT>`, never overwrites an existing `<OUTPUT>`, and attempts to remove the temporary file when it returns. Use a private local output directory, especially on Windows where a new file inherits directory permissions.
 - Error messages written to `stderr` never echo entry names, keys, payloads, or filesystem paths.
 
 ## Validation Rules

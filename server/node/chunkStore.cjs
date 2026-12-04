@@ -70,8 +70,9 @@ function createChunkStore(db, opts = {}) {
     const insChunk = db.prepare('INSERT OR IGNORE INTO chunks (hash, data) VALUES (?, ?)');
     const delManifest = db.prepare('DELETE FROM manifest_chunks WHERE manifest_key = ?');
     const insManifest = db.prepare('INSERT INTO manifest_chunks (manifest_key, seq, hash) VALUES (?, ?, ?)');
-    const selManifest = db.prepare('SELECT hash FROM manifest_chunks WHERE manifest_key = ? ORDER BY seq');
-    const selChunk = db.prepare('SELECT data FROM chunks WHERE hash = ?');
+    const selManifestData = db.prepare(
+        'SELECT m.hash, c.data FROM manifest_chunks m LEFT JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ? ORDER BY m.seq',
+    );
     const selSize = db.prepare(
         'SELECT SUM(LENGTH(c.data)) AS n FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?',
     );
@@ -133,13 +134,16 @@ function createChunkStore(db, opts = {}) {
         const row = kvGet.get(key);
         if (!row) return null;
         if (isChunked(row.value)) {
-            const rows = selManifest.all(key);
+            const rows = selManifestData.all(key);
             // A real chunked key always has manifest rows. If a non-chunked value
             // happens to equal the marker byte-for-byte (astronomically unlikely),
             // there are none — return it raw instead of an empty buffer. No extra
             // cost for real chunked keys: they need this manifest lookup anyway.
             if (rows.length === 0) return row.value;
-            return Buffer.concat(rows.map((r) => selChunk.get(r.hash).data));
+            return Buffer.concat(rows.map((r) => {
+                if (!r.data) throw new Error(`Missing chunk ${r.hash} for key ${key}`);
+                return r.data;
+            }));
         }
         return row.value;
     }
@@ -147,7 +151,7 @@ function createChunkStore(db, opts = {}) {
     function sizeValue(key) {
         const row = kvGet.get(key);
         if (!row) return null;
-        if (isChunked(row.value)) return selSize.get(key).n;
+        if (isChunked(row.value)) return selSize.get(key)?.n ?? row.value.length;
         return row.value.length;
     }
 
@@ -185,10 +189,10 @@ function createChunkStore(db, opts = {}) {
 
     // Reclaim unreferenced chunks. Returns the number deleted. Run opportunistically
     // (e.g. Optimize / periodic) — never on the hot save path.
-    function gc() {
+    const gc = db.transaction(() => {
         gcStaleManifests.run(CHUNK_MARKER);
         return gcSweep.run().changes;
-    }
+    });
 
     function reclaimableBytes() {
         return selReclaimable.get(CHUNK_MARKER).b;

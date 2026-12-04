@@ -24,6 +24,17 @@ function isLoopbackHost(hostname: string): boolean {
     )
 }
 
+function isLinkLocalHost(hostname: string): boolean {
+    const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    return (
+        clean.startsWith('169.254.') ||
+        /^fe[89ab][0-9a-f]:/.test(clean) ||
+        /^fe[89ab][0-9a-f]%/.test(clean) ||
+        clean.startsWith('::ffff:169.254.') ||
+        /^::ffff:a9fe:[0-9a-f]{1,4}$/.test(clean)
+    )
+}
+
 function effectivePort(parsed: URL): string {
     if (parsed.port) return parsed.port
     return parsed.protocol === 'https:' ? '443' : '80'
@@ -64,6 +75,10 @@ export function assertPluginUrlAllowed(url: string, currentLocationHref?: string
         if (hostname === blocked || hostname.endsWith('.' + blocked)) {
             throw new Error(`Requests to ${blocked} are blocked for security reasons.`)
         }
+    }
+
+    if (isLinkLocalHost(parsed.hostname)) {
+        throw new Error('Requests to link-local or metadata addresses are blocked for security reasons.')
     }
 
     const currentUrl = parseCurrentOriginUrl(currentLocationHref)

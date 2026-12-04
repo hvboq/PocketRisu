@@ -219,10 +219,10 @@ export async function ensureChatHydrated(
 
             // Wait one tick so Svelte reactivity settles before allowing dirty tracking
             await tick()
-            hydrationJustApplied.delete(key)
 
             return full
         } finally {
+            hydrationJustApplied.delete(key)
             hydrationInFlight.delete(key)
             hydrationPromises.delete(key)
         }

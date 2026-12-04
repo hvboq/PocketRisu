@@ -7,7 +7,6 @@
  */
 
 const https = require('https');
-const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -80,12 +79,12 @@ function readInstalledManifest() {
 }
 
 const MAX_REDIRECTS = 10;
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 60_000;
 
-function parseHttpUrl(rawUrl, baseUrl) {
+function parseHttpsUrl(rawUrl, baseUrl) {
     const parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+    if (parsed.protocol !== 'https:') {
+        throw new Error(`Refusing non-HTTPS URL: ${parsed.protocol}`);
     }
     return parsed;
 }
@@ -95,20 +94,19 @@ function httpsGet(url, redirectCount = 0) {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
         let parsed;
         try {
-            parsed = parseHttpUrl(url);
+            parsed = parseHttpsUrl(url);
         } catch (err) {
             return reject(err);
         }
-        const get = parsed.protocol === 'https:' ? https.get : http.get;
-        const req = get(
-            parsed.toString(),
+        const req = https.get(
+            parsed,
             { headers: { 'User-Agent': 'PocketRisu-Updater' }, timeout: REQUEST_TIMEOUT_MS },
             (res) => {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     res.resume();
                     let nextUrl;
                     try {
-                        nextUrl = parseHttpUrl(res.headers.location, parsed).toString();
+                        nextUrl = parseHttpsUrl(res.headers.location, parsed).href;
                     } catch (err) {
                         return reject(err);
                     }
@@ -124,7 +122,7 @@ function httpsGet(url, redirectCount = 0) {
                 res.on('error', reject);
             },
         );
-        req.on('timeout', () => {
+        req.setTimeout(REQUEST_TIMEOUT_MS, () => {
             req.destroy(new Error('Request timed out'));
         });
         req.on('error', reject);
@@ -136,37 +134,45 @@ function downloadToFile(url, dest, redirectCount = 0) {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
         let parsed;
         try {
-            parsed = parseHttpUrl(url);
+            parsed = parseHttpsUrl(url);
         } catch (err) {
             return reject(err);
         }
-        const get = parsed.protocol === 'https:' ? https.get : http.get;
-        const req = get(
-            parsed.toString(),
+        let settled = false;
+        let file = null;
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            if (file) {
+                try { file.destroy(); } catch {}
+                try { fs.rmSync(dest, { force: true }); } catch {}
+            }
+            reject(err);
+        };
+        const req = https.get(
+            parsed,
             { headers: { 'User-Agent': 'PocketRisu-Updater' }, timeout: REQUEST_TIMEOUT_MS },
             (res) => {
                 if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
                     res.resume();
                     let nextUrl;
                     try {
-                        nextUrl = parseHttpUrl(res.headers.location, parsed).toString();
+                        nextUrl = parseHttpsUrl(res.headers.location, parsed).href;
                     } catch (err) {
-                        return reject(err);
+                        return fail(err);
                     }
-                    return downloadToFile(nextUrl, dest, redirectCount + 1).then(resolve, reject);
+                    return downloadToFile(nextUrl, dest, redirectCount + 1).then((val) => {
+                        settled = true;
+                        resolve(val);
+                    }, fail);
                 }
                 if (res.statusCode !== 200) {
                     res.resume();
-                    return reject(new Error(`HTTP ${res.statusCode}`));
+                    return fail(new Error(`HTTP ${res.statusCode}`));
                 }
-                const file = fs.createWriteStream(dest);
+                file = fs.createWriteStream(dest);
                 const total = parseInt(res.headers['content-length'] || '0', 10);
                 let downloaded = 0;
-                const cleanupPartial = (err) => {
-                    file.destroy();
-                    try { fs.unlinkSync(dest); } catch {}
-                    reject(err);
-                };
                 res.on('data', (chunk) => {
                     downloaded += chunk.length;
                     if (total > 0) {
@@ -174,16 +180,21 @@ function downloadToFile(url, dest, redirectCount = 0) {
                         process.stdout.write(`\r[updater] Downloading... ${pct}%  `);
                     }
                 });
-                res.on('error', cleanupPartial);
-                file.on('error', cleanupPartial);
-                file.on('finish', () => { file.close(() => { process.stdout.write('\n'); resolve(); }); });
                 res.pipe(file);
+                res.on('error', fail);
+                file.on('finish', () => {
+                    if (settled) return;
+                    settled = true;
+                    file.close(() => {
+                        process.stdout.write('\n');
+                        resolve();
+                    });
+                });
+                file.on('error', fail);
             },
         );
-        req.on('timeout', () => {
-            req.destroy(new Error('Request timed out'));
-        });
-        req.on('error', reject);
+        req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('Request timed out')));
+        req.on('error', fail);
     });
 }
 
@@ -323,25 +334,27 @@ async function main() {
     }
     fs.mkdirSync(tmpDir, { recursive: true });
 
-    const downloadPath = path.join(tmpDir, asset.name);
-    log(`Downloading ${asset.name}...`);
+    const rawAssetName = typeof asset.name === 'string' ? asset.name : '';
+    const safeAssetName = path.basename(rawAssetName);
+    if (!safeAssetName || safeAssetName !== rawAssetName || safeAssetName.includes('..') || /[\\/]/.test(safeAssetName)) {
+        error(`Invalid release asset name: ${rawAssetName}`);
+    }
+    const downloadPath = path.join(tmpDir, safeAssetName);
+    log(`Downloading ${safeAssetName}...`);
     await downloadToFile(asset.browser_download_url, downloadPath);
 
     log('Extracting...');
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
-    if (asset.name.endsWith('.zip')) {
+    if (safeAssetName.endsWith('.zip')) {
         if (isWin) {
             try {
                 execFileSync('tar', ['-xf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
             } catch {
                 execFileSync(
                     'powershell',
-                    ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:RISU_ARCHIVE_PATH -DestinationPath $env:RISU_EXTRACT_DIR -Force'],
-                    {
-                        stdio: 'inherit',
-                        env: { ...process.env, RISU_ARCHIVE_PATH: downloadPath, RISU_EXTRACT_DIR: extractedPath },
-                    },
+                    ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:PR_ZIP_SRC -DestinationPath $env:PR_ZIP_DST -Force'],
+                    { stdio: 'inherit', env: { ...process.env, PR_ZIP_SRC: downloadPath, PR_ZIP_DST: extractedPath } },
                 );
             }
         } else {

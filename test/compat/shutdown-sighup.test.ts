@@ -31,7 +31,8 @@ async function getChat(client: RisuClient) {
 }
 
 describe('shutdown', () => {
-  test('SIGHUP writes a pending chat save before exiting', async () => {
+  // Windows child.kill('SIGHUP') invokes TerminateProcess (SIGKILL) rather than delivering a catchable SIGHUP event.
+  test.skipIf(process.platform === 'win32')('SIGHUP writes a pending chat save before exiting', async () => {
     const srv = await spawnServer()
     servers.push(srv)
     const client = await createClient(srv.port, srv.password)

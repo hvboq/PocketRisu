@@ -105,6 +105,7 @@ DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
         case 'href':{
             if(data.attrValue.startsWith('http://') || data.attrValue.startsWith('https://')){
                 node.setAttribute('target', '_blank')
+                node.setAttribute('rel', 'noopener noreferrer')
                 break
             }
             data.attrValue = ''
@@ -391,17 +392,17 @@ async function renderHighlightableMarkdown(data:string) {
                 hljs.registerLanguage(lang, languageModule.default)
             }
             if(lang === 'none'){
-                rendered = rendered.replace(placeholder, `<pre><code>${md.utils.escapeHtml(code)}</code></pre>`)
+                rendered = rendered.replace(placeholder, () => `<pre><code>${md.utils.escapeHtml(code)}</code></pre>`)
             }
             else if(lang === 'error'){
-                rendered = rendered.replace(placeholder, `<div class="risu-error"><h1>${language.error}</h1>${md.utils.escapeHtml(code)}</div>`)
+                rendered = rendered.replace(placeholder, () => `<div class="risu-error"><h1>${language.error}</h1>${md.utils.escapeHtml(code)}</div>`)
             }
             else{
                 const highlighted = hljs.highlight(code, {
                     language: lang,
                     ignoreIllegals: true
                 }).value
-                rendered = rendered.replace(placeholder, `<pre class="hljs" x-hl-lang="${fileExt}"><code>${highlighted}</code></pre>`)   
+                rendered = rendered.replace(placeholder, () => `<pre class="hljs" x-hl-lang="${fileExt}"><code>${highlighted}</code></pre>`)
             }
         } catch (error) {
             
@@ -1283,15 +1284,15 @@ function decodeStyleRule(rule:CssAtRuleAST){
             }
         }
     }
-    if(rule.type === 'media' || rule.type === 'supports' || rule.type === 'document' || rule.type === 'host' || rule.type === 'container' ){
-        for(let i=0;i<rule.rules.length;i++){
-            rule.rules[i] = decodeStyleRule(rule.rules[i])
+    const ruleType = (rule as { type?: string }).type
+    if((ruleType === 'media' || ruleType === 'supports' || ruleType === 'document' || ruleType === 'host' || ruleType === 'container' || ruleType === 'layer' || ruleType === 'scope') && Array.isArray((rule as any).rules)){
+        const nestedRules = (rule as any).rules
+        for(let i=0;i<nestedRules.length;i++){
+            nestedRules[i] = decodeStyleRule(nestedRules[i])
         }
     }
     if(rule.type === 'import'){
-       if(rule.import.startsWith('data:')){
-            rule.import = 'data:,'
-       }
+       rule.import = 'data:,'
     }
     return rule
 }

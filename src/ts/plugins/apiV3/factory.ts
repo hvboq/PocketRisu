@@ -896,14 +896,24 @@ export class SandboxHost {
 
 
                     if (data.type === 'CALL_ROOT') {
-                        const fn = this.apiFactory[data.method!];
+                        const methodName = data.method!;
+                        const fn = Object.hasOwn(this.apiFactory, methodName) ? this.apiFactory[methodName] : undefined;
                         if (typeof fn !== 'function') throw new Error(`API method ${data.method} not found`);
                         result = await fn(...args);
                     } else {
                         const instance = this.instanceRegistry.get(data.id!);
                         if (!instance) throw new Error("Instance not found or released");
-                        if (typeof instance[data.method!] !== 'function') throw new Error(`Method ${data.method} missing on instance`);
-                        result = await instance[data.method!](...args);
+                        const methodName = data.method!;
+                        if (
+                            methodName === '__proto__' ||
+                            methodName === 'constructor' ||
+                            methodName === 'prototype' ||
+                            Object.hasOwn(Object.prototype, methodName)
+                        ) {
+                            throw new Error(`Method ${data.method} is blocked`);
+                        }
+                        if (typeof instance[methodName] !== 'function') throw new Error(`Method ${data.method} missing on instance`);
+                        result = await instance[methodName](...args);
                     }
 
 
@@ -962,7 +972,7 @@ export class SandboxHost {
                 ${GUEST_BRIDGE_SCRIPT}
                     
                 (async () => {
-                    ${userCode}
+                    ${userCode.replace(/<\/(script)/gi, '<\\/$1')}
                 })()
             })();
         </script>

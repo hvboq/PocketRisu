@@ -3,8 +3,9 @@ import { randomBytes } from 'node:crypto'
 import Database from 'better-sqlite3'
 import pkg from './chunkStore.cjs'
 
-const { cdcSplit, createChunkStore } = pkg as {
+const { cdcSplit, createChunkStore, CHUNK_MARKER } = pkg as {
     cdcSplit: (buf: Buffer) => { hash: string; data: Buffer }[]
+    CHUNK_MARKER: Buffer
     createChunkStore: (
         db: any,
         opts?: { threshold?: number },
@@ -384,5 +385,40 @@ describe('gc — mark-sweep (참조 없는 조각만 삭제)', () => {
         expect(countManifest(db, 'snap')).toBe(0)
         expect(countChunks(db)).toBeLessThan(before)
         expect((store.getValue('live') as Buffer).length).toBeGreaterThan(0)
+    })
+})
+
+describe('chunkStore integrity and marker edge cases', () => {
+    const T = { threshold: 1024 }
+
+    it('throws Missing chunk when a referenced chunk row is deleted', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        store.putValue('live', randomBytes(200_000))
+        const firstRow = db.prepare('SELECT hash FROM manifest_chunks WHERE manifest_key = ? ORDER BY seq LIMIT 1').get('live') as { hash: string }
+        db.prepare('DELETE FROM chunks WHERE hash = ?').run(firstRow.hash)
+        expect(() => store.getValue('live')).toThrow(/Missing chunk/)
+    })
+
+    it('returns CHUNK_MARKER.length from sizeValue when raw value equals CHUNK_MARKER', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        store.putValue('raw-marker', Buffer.from(CHUNK_MARKER))
+        expect(store.sizeValue('raw-marker')).toBe(CHUNK_MARKER.length)
+        expect((store.getValue('raw-marker') as Buffer).equals(CHUNK_MARKER)).toBe(true)
+    })
+
+    it('gc atomically clears stale manifests and returns deleted orphan count', () => {
+        const db = freshDb()
+        const store = createChunkStore(db, T)
+        store.putValue('live', randomBytes(200_000))
+        store.snapshotValue('live', 'snap')
+        store.putValue('live', randomBytes(200_000))
+        const snapOnlyHashes = (db.prepare(
+            'SELECT COUNT(*) AS n FROM manifest_chunks WHERE manifest_key = ? AND hash NOT IN (SELECT hash FROM manifest_chunks WHERE manifest_key = ?)',
+        ).get('snap', 'live') as { n: number }).n
+        db.prepare("DELETE FROM kv WHERE key = 'snap'").run()
+        expect(store.gc()).toBe(snapOnlyHashes)
+        expect(countManifest(db, 'snap')).toBe(0)
     })
 })

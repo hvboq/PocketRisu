@@ -597,12 +597,43 @@ pub fn roundtrip_stream<R: Read, W: Write>(
     process_stream(reader, Some(&mut writer), limits)
 }
 
+fn open_input_file(input: &Path) -> Result<File, BackupError> {
+    let file = match File::open(input) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && fs::metadata(input).is_ok_and(|m| m.is_dir())
+            {
+                return Err(BackupError::Io {
+                    operation: "open input",
+                    kind: io::ErrorKind::IsADirectory,
+                });
+            }
+            return Err(BackupError::Io {
+                operation: "open input",
+                kind: e.kind(),
+            });
+        }
+    };
+    if file
+        .metadata()
+        .map_err(|e| BackupError::Io {
+            operation: "inspect input",
+            kind: e.kind(),
+        })?
+        .is_dir()
+    {
+        return Err(BackupError::Io {
+            operation: "open input",
+            kind: io::ErrorKind::IsADirectory,
+        });
+    }
+    Ok(file)
+}
+
 /// Validates a PocketRisu `.bin` backup file read-only and returns aggregate stats.
 pub fn inspect_file(input: &Path, limits: Limits) -> Result<BackupSummary, BackupError> {
-    let file = File::open(input).map_err(|e| BackupError::Io {
-        operation: "open input",
-        kind: e.kind(),
-    })?;
+    let file = open_input_file(input)?;
     let reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, file);
     inspect_reader(reader, limits)
 }
@@ -650,11 +681,23 @@ fn create_sibling_temp_file(parent_dir: &Path) -> Result<(File, TempFileGuard), 
     })
 }
 
-fn publish_no_clobber(tmp_path: &Path, output: &Path) -> Result<(), BackupError> {
+fn publish_no_clobber(
+    tmp_path: &Path,
+    output: &Path,
+    parent_dir: &Path,
+) -> Result<(), BackupError> {
     // Never expose partially copied data at the final path. If hard links are
     // unavailable, fail rather than fall back to copying directly to output.
     match fs::hard_link(tmp_path, output) {
-        Ok(()) => Ok(()), // The guard removes the temporary name, not the destination.
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+            #[cfg(not(unix))]
+            let _ = parent_dir;
+            Ok(()) // The guard removes the temporary name, not the destination.
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(BackupError::DestinationExists),
         Err(e) => Err(BackupError::Io {
             operation: "publish destination via hard link",
@@ -670,10 +713,11 @@ pub fn roundtrip_file(
     output: &Path,
     limits: Limits,
 ) -> Result<BackupSummary, BackupError> {
-    if matches!(
-        output.as_os_str().as_encoded_bytes().last(),
-        Some(b'/' | b'\\')
-    ) || output.file_name().is_none()
+    if output.file_name().is_none()
+        || output
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'))
     {
         return Err(BackupError::InvalidDestination);
     }
@@ -694,23 +738,7 @@ pub fn roundtrip_file(
         _ => Path::new("."),
     };
 
-    let input_file = File::open(input).map_err(|e| BackupError::Io {
-        operation: "open input",
-        kind: e.kind(),
-    })?;
-    if input_file
-        .metadata()
-        .map_err(|e| BackupError::Io {
-            operation: "inspect input",
-            kind: e.kind(),
-        })?
-        .is_dir()
-    {
-        return Err(BackupError::Io {
-            operation: "open input",
-            kind: io::ErrorKind::IsADirectory,
-        });
-    }
+    let input_file = open_input_file(input)?;
 
     let (tmp_file, tmp_guard) = create_sibling_temp_file(parent_dir)?;
     let reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, input_file);
@@ -728,6 +756,6 @@ pub fn roundtrip_file(
     })?;
     drop(tmp_file);
 
-    publish_no_clobber(&tmp_guard.0, output)?;
+    publish_no_clobber(&tmp_guard.0, output, parent_dir)?;
     Ok(summary)
 }

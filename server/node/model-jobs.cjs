@@ -17,7 +17,6 @@ const http = require('http');
 const https = require('https');
 const nodeCrypto = require('crypto');
 const { setTimeout: sleep } = require('timers/promises');
-const { once } = require('events');
 const { normalizeForwardHeaders } = require('./utils.cjs');
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
@@ -604,11 +603,15 @@ function createModelJobs(opts = {}) {
         // Wait for the upstream response headers before sending ours, so the
         // client can mirror status/content-type — same as a fetch awaiting
         // headers. Bounded: the job goes terminal on upstream failure/timeout.
-        while (!clientGone && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
+        while (!clientGone && row && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
             await sleep(25);
             row = stmtGet.get(jobId);
         }
         if (clientGone) return;
+        if (!row) {
+            res.status(404).send({ error: 'Job not found' });
+            return;
+        }
         res.status(200);
         res.set('content-type', row.content_type || 'application/octet-stream');
         // no-transform keeps the compression middleware (and any proxy) from
@@ -646,8 +649,18 @@ function createModelJobs(opts = {}) {
                     const ok = res.write(buf.subarray(0, bytesRead));
                     if (!ok && !clientGone) {
                         // 'drain' never fires if the client disconnects mid-wait
-                        // — race against 'close' so the loop can exit.
-                        await Promise.race([once(res, 'drain'), once(res, 'close')]);
+                        // — clean up every listener on settlement to avoid leaks or unhandled errors.
+                        await new Promise((resolve) => {
+                            function done() {
+                                res.removeListener('drain', done);
+                                res.removeListener('close', done);
+                                res.removeListener('error', done);
+                                resolve();
+                            }
+                            res.once('drain', done);
+                            res.once('close', done);
+                            res.once('error', done);
+                        });
                     }
                     continue;
                 }
@@ -671,7 +684,9 @@ function createModelJobs(opts = {}) {
     // Express wiring. `auth(req, res)` must behave like server.cjs
     // checkProxyAuth: send its own error response and return false on failure.
     function registerRoutes(app, { auth }) {
-        app.post('/api/model-jobs', async (req, res) => {
+        const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+        app.post('/api/model-jobs', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = createJob({
                 targetUrl: req.body?.targetUrl,
@@ -695,9 +710,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobId: result.jobId });
-        });
+        }));
 
-        app.get('/api/model-jobs', async (req, res) => {
+        app.get('/api/model-jobs', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
             const jobs = listJobs(filter);
@@ -706,14 +721,14 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobs });
-        });
+        }));
 
-        app.get('/api/model-jobs/:id/stream', async (req, res) => {
+        app.get('/api/model-jobs/:id/stream', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             await streamJob(req.params.id, res);
-        });
+        }));
 
-        app.get('/api/model-jobs/:id', async (req, res) => {
+        app.get('/api/model-jobs/:id', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const job = getJob(req.params.id);
             if (!job) {
@@ -721,9 +736,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(job);
-        });
+        }));
 
-        app.post('/api/model-jobs/:id/claim', async (req, res) => {
+        app.post('/api/model-jobs/:id/claim', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = claimJob(req.params.id);
             if (result.error) {
@@ -731,9 +746,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.delete('/api/model-jobs/:id', async (req, res) => {
+        app.delete('/api/model-jobs/:id', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = deleteJob(req.params.id);
             if (result.error) {
@@ -741,9 +756,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.post('/api/pending-sends', async (req, res) => {
+        app.post('/api/pending-sends', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
@@ -754,22 +769,22 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.get('/api/pending-sends', async (req, res) => {
+        app.get('/api/pending-sends', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send({ pendingSends: listPendingSends() });
-        });
+        }));
 
-        app.delete('/api/pending-sends/:chatId', async (req, res) => {
+        app.delete('/api/pending-sends/:chatId', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
-        });
+        }));
 
-        app.post('/api/pending-sends/:chatId/claim', async (req, res) => {
+        app.post('/api/pending-sends/:chatId/claim', wrap(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(claimPendingSend(req.params.chatId));
-        });
+        }));
     }
 
     // Boot: fail any jobs left 'running' by a previous process.
