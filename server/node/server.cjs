@@ -33,7 +33,18 @@ const {
 } = require('./logs.cjs');
 const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
-const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks } = require('./utils.cjs');
+const {
+    decodeRisuSave,
+    encodeRisuSaveLegacy,
+    calculateHash,
+    normalizeJSON,
+    normalizeForwardHeaders,
+    hasRemoteBlocks,
+    timingSafeStringEqual,
+    buildReverseProxyHeaders,
+    serializeForwardBody,
+    validateBackupEntryNameLength,
+} = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
@@ -48,7 +59,7 @@ const {
     characterOwnerId,
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
 
@@ -1595,26 +1606,11 @@ function findCloudflaredBinary() {
     const bundled = path.join(process.cwd(), 'bin', 'cloudflared' + ext);
     if (existsSync(bundled)) return bundled;
     try {
-        execSync(process.platform === 'win32' ? 'where cloudflared' : 'which cloudflared', { stdio: 'pipe' });
+        execFileSync(process.platform === 'win32' ? 'where' : 'which', ['cloudflared'], { stdio: 'pipe' });
         return 'cloudflared';
     } catch {
         return null;
     }
-}
-
-function followRedirects(url) {
-    return new Promise((resolve, reject) => {
-        const mod = url.startsWith('https') ? require('https') : require('http');
-        mod.get(url, { headers: { 'User-Agent': 'pocketrisu' } }, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                followRedirects(res.headers.location).then(resolve, reject);
-            } else if (res.statusCode === 200) {
-                resolve(res);
-            } else {
-                reject(new Error(`HTTP ${res.statusCode}`));
-            }
-        }).on('error', reject);
-    });
 }
 
 async function downloadCloudflared() {
@@ -1626,31 +1622,35 @@ async function downloadCloudflared() {
     const binDir = path.join(process.cwd(), 'bin');
     const dest = path.join(binDir, 'cloudflared' + ext);
 
-    if (!existsSync(binDir)) require('fs').mkdirSync(binDir, { recursive: true });
+    if (!existsSync(binDir)) await fs.mkdir(binDir, { recursive: true });
 
     console.log(`[Tunnel] Downloading cloudflared for ${key}...`);
-    const res = await followRedirects(asset.url);
-
-    if (asset.type === 'tgz') {
-        const tmpPath = path.join(binDir, '_cloudflared.tgz');
-        await new Promise((resolve, reject) => {
-            const ws = require('fs').createWriteStream(tmpPath);
-            res.pipe(ws);
-            ws.on('finish', () => { ws.close(); resolve(); });
-            ws.on('error', reject);
-        });
-        execSync(`tar -xzf "${tmpPath}" -C "${binDir}"`, { stdio: 'pipe' });
-        require('fs').unlinkSync(tmpPath);
-    } else {
-        await new Promise((resolve, reject) => {
-            const ws = require('fs').createWriteStream(dest);
-            res.pipe(ws);
-            ws.on('finish', () => { ws.close(); resolve(); });
-            ws.on('error', reject);
-        });
+    const res = await fetch(asset.url, {
+        headers: { 'User-Agent': 'pocketrisu' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
     }
 
-    if (process.platform !== 'win32') require('fs').chmodSync(dest, 0o755);
+    const tmpName = asset.type === 'tgz'
+        ? `_cloudflared-${Date.now()}.tgz`
+        : `_cloudflared-${Date.now()}${ext}.tmp`;
+    const tmpPath = path.join(binDir, tmpName);
+    const ws = require('fs').createWriteStream(tmpPath);
+    try {
+        await pipeline(Readable.fromWeb(res.body), ws);
+        if (asset.type === 'tgz') {
+            execFileSync('tar', ['-xzf', tmpPath, '-C', binDir], { stdio: 'pipe', timeout: 120_000 });
+        } else {
+            await fs.rename(tmpPath, dest);
+        }
+    } finally {
+        await fs.rm(tmpPath, { force: true }).catch(() => {});
+    }
+
+    if (process.platform !== 'win32') await fs.chmod(dest, 0o755);
     console.log('[Tunnel] cloudflared downloaded successfully.');
     return dest;
 }
@@ -2999,6 +2999,9 @@ function parseBackupChunk(buffer, onEntry) {
     let offset = 0;
     while (offset + 4 <= buffer.length) {
         const nameLength = buffer.readUInt32LE(offset);
+        if (!validateBackupEntryNameLength(nameLength, BACKUP_ENTRY_NAME_MAX_BYTES)) {
+            throw new Error(`Invalid backup entry name length: ${nameLength}`);
+        }
         if (offset + 4 + nameLength > buffer.length) {
             break;
         }
@@ -3298,6 +3301,9 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     nextEntryThreshold = 8;
                 } else {
                     const nameLen = remaining.readUInt32LE(0);
+                    if (!validateBackupEntryNameLength(nameLen, BACKUP_ENTRY_NAME_MAX_BYTES)) {
+                        throw new Error(`Invalid backup entry name length: ${nameLen}`);
+                    }
                     const headerEnd = 4 + nameLen + 4;
                     if (remaining.length < headerEnd) {
                         nextEntryThreshold = headerEnd;
@@ -3451,11 +3457,11 @@ app.get('/', async (req, res, next) => {
     }
 })
 
-async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = false} = {}){
+async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = false, maxExpiredAgeSec = 7 * 24 * 60 * 60} = {}){
     try {
         const authHeader = req.headers['risu-auth'];
 
-        if(!authHeader){
+        if(typeof authHeader !== 'string' || !authHeader){
             console.log('No auth header')
             if(returnOnlyStatus){
                 return false;
@@ -3466,38 +3472,34 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
             return false
         }
 
-
-        //jwt token
+        const segments = authHeader.split('.');
+        if (segments.length !== 3 || !segments[0] || !segments[1] || !segments[2]) {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Invalid Token' });
+            return false;
+        }
         const [
             jsonHeaderB64,
             jsonPayloadB64,
             signatureB64,
-        ] = authHeader.split('.');
+        ] = segments;
 
-        //alg, typ
-        const jsonHeader = JSON.parse(Buffer.from(jsonHeaderB64, 'base64url').toString('utf-8'));
+        let jsonHeader;
+        let jsonPayload;
+        try {
+            //alg, typ
+            jsonHeader = JSON.parse(Buffer.from(jsonHeaderB64, 'base64url').toString('utf-8'));
 
-        //iat, exp
-        const jsonPayload = JSON.parse(Buffer.from(jsonPayloadB64, 'base64url').toString('utf-8'));
-
-        
-        //check expiration
-        if(!allowExpired){
-            const now = Math.floor(Date.now() / 1000);
-            if(jsonPayload.exp < now){
-                console.log('Token expired')
-                if(returnOnlyStatus){
-                    return false;
-                }
-                res.status(400).send({
-                    error:'Token Expired'
-                });
-                return false
-            }
+            //iat, exp
+            jsonPayload = JSON.parse(Buffer.from(jsonPayloadB64, 'base64url').toString('utf-8'));
+        } catch {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Invalid Token' });
+            return false;
         }
 
-        //check signature (HMAC-SHA256)
-        if(jsonHeader.alg !== "HS256"){
+        //check signature (HMAC-SHA256) before trusting payload claims
+        if(!jsonHeader || jsonHeader.alg !== "HS256"){
             console.log('Unsupported algorithm')
             if(returnOnlyStatus){
                 return false;
@@ -3523,6 +3525,32 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
             });
             return false
         }
+
+        if(!jsonPayload || typeof jsonPayload.exp !== 'number' || !Number.isFinite(jsonPayload.exp)){
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Invalid Token' });
+            return false;
+        }
+
+        //check expiration
+        const now = Math.floor(Date.now() / 1000);
+        if(!allowExpired){
+            if(jsonPayload.exp < now){
+                console.log('Token expired')
+                if(returnOnlyStatus){
+                    return false;
+                }
+                res.status(400).send({
+                    error:'Token Expired'
+                });
+                return false
+            }
+        } else if (maxExpiredAgeSec > 0 && (now - jsonPayload.exp) > maxExpiredAgeSec) {
+            if (returnOnlyStatus) return false;
+            res.status(400).send({ error: 'Token Expired' });
+            return false;
+        }
+
         return true
     } catch (error) {
         console.log(error)
@@ -3558,22 +3586,18 @@ const reverseProxyFunc = async (req, res, next) => {
     abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
-    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
-        header['x-risu-tk'] = req.headers['x-risu-tk'];
-    }
-    if (req.headers['risu-location'] && !header['risu-location']) {
-        header['risu-location'] = req.headers['risu-location'];
-    }
-    if(!header['x-forwarded-for']){
-        header['x-forwarded-for'] = req.ip
-    }
+    const header = buildReverseProxyHeaders(req.headers, {
+        risuHeaderRaw: req.headers['risu-header'],
+        clientIp: req.ip,
+    });
 
     if(req.headers['authorization']?.startsWith('X-SERVER-REGISTER')){
-        if(!existsSync(authCodePath)){
-            delete header['authorization']
+        for (const key of Object.keys(header)) {
+            if (key.toLowerCase() === 'authorization') {
+                delete header[key];
+            }
         }
-        else{
+        if(existsSync(authCodePath)){
             const authCode = await fs.readFile(authCodePath, {
                 encoding: 'utf-8'
             })
@@ -3632,6 +3656,12 @@ const reverseProxyFunc = async (req, res, next) => {
 
     }
     catch (err) {
+        if (err?.statusCode === 400) {
+            if (!res.headersSent) {
+                res.status(400).send({ error: err.message });
+            }
+            return;
+        }
         if (err?.name === 'AbortError') {
             // The client left; there is no one to send an error to.
             if (res.destroyed) return;
@@ -3682,16 +3712,10 @@ const reverseProxyFunc_get = async (req, res, next) => {
     abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
-    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
-        header['x-risu-tk'] = req.headers['x-risu-tk'];
-    }
-    if (req.headers['risu-location'] && !header['risu-location']) {
-        header['risu-location'] = req.headers['risu-location'];
-    }
-    if(!header['x-forwarded-for']){
-        header['x-forwarded-for'] = req.ip
-    }
+    const header = buildReverseProxyHeaders(req.headers, {
+        risuHeaderRaw: req.headers['risu-header'],
+        clientIp: req.ip,
+    });
         // make request to original server
         originalResponse = await fetch(urlParam, {
             method: 'GET',
@@ -3732,6 +3756,12 @@ const reverseProxyFunc_get = async (req, res, next) => {
         await pipeline(originalResponse.body, idle.transform(), res);
     }
     catch (err) {
+        if (err?.statusCode === 400) {
+            if (!res.headersSent) {
+                res.status(400).send({ error: err.message });
+            }
+            return;
+        }
         if (err?.name === 'AbortError') {
             // The client left; there is no one to send an error to.
             if (res.destroyed) return;
@@ -3786,7 +3816,7 @@ async function getSionywAccessToken() {
 
     //Oauth Refresh Token Flow
     
-    const tokenResponse = await fetch('account.sionyw.com/account/api/oauth/token', {
+    const tokenResponse = await fetch('https://account.sionyw.com/account/api/oauth/token', {
         method: 'POST',
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded'
@@ -3844,22 +3874,23 @@ async function hubProxyFunc(req, res) {
 
         headersToSend.origin = hubOrigin;
 
-        //if Authorization header is "Server-Auth, set the token to be Server-Auth
-        if(headersToSend['Authorization'] === 'X-Node-Server-Auth'){
+        //if Authorization header is "X-Node-Server-Auth", swap in the Sionyw bearer token
+        if(headersToSend['authorization'] === 'X-Node-Server-Auth'){
             //this requires password auth
             if(!await checkAuth(req, res)){
                 return;
             }
 
-            headersToSend['Authorization'] = "Bearer " + await getSionywAccessToken();
+            headersToSend['authorization'] = "Bearer " + await getSionywAccessToken();
             delete headersToSend['risu-auth'];
         }
         
+        const requestBody = serializeForwardBody(req.method, req.body, req.headers['content-type']);
         
         const response = await fetch(externalURL, {
             method: req.method,
             headers: headersToSend,
-            body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+            body: requestBody,
             redirect: 'manual',
             duplex: 'half'
         });
@@ -3884,7 +3915,7 @@ async function hubProxyFunc(req, res) {
             const redirectResponse = await fetch(redirectUrl, {
                 method: req.method,
                 headers: newHeaders,
-                body: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+                body: requestBody,
                 redirect: 'manual',
                 duplex: 'half'
             });
@@ -4043,7 +4074,7 @@ app.post('/api/login', loginRouteLimiter, async (req, res) => {
         res.status(400).send({error: 'Password not set'})
         return;
     }
-    if(req.body.password && req.body.password.trim() === password.trim()){
+    if(typeof req.body?.password === 'string' && timingSafeStringEqual(req.body.password.trim(), password.trim())){
         res.send({status:'success', token: createServerJwt()})
     }
     else{
@@ -4383,8 +4414,13 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 
 app.post('/api/set_password', async (req, res) => {
     if(password === ''){
-        password = req.body.password
-        writeFileSync(passwordPath, password, 'utf-8')
+        const nextPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+        if (!nextPassword.trim()) {
+            res.status(400).send({ error: 'Password must be a non-empty string' });
+            return;
+        }
+        writeFileSync(passwordPath, nextPassword, 'utf-8')
+        password = nextPassword
         res.send({status: 'success'})
     }
     else{
@@ -6907,10 +6943,48 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         const zipBuffer = Buffer.concat(chunks);
 
         const fflate = require('fflate');
+        const SAVE_FOLDER_ZIP_MAX_ENTRIES = 100_000;
+        const SAVE_FOLDER_ZIP_MAX_UNCOMPRESSED_BYTES = BACKUP_IMPORT_MAX_BYTES > 0
+            ? BACKUP_IMPORT_MAX_BYTES
+            : 2 * 1024 * 1024 * 1024;
+        let zipEntryCount = 0;
+        let zipUncompressedBytes = 0;
         let unzipped;
         try {
-            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer));
-        } catch {
+            unzipped = fflate.unzipSync(new Uint8Array(zipBuffer), {
+                filter: (file) => {
+                    const basename = path.basename(file.name || '');
+                    if (!hexRegex.test(basename)) {
+                        return false;
+                    }
+                    zipEntryCount += 1;
+                    if (zipEntryCount > SAVE_FOLDER_ZIP_MAX_ENTRIES) {
+                        const limitErr = new Error('Zip archive exceeds maximum entry count');
+                        limitErr.statusCode = 413;
+                        throw limitErr;
+                    }
+                    const entrySize = Number.isFinite(file.originalSize)
+                        ? file.originalSize
+                        : (Number.isFinite(file.size) ? file.size : 0);
+                    if (entrySize < 0) {
+                        const sizeErr = new Error('Invalid zip entry size');
+                        sizeErr.statusCode = 400;
+                        throw sizeErr;
+                    }
+                    zipUncompressedBytes += entrySize;
+                    if (zipUncompressedBytes > SAVE_FOLDER_ZIP_MAX_UNCOMPRESSED_BYTES) {
+                        const limitErr = new Error('Decompressed zip exceeds max allowed size');
+                        limitErr.statusCode = 413;
+                        throw limitErr;
+                    }
+                    return true;
+                },
+            });
+        } catch (err) {
+            if (err?.statusCode === 413) {
+                res.status(413).json({ error: err.message });
+                return;
+            }
             res.status(400).json({ error: 'Invalid or corrupted zip file' });
             return;
         }
@@ -9086,15 +9160,19 @@ app.post('/api/self-update', async (req, res) => {
         if (process.platform === 'win32') {
             try {
                 // Windows 10 1803+ has tar.exe built-in, handles zip, much faster than PowerShell
-                execSync(`tar -xf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+                execFileSync('tar', ['-xf', archivePath, '-C', extractDir], { timeout: 300000 });
             } catch {
-                execSync(
-                    `powershell -NoProfile -Command "Expand-Archive -Force -Path '${archivePath}' -DestinationPath '${extractDir}'"`,
-                    { timeout: 300000 },
+                execFileSync(
+                    'powershell',
+                    ['-NoProfile', '-Command', 'Expand-Archive -Force -LiteralPath $env:PR_ARCHIVE -DestinationPath $env:PR_DEST'],
+                    {
+                        env: { ...process.env, PR_ARCHIVE: archivePath, PR_DEST: extractDir },
+                        timeout: 300000,
+                    },
                 );
             }
         } else {
-            execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+            execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { timeout: 300000 });
         }
 
         // Resolve possibly nested root directory (same as updater.cjs resolveExtractedRoot)

@@ -11,7 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const REPO = 'PocketRisu/PocketRisu';
 const ROOT = path.resolve(__dirname, '..');
@@ -263,9 +263,16 @@ async function main() {
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
     if (asset.name.endsWith('.zip')) {
-        execSync(`powershell -Command "Expand-Archive -Path '${downloadPath}' -DestinationPath '${extractedPath}' -Force"`, { stdio: 'inherit' });
+        execFileSync(
+            'powershell',
+            ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:PR_ARCHIVE -DestinationPath $env:PR_DEST -Force'],
+            {
+                env: { ...process.env, PR_ARCHIVE: downloadPath, PR_DEST: extractedPath },
+                stdio: 'inherit',
+            },
+        );
     } else {
-        execSync(`tar -xzf "${downloadPath}" -C "${extractedPath}"`, { stdio: 'inherit' });
+        execFileSync('tar', ['-xzf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
     }
 
     const extractedDir = path.join(tmpDir, 'extracted');

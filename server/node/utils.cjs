@@ -1,6 +1,6 @@
 const { Packr, Unpackr, decode } = require('msgpackr');
 const fflate = require('fflate');
-const { randomUUID } = require('crypto');
+const { randomUUID, createHash, timingSafeEqual } = require('crypto');
 const { logger } = require('./logs.cjs');
 
 // Magic headers for different save formats
@@ -595,25 +595,124 @@ function normalizeJSON(value) {
 
 // Strip auth/control and hop-by-hop headers before forwarding a client-supplied
 // header object upstream. Shared by server.cjs (/proxy2, proxy-stream) and
-// model-jobs.cjs — a single copy of the security strip-list. Keys are passed
-// through as-is (no case normalization); the strip-set matches lowercase names.
+// model-jobs.cjs — a single copy of the security strip-list. Original key casing
+// is preserved for allowed headers; stripping is case-insensitive.
+const FORWARD_HEADER_STRIP_LIST = new Set([
+    'risu-auth',
+    'risu-timeout-ms',
+    'risu-url',
+    'risu-header',
+    'host',
+    'connection',
+    'content-length',
+    'transfer-encoding',
+]);
+
+const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
+    'cookie',
+    'origin',
+    'referer',
+    'x-risu-node-path',
+    'x-session-id',
+]);
+
+function hasHeaderCaseInsensitive(headers, targetLower) {
+    for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === targetLower) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function normalizeForwardHeaders(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
-        if (typeof key !== 'string') continue;
-        if (typeof value === 'string') {
-            normalized[key] = value;
+        if (typeof key !== 'string' || typeof value !== 'string') continue;
+        if (FORWARD_HEADER_STRIP_LIST.has(key.toLowerCase())) continue;
+        normalized[key] = value;
+    }
+    return normalized;
+}
+
+function timingSafeStringEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') {
+        return false;
+    }
+    const hashA = createHash('sha256').update(a, 'utf-8').digest();
+    const hashB = createHash('sha256').update(b, 'utf-8').digest();
+    return timingSafeEqual(hashA, hashB);
+}
+
+function buildReverseProxyHeaders(reqHeaders, { risuHeaderRaw, clientIp } = {}) {
+    const safeReqHeaders = (reqHeaders && typeof reqHeaders === 'object' && !Array.isArray(reqHeaders))
+        ? reqHeaders
+        : {};
+    const rawHeader = Array.isArray(risuHeaderRaw) ? risuHeaderRaw[0] : risuHeaderRaw;
+    let header;
+    if (typeof rawHeader === 'string' && rawHeader.length > 0) {
+        let parsed;
+        try {
+            parsed = JSON.parse(decodeURIComponent(rawHeader));
+        } catch {
+            const err = new Error('Invalid risu-header');
+            err.statusCode = 400;
+            throw err;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const err = new Error('Invalid risu-header');
+            err.statusCode = 400;
+            throw err;
+        }
+        header = normalizeForwardHeaders(parsed);
+    } else {
+        const base = normalizeForwardHeaders(safeReqHeaders);
+        header = {};
+        for (const [key, value] of Object.entries(base)) {
+            if (!FALLBACK_REQ_HEADER_STRIP_LIST.has(key.toLowerCase())) {
+                header[key] = value;
+            }
         }
     }
-    delete normalized['risu-auth'];
-    delete normalized['risu-timeout-ms'];
-    delete normalized['host'];
-    delete normalized['connection'];
-    delete normalized['content-length'];
-    return normalized;
+
+    if (typeof safeReqHeaders['x-risu-tk'] === 'string' && !hasHeaderCaseInsensitive(header, 'x-risu-tk')) {
+        header['x-risu-tk'] = safeReqHeaders['x-risu-tk'];
+    }
+    if (typeof safeReqHeaders['risu-location'] === 'string' && !hasHeaderCaseInsensitive(header, 'risu-location')) {
+        header['risu-location'] = safeReqHeaders['risu-location'];
+    }
+    if (typeof clientIp === 'string' && clientIp && !hasHeaderCaseInsensitive(header, 'x-forwarded-for')) {
+        header['x-forwarded-for'] = clientIp;
+    }
+    return header;
+}
+
+function serializeForwardBody(method, body, contentType) {
+    const upperMethod = typeof method === 'string' ? method.toUpperCase() : 'GET';
+    if (upperMethod === 'GET' || upperMethod === 'HEAD' || body === undefined || body === null) {
+        return undefined;
+    }
+    if (Buffer.isBuffer(body) || body instanceof Uint8Array || typeof body === 'string') {
+        return body;
+    }
+    const ct = Array.isArray(contentType) ? contentType.join('; ') : String(contentType || '');
+    if (ct.toLowerCase().includes('application/x-www-form-urlencoded') && typeof body === 'object' && !Array.isArray(body)) {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(body)) {
+            if (v !== undefined && v !== null) {
+                params.append(k, String(v));
+            }
+        }
+        return params.toString();
+    }
+    return JSON.stringify(body);
+}
+
+function validateBackupEntryNameLength(nameLen, maxBytes = 1024) {
+    return Number.isInteger(nameLen) && nameLen >= 1 && nameLen <= maxBytes;
 }
 
 module.exports = {
@@ -626,6 +725,10 @@ module.exports = {
     calculateHash,
     normalizeJSON,
     normalizeForwardHeaders,
+    timingSafeStringEqual,
+    buildReverseProxyHeaders,
+    serializeForwardBody,
+    validateBackupEntryNameLength,
     checkHeader,
     checkCompressionStreams,
     hasRemoteBlocks,
