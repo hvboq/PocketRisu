@@ -136,3 +136,11 @@ export const isInStandaloneMode =
     window.matchMedia("(display-mode: standalone)").matches ||
     !!browserNavigator.standalone ||
     document.referrer.includes("android-app://");
+
+export function reloadApp(opts?: { clearSearch?: boolean }): void {
+    (globalThis as typeof globalThis & { __POCKETRISU_DESKTOP_NAVIGATING__?: boolean }).__POCKETRISU_DESKTOP_NAVIGATING__ = true;
+    if (opts?.clearSearch && typeof location !== 'undefined' && location.search && typeof history !== 'undefined') {
+        history.replaceState(null, '', `${location.pathname}${location.hash}`);
+    }
+    location.reload();
+}

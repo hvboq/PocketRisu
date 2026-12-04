@@ -10,6 +10,7 @@
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
     import { alertConfirm, alertError, alertStore, waitAlert } from "src/ts/alert";
     import { forageStorage } from "src/ts/globalApi.svelte";
+    import { reloadApp } from "src/ts/platform";
     import type { RisuAccountImportStatus } from "src/ts/storage/nodeStorage";
     import { CheckIcon, CircleIcon, LoaderCircleIcon, TriangleAlertIcon } from "@lucide/svelte";
     import RisuAccountLoginDialog from "./RisuAccountLoginDialog.svelte";
@@ -123,7 +124,7 @@
                 alertStore.set({ type: "wait", msg: language.risuAccountDone });
             }
         }
-        location.reload();
+        reloadApp();
     }
 
     async function run(action: () => Promise<void>) {

@@ -368,9 +368,18 @@ export class NodeStorage{
     private _lastDbWriteDiagnostics: PatchHashDiagnostics | null = null
     authChecked = false
     private cachedJwt: { token: string; expiresAt: number } | null = null
-    private static sessionInitialized = false
+    private static readonly SESSION_REFRESH_TTL_MS = 6 * 24 * 60 * 60 * 1000
+    private static sessionExpiresAt = 0
     private static sessionPending: Promise<void> | null = null
     private refreshPending: Promise<string> | null = null
+
+    private static get sessionInitialized(): boolean {
+        return Date.now() < NodeStorage.sessionExpiresAt
+    }
+
+    private static set sessionInitialized(value: boolean) {
+        NodeStorage.sessionExpiresAt = value ? Date.now() + NodeStorage.SESSION_REFRESH_TTL_MS : 0
+    }
 
     constructor(
         private readonly fetchFn: StorageFetch = defaultStorageFetch,
@@ -634,6 +643,7 @@ export class NodeStorage{
         if(retry && await this.shouldRetryAuth(response)){
             this.authChecked = false
             this.cachedJwt = null
+            NodeStorage.sessionInitialized = false
             await this.checkAuth()
             return this.authFetchOnce(input, init, false)
         }
@@ -1138,6 +1148,7 @@ export class NodeStorage{
             headers: { 'risu-auth': await this.createAuth() },
         })
         if (!res.ok) throw new Error(`session refresh failed: ${res.status}`)
+        NodeStorage.sessionInitialized = true
         const anchor = document.createElement('a')
         anchor.href = url
         anchor.download = ''

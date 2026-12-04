@@ -9,6 +9,7 @@
     import { language } from "src/lang";
     import { alertConfirm, alertError, alertWait, alertStore, waitAlert, notifySuccess, notifyError, notifyInfo } from "src/ts/alert";
     import { forageStorage } from "src/ts/globalApi.svelte";
+    import { reloadApp } from "src/ts/platform";
     import { RotateCcwIcon, DownloadIcon, TrashIcon } from "@lucide/svelte";
 
     interface Props {
@@ -64,8 +65,7 @@
             } else {
                 alertStore.set({ type: "wait", msg: "Success, Refreshing your app." });
             }
-            location.search = '';
-            location.reload();
+            reloadApp({ clearSearch: true });
         } catch (error) {
             alertError(error instanceof Error ? error.message : 'Restore failed');
         }

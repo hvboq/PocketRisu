@@ -649,6 +649,7 @@ export const languageEnglish = {
     selfUpdateFailed: "Update Failed",
     selfUpdateReloadHint: "Please reload the page to use the new version.",
     selfUpdateReload: "Reload",
+    desktopUpdateNotice: "PocketRisu Desktop cannot self-update the backend server automatically. Update the desktop app and backend server separately.",
     close: "Close",
     remindLaterQuestion: "When should I remind you?",
     remindIgnore: "Ignore",
@@ -1944,6 +1945,7 @@ export const languageEnglish = {
     remoteAccessWarning: "Never share the QR code or link with others. Anyone with the link can freely access your server. If accidentally shared, close the connection and create a new one.",
     remoteAccessInfo: "The link expires when you close remote access or restart the server. A new link is generated each time. The connection stays active even if you close this page or browser.",
     remoteAccessTermuxWarning: "Cloudflare Quick Tunnel does not work on Termux. Use Tailscale or another remote access tool instead.",
+    remoteAccessDesktopNotice: "Quick Tunnel runs on the connected PocketRisu backend server, not this desktop wrapper.",
 
     // Insecure (HTTP) connection warning
     httpInsecureWarningTitle: "Connected over HTTP",

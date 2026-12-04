@@ -726,6 +726,7 @@ export const languageKorean = {
   selfUpdateFailed: "업데이트 실패",
   selfUpdateReloadHint: "새 버전을 적용하려면 페이지를 새로고침하세요.",
   selfUpdateReload: "새로고침",
+  desktopUpdateNotice: "PocketRisu 데스크톱 앱에서는 백엔드 서버 자동 업데이트를 실행할 수 없습니다. 데스크톱 앱과 백엔드 서버를 각각 업데이트해 주세요.",
   close: "닫기",
   remindLaterQuestion: "며칠 뒤에 다시 알려드릴까요?",
   remindIgnore: "무시",
@@ -2116,6 +2117,8 @@ export const languageKorean = {
     "원격 접속을 닫거나 서버를 종료/재시작하면 링크가 만료되며, 다시 연결하면 새로운 링크가 생성됩니다. 이 페이지나 브라우저를 닫아도 원격 접속은 유지됩니다.",
   remoteAccessTermuxWarning:
     "Termux 환경에서는 Cloudflare Quick Tunnel을 사용할 수 없습니다. Tailscale 등 다른 원격 접속 도구를 사용해 주세요.",
+  remoteAccessDesktopNotice:
+    "Quick Tunnel은 이 데스크톱 앱이 아니라 연결된 PocketRisu 백엔드 서버에서 실행됩니다.",
 
   // 비보안(HTTP) 접속 안내
   httpInsecureWarningTitle: "HTTP로 접속 중",

@@ -24,7 +24,7 @@ import {
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
-import { supportsPatchSync } from "./platform";
+import { isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
 import { language } from "src/lang";
@@ -610,7 +610,7 @@ export async function saveDb() {
             alertClear()
             return false
         }
-        location.reload()
+        reloadApp()
         return true
     }
     async function resolveSessionHandoff(kind: 'tab' | 'return', reason: string | null = null) {
@@ -630,14 +630,14 @@ export async function saveDb() {
                         marked = true
                     } catch { /* ask below */ }
                     if (marked) {
-                        location.reload()
+                        reloadApp()
                         return
                     }
                 }
                 // An account import refuses every claim, so none is asked for.
                 if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
                     await alertNormalWait(language.risuAccountImportActive)
-                    location.reload()
+                    reloadApp()
                     return
                 }
                 // Only the button counts as the user's answer. The dialog
@@ -666,7 +666,7 @@ export async function saveDb() {
                 }
                 if (choice === 1) {
                     if (reason === 'ACCOUNT_IMPORT_ACTIVE') {
-                        location.reload()
+                        reloadApp()
                         return
                     }
                     if (await claimAndReload()) return
@@ -1927,6 +1927,7 @@ interface GlobalFetchArgs {
     logSource?: RequestLogSource;
     logModel?: string;
     logPlugin?: string;
+    omitCredentials?: boolean;
 }
 
 /**
@@ -2056,7 +2057,13 @@ async function fetchWithPlainFetch(url: string, arg: GlobalFetchArgs): Promise<G
     try {
         const started = Date.now();
         const headers = { 'Content-Type': 'application/json', ...arg.headers };
-        const response = await fetch(new URL(url), { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
+        const response = await fetch(new URL(url), {
+            body: JSON.stringify(arg.body),
+            headers,
+            method: arg.method ?? "POST",
+            signal: arg.abortSignal,
+            ...(arg.omitCredentials ? { credentials: 'omit' as RequestCredentials } : {}),
+        });
         const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
         const ok = response.ok && response.status >= 200 && response.status < 300;
         addFetchLogInGlobalFetch(data, ok, url, arg, response.status, started);
@@ -2490,6 +2497,8 @@ function formDataToString(formData: FormData): string {
  */
 export class LocalWriter {
     writer: WritableStreamDefaultWriter
+    private fallbackBuf: AppendableBuffer | null = null
+    private fallbackFilename = ''
 
     /**
      * Initializes the writer.
@@ -2499,9 +2508,22 @@ export class LocalWriter {
      * @returns {Promise<boolean>} - A promise that resolves to a boolean indicating success.
      */
     async init(name = 'Binary', ext = ['bin']): Promise<boolean> {
-        const writableStream = streamSaver.createWriteStream(name + '.' + ext[0])
-        this.writer = writableStream.getWriter()
-        return true
+        const filename = `${name}.${ext[0]}`
+        if (isTauriDesktop) {
+            this.fallbackFilename = filename
+            this.fallbackBuf = new AppendableBuffer()
+            return true
+        }
+        try {
+            const writableStream = streamSaver.createWriteStream(filename)
+            this.writer = writableStream.getWriter()
+            this.fallbackBuf = null
+            return true
+        } catch {
+            this.fallbackFilename = filename
+            this.fallbackBuf = new AppendableBuffer()
+            return true
+        }
     }
 
     /**
@@ -2513,9 +2535,16 @@ export class LocalWriter {
     async writeBackup(name: string, data: Uint8Array): Promise<void> {
         const encodedName = new TextEncoder().encode(getBasename(name))
         const nameLength = new Uint32Array([encodedName.byteLength])
+        const dataLength = new Uint32Array([data.byteLength])
+        if (this.fallbackBuf) {
+            this.fallbackBuf.append(new Uint8Array(nameLength.buffer))
+            this.fallbackBuf.append(encodedName)
+            this.fallbackBuf.append(new Uint8Array(dataLength.buffer))
+            this.fallbackBuf.append(data)
+            return
+        }
         await this.writer.write(new Uint8Array(nameLength.buffer))
         await this.writer.write(encodedName)
-        const dataLength = new Uint32Array([data.byteLength])
         await this.writer.write(new Uint8Array(dataLength.buffer))
         await this.writer.write(data)
     }
@@ -2526,6 +2555,10 @@ export class LocalWriter {
      * @param {Uint8Array} data - The data to write.
      */
     async write(data: Uint8Array): Promise<void> {
+        if (this.fallbackBuf) {
+            this.fallbackBuf.append(data)
+            return
+        }
         await this.writer.write(data)
     }
 
@@ -2533,6 +2566,14 @@ export class LocalWriter {
      * Closes the writer.
      */
     async close(): Promise<void> {
+        if (this.fallbackBuf) {
+            const data = this.fallbackBuf.buffer
+            const filename = this.fallbackFilename || 'Binary.bin'
+            this.fallbackBuf = null
+            this.fallbackFilename = ''
+            await downloadFile(filename, data)
+            return
+        }
         await this.writer.close()
     }
 }
@@ -2753,6 +2794,7 @@ export interface FetchNativeArgs {
     logSource?: RequestLogSource
     logModel?: string
     logPlugin?: string
+    omitCredentials?: boolean
     /** Reports which transport was actually used. Fires regardless of
      *  logCategory, so a caller that logs at a higher level (the model-preset
      *  path) can record the true route instead of guessing. */
@@ -2902,6 +2944,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
                 headers: headers,
                 method: arg.method,
                 signal: requestSignal,
+                ...(arg.omitCredentials ? { credentials: 'omit' as RequestCredentials } : {}),
             })
             hooks?.onRoute?.('direct')
             return res

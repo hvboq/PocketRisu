@@ -16,7 +16,7 @@
     import Title from "./Title.svelte";
     import { updateInfoStore, updatePopupStore } from "src/ts/update";
     import { publicStatsStore } from "src/ts/publicStats";
-    import { isSecureContext } from "src/ts/secureContext";
+    import { isBackendTransportSecure } from "src/ts/secureContext";
     import { openSettings, SettingsRoute } from "src/ts/routing";
     import ShButton from "./GUI/ShButton.svelte";
 
@@ -106,7 +106,7 @@
     {/if}
     <div class="w-full flex p-4 flex-col text-textcolor max-w-4xl">
       {#if !$OpenRealmStore}
-      {#if !isSecureContext}
+      {#if !isBackendTransportSecure}
         <div class="mt-4 w-full bg-yellow-900/30 border border-yellow-700/40 rounded-md px-4 py-3 flex items-center justify-between gap-3 flex-wrap text-yellow-300">
           <div class="flex items-start gap-2.5 min-w-0 flex-1">
             <TriangleAlertIcon class="size-4 shrink-0 mt-0.5 text-yellow-400" />

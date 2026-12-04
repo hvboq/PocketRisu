@@ -6,6 +6,7 @@ import { getDatabase, type Chat } from "../storage/database.svelte";
 import { fetchChatFromServer } from "../storage/chatStorage";
 import * as pluginStorageStore from "../plugins/pluginStorageStore";
 import { language } from "src/lang";
+import { reloadApp } from "../platform";
 
 function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`
@@ -341,8 +342,7 @@ export function LoadLocalBackup(){
                     msg: "Success, Refreshing your app."
                 });
             }
-            location.search = ''
-            location.reload()
+            reloadApp({ clearSearch: true })
         };
 
         input.click();
@@ -378,8 +378,7 @@ export async function ImportFromSaveZip() {
                 type: "wait",
                 msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
             })
-            location.search = ''
-            location.reload()
+            reloadApp({ clearSearch: true })
         }
 
         input.click()
