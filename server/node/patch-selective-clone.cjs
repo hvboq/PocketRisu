@@ -1,33 +1,6 @@
 'use strict';
 
-const { decodePointerSegment } = require('./patch-hash-cache.cjs');
-
-function collectPatchTopLevelKeys(patch) {
-    const keys = new Set();
-    let touchesRoot = false;
-
-    for (const op of Array.isArray(patch) ? patch : []) {
-        for (const field of ['path', 'from']) {
-            const pointer = op?.[field];
-            if (typeof pointer !== 'string') continue;
-            if (pointer === '') {
-                touchesRoot = true;
-                continue;
-            }
-            if (!pointer.startsWith('/')) {
-                touchesRoot = true;
-                continue;
-            }
-            const nextSlash = pointer.indexOf('/', 1);
-            const rawSegment = nextSlash === -1
-                ? pointer.slice(1)
-                : pointer.slice(1, nextSlash);
-            keys.add(decodePointerSegment(rawSegment));
-        }
-    }
-
-    return { keys, touchesRoot };
-}
+const { collectTouchedTopLevelKeys: collectPatchTopLevelKeys } = require('./patch-hash-cache.cjs');
 
 function isPlainPatchRoot(database) {
     return database !== null && typeof database === 'object' && !Array.isArray(database);

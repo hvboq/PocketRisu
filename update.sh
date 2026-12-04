@@ -49,7 +49,8 @@ read -r answer
 # save/ is never touched below, so it is not copied: putting an early copy
 # back at the end dropped whatever a running server wrote in the meantime.
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+SSL_BACKUP_DIR=""
+trap 'rm -rf "$TMP_DIR"; if [ -n "$SSL_BACKUP_DIR" ] && [ -d "$SSL_BACKUP_DIR" ]; then warn "Your SSL certificates are kept in $SSL_BACKUP_DIR"; fi' EXIT
 
 # ── Download and extract ───────────────────────────────────────────────────────
 
@@ -73,13 +74,14 @@ EXTRACTED_DIR=$(find "$TMP_DIR" -maxdepth 1 -type d \
     -print -quit)
 [ -d "$EXTRACTED_DIR" ] || error "Extraction failed."
 
-# The certificate folder is not in the package: carry it into the new server/
-# before the old one is removed (the in-app updater does the same).
+# Keep the SSL certificate folder OUTSIDE TMP_DIR so a failure before mv does
+# not delete user certificates when EXIT cleans up TMP_DIR.
 SSL_CERT_DIR="server/node/ssl/certificate"
 if [ -d "$SCRIPT_DIR/$SSL_CERT_DIR" ]; then
     info "Keeping SSL certificates..."
-    mkdir -p "$EXTRACTED_DIR/server/node/ssl"
-    cp -Rp "$SCRIPT_DIR/$SSL_CERT_DIR" "$EXTRACTED_DIR/server/node/ssl/"
+    SSL_BACKUP_DIR="$SCRIPT_DIR/.pocketrisu-ssl-backup-$$"
+    mkdir -p "$SSL_BACKUP_DIR"
+    cp -Rp "$SCRIPT_DIR/$SSL_CERT_DIR" "$SSL_BACKUP_DIR/certificate"
 fi
 
 # ── Replace files (preserve save/ and user files) ──────────────────────────────
@@ -109,7 +111,7 @@ ls -A "$EXTRACTED_DIR" > "$TMP_DIR/new-manifest"
 while IFS= read -r -d '' entry; do
     name=$(basename "$entry")
     case "$name" in
-        save|backups|.installed-version|.installed-manifest) continue ;;
+        save|backups|.installed-version|.installed-manifest|.pocketrisu-ssl-backup-*) continue ;;
     esac
     if ! is_managed "$name"; then
         info "Preserving user file: $name"
@@ -129,7 +131,21 @@ while IFS= read -r -d '' entry; do
 done < <(find "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 -print0)
 
 # Move new files in
-mv "$EXTRACTED_DIR"/* "$EXTRACTED_DIR"/.[!.]* "$SCRIPT_DIR/" 2>/dev/null || true
+shopt -s dotglob nullglob
+for new_entry in "$EXTRACTED_DIR"/*; do
+    mv "$new_entry" "$SCRIPT_DIR/"
+done
+shopt -u dotglob nullglob
+
+# Restore SSL certificates if not already present in the updated tree
+if [ -n "$SSL_BACKUP_DIR" ] && [ -d "$SSL_BACKUP_DIR/certificate" ]; then
+    if [ ! -d "$SCRIPT_DIR/$SSL_CERT_DIR" ]; then
+        mkdir -p "$SCRIPT_DIR/server/node/ssl"
+        cp -Rp "$SSL_BACKUP_DIR/certificate" "$SCRIPT_DIR/$SSL_CERT_DIR"
+    fi
+    rm -rf "$SSL_BACKUP_DIR"
+    SSL_BACKUP_DIR=""
+fi
 
 # Record what this release shipped for the next update's managed-entry check
 cp "$TMP_DIR/new-manifest" "$MANIFEST_FILE"

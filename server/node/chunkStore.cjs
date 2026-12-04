@@ -70,10 +70,12 @@ function createChunkStore(db, opts = {}) {
     const insChunk = db.prepare('INSERT OR IGNORE INTO chunks (hash, data) VALUES (?, ?)');
     const delManifest = db.prepare('DELETE FROM manifest_chunks WHERE manifest_key = ?');
     const insManifest = db.prepare('INSERT INTO manifest_chunks (manifest_key, seq, hash) VALUES (?, ?, ?)');
-    const selManifest = db.prepare('SELECT hash FROM manifest_chunks WHERE manifest_key = ? ORDER BY seq');
-    const selChunk = db.prepare('SELECT data FROM chunks WHERE hash = ?');
+    const selManifestCount = db.prepare('SELECT COUNT(*) AS n FROM manifest_chunks WHERE manifest_key = ?');
+    const selChunksJoined = db.prepare(
+        'SELECT c.data AS data FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ? ORDER BY m.seq',
+    );
     const selSize = db.prepare(
-        'SELECT SUM(LENGTH(c.data)) AS n FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?',
+        'SELECT COALESCE(SUM(LENGTH(c.data)), 0) AS n FROM manifest_chunks m JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?',
     );
     // Bytes of chunks referenced by `key` but NOT by `baseKey` — i.e. what `key`
     // uniquely keeps alive beyond the base. Used to size snapshots for the disk
@@ -133,13 +135,16 @@ function createChunkStore(db, opts = {}) {
         const row = kvGet.get(key);
         if (!row) return null;
         if (isChunked(row.value)) {
-            const rows = selManifest.all(key);
+            const expectedCount = selManifestCount.get(key).n;
             // A real chunked key always has manifest rows. If a non-chunked value
             // happens to equal the marker byte-for-byte (astronomically unlikely),
-            // there are none — return it raw instead of an empty buffer. No extra
-            // cost for real chunked keys: they need this manifest lookup anyway.
-            if (rows.length === 0) return row.value;
-            return Buffer.concat(rows.map((r) => selChunk.get(r.hash).data));
+            // there are none — return it raw instead of an empty buffer.
+            if (expectedCount === 0) return row.value;
+            const rows = selChunksJoined.all(key);
+            if (rows.length !== expectedCount) {
+                throw new Error(`Chunked key missing chunk rows: ${key}`);
+            }
+            return Buffer.concat(rows.map((r) => r.data));
         }
         return row.value;
     }

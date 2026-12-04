@@ -22,6 +22,7 @@ const { normalizeForwardHeaders } = require('./utils.cjs');
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
 const MODEL_JOB_MAX_TIMEOUT_MS = 3600000;
+const MODEL_JOB_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
 // Fallback wake-up for tail readers; normally the per-job notify list wakes
 // them immediately after each journal write, so this only guards edge races.
 const MODEL_JOB_TAIL_FALLBACK_MS = 1000;
@@ -449,6 +450,9 @@ function createModelJobs(opts = {}) {
                 if (job.controller.signal.aborted) break;
                 if (!chunk || chunk.length === 0) continue;
                 if (writeError) throw writeError;
+                if (job.bytesWritten + chunk.length > MODEL_JOB_MAX_JOURNAL_BYTES) {
+                    throw new Error(`Model job journal exceeded max size (${MODEL_JOB_MAX_JOURNAL_BYTES} bytes)`);
+                }
                 const ok = ws.write(chunk);
                 job.bytesWritten += chunk.length;
                 notifyJobWaiters(job);
@@ -494,6 +498,12 @@ function createModelJobs(opts = {}) {
             return { error: 'Invalid target URL', httpStatus: 400 };
         }
         if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+            return { error: 'Invalid target URL', httpStatus: 400 };
+        }
+        const hostNoBrackets = parsedTarget.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (hostNoBrackets === '169.254.169.254'
+            || hostNoBrackets === '::ffff:169.254.169.254'
+            || hostNoBrackets === '::ffff:a9fe:a9fe') {
             return { error: 'Invalid target URL', httpStatus: 400 };
         }
         // LLM generation requests are always POST with an optional pre-serialized
@@ -604,11 +614,15 @@ function createModelJobs(opts = {}) {
         // Wait for the upstream response headers before sending ours, so the
         // client can mirror status/content-type — same as a fetch awaiting
         // headers. Bounded: the job goes terminal on upstream failure/timeout.
-        while (!clientGone && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
+        while (!clientGone && row && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
             await sleep(25);
             row = stmtGet.get(jobId);
         }
         if (clientGone) return;
+        if (!row) {
+            if (!res.headersSent) res.status(404).send({ error: 'Job not found' });
+            return;
+        }
         res.status(200);
         res.set('content-type', row.content_type || 'application/octet-stream');
         // no-transform keeps the compression middleware (and any proxy) from
@@ -671,7 +685,9 @@ function createModelJobs(opts = {}) {
     // Express wiring. `auth(req, res)` must behave like server.cjs
     // checkProxyAuth: send its own error response and return false on failure.
     function registerRoutes(app, { auth }) {
-        app.post('/api/model-jobs', async (req, res) => {
+        const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+        app.post('/api/model-jobs', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = createJob({
                 targetUrl: req.body?.targetUrl,
@@ -695,9 +711,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobId: result.jobId });
-        });
+        }));
 
-        app.get('/api/model-jobs', async (req, res) => {
+        app.get('/api/model-jobs', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
             const jobs = listJobs(filter);
@@ -706,14 +722,14 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobs });
-        });
+        }));
 
-        app.get('/api/model-jobs/:id/stream', async (req, res) => {
+        app.get('/api/model-jobs/:id/stream', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             await streamJob(req.params.id, res);
-        });
+        }));
 
-        app.get('/api/model-jobs/:id', async (req, res) => {
+        app.get('/api/model-jobs/:id', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const job = getJob(req.params.id);
             if (!job) {
@@ -721,9 +737,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(job);
-        });
+        }));
 
-        app.post('/api/model-jobs/:id/claim', async (req, res) => {
+        app.post('/api/model-jobs/:id/claim', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = claimJob(req.params.id);
             if (result.error) {
@@ -731,9 +747,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.delete('/api/model-jobs/:id', async (req, res) => {
+        app.delete('/api/model-jobs/:id', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = deleteJob(req.params.id);
             if (result.error) {
@@ -741,9 +757,9 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.post('/api/pending-sends', async (req, res) => {
+        app.post('/api/pending-sends', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
@@ -754,22 +770,22 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send(result);
-        });
+        }));
 
-        app.get('/api/pending-sends', async (req, res) => {
+        app.get('/api/pending-sends', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send({ pendingSends: listPendingSends() });
-        });
+        }));
 
-        app.delete('/api/pending-sends/:chatId', async (req, res) => {
+        app.delete('/api/pending-sends/:chatId', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
-        });
+        }));
 
-        app.post('/api/pending-sends/:chatId/claim', async (req, res) => {
+        app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(claimPendingSend(req.params.chatId));
-        });
+        }));
     }
 
     // Boot: fail any jobs left 'running' by a previous process.

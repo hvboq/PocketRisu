@@ -245,12 +245,20 @@ class RisuSaveDecoder {
             let type = -1;
             let name = '';
             try {
+                if (offset + 3 > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block header') });
+                    break;
+                }
                 type = data[offset];
                 const compression = data[offset + 1] === 1;
                 offset += 2;
 
                 const nameLength = data[offset];
                 offset += 1;
+                if (offset + nameLength + 4 > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block name or length') });
+                    break;
+                }
                 name = new TextDecoder().decode(data.subarray(offset, offset + nameLength));
                 offset += nameLength;
 
@@ -259,6 +267,10 @@ class RisuSaveDecoder {
                 new Uint8Array(newArrayBuf).set(lengthSubUint8Buf);
                 const length = new Uint32Array(newArrayBuf)[0];
                 offset += 4;
+                if (offset + length > data.length) {
+                    onBlockError?.({ name, type, error: new Error('Truncated block payload') });
+                    break;
+                }
 
                 let blockData = data.subarray(offset, offset + length);
                 offset += length;
@@ -283,6 +295,8 @@ class RisuSaveDecoder {
         // this.blocks during iteration, and `for…in` semantics on a mutated
         // array are implementation-defined. The client decoder already uses
         // a numeric loop for the same reason.
+        const resolvedRemotes = new Set();
+        const MAX_RESOLVED_REMOTES = 10000;
         for (let i = 0; i < this.blocks.length; i++) {
             const key = i;
             try {
@@ -328,7 +342,12 @@ class RisuSaveDecoder {
                     }
                     case RisuSaveType.ROOT_COMPONENT: {
                         const componentData = JSON.parse(this.blocks[key].content);
-                        db[componentData.key] = componentData.data;
+                        if (typeof componentData?.key === 'string'
+                            && componentData.key !== '__proto__'
+                            && componentData.key !== 'constructor'
+                            && componentData.key !== 'prototype') {
+                            db[componentData.key] = componentData.data;
+                        }
                         break;
                     }
                     case RisuSaveType.REMOTE: {
@@ -338,6 +357,10 @@ class RisuSaveDecoder {
                         // that drops characters saved by upstream RisuAI.
                         if (!resolveRemote) break;
                         const remoteInfo = JSON.parse(this.blocks[key].content);
+                        if (!remoteInfo?.name || resolvedRemotes.has(remoteInfo.name) || resolvedRemotes.size >= MAX_RESOLVED_REMOTES) {
+                            break;
+                        }
+                        resolvedRemotes.add(remoteInfo.name);
                         const resolved = await resolveRemote(remoteInfo.name, remoteInfo.type);
                         if (!resolved) {
                             logger.warn(`[RisuSaveDecoder] Remote block ${remoteInfo.name} could not be resolved`);
@@ -593,26 +616,30 @@ function normalizeJSON(value) {
     return result;
 }
 
+const FORWARD_HEADER_STRIP = new Set([
+    'risu-auth',
+    'risu-timeout-ms',
+    'risu-url',
+    'risu-header',
+    'cookie',
+    'host',
+    'connection',
+    'content-length',
+    'transfer-encoding',
+]);
+
 // Strip auth/control and hop-by-hop headers before forwarding a client-supplied
-// header object upstream. Shared by server.cjs (/proxy2, proxy-stream) and
-// model-jobs.cjs — a single copy of the security strip-list. Keys are passed
-// through as-is (no case normalization); the strip-set matches lowercase names.
+// header object upstream. Shared by server.cjs and model-jobs.cjs.
 function normalizeForwardHeaders(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
-        if (typeof key !== 'string') continue;
-        if (typeof value === 'string') {
-            normalized[key] = value;
-        }
+        if (typeof key !== 'string' || typeof value !== 'string') continue;
+        if (FORWARD_HEADER_STRIP.has(key.toLowerCase())) continue;
+        normalized[key] = value;
     }
-    delete normalized['risu-auth'];
-    delete normalized['risu-timeout-ms'];
-    delete normalized['host'];
-    delete normalized['connection'];
-    delete normalized['content-length'];
     return normalized;
 }
 
