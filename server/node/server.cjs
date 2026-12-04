@@ -4917,11 +4917,7 @@ app.post('/api/write', async (req, res, next) => {
                 }
                 dbEtag = persistedEtag;
                 clearPersistFailure();
-                try {
-                    createBackupAndRotate();
-                } catch (backupError) {
-                    logger.warn('[Write] Backup rotation failed:', backupError);
-                }
+                createBackupAndRotate();
             }
 
             res.send({
