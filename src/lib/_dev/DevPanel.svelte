@@ -26,6 +26,7 @@
     import { language } from "src/lang";
     import { alertStore } from "src/ts/stores.svelte";
     import { sleep } from "src/ts/util";
+    import { reloadApp } from "src/ts/platform";
     import { resetAllPluginPermissions } from "src/ts/plugins/apiV3/v3.svelte";
     import {
         updatePopupStore,
@@ -51,7 +52,7 @@
 
     function disablePanel() {
         localStorage.removeItem('risu-dev-panel');
-        location.reload();
+        reloadApp();
     }
 
     function setResult(s: string) {

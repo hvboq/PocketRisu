@@ -33,6 +33,7 @@ import type { OpenAIChat } from "src/ts/process/index.svelte";
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
 import { PLUGIN_CUSTOM_STORAGE_KEY, wantsFullPluginStorage } from "../pluginDbProxy";
+import { assertPluginUrlAllowed } from "../pluginUrlGuard";
 import { createInlayFromData } from "src/ts/process/files/inlays";
 import {
     registerTTSPreprocessor,
@@ -668,32 +669,6 @@ type PluginV3ProviderOptions = PluginV2ProviderOptions & {
 
 export const customV3ProviderMetaStore:LLMModel[] = []
 
-const urlBlacklist = [
-    'risuai.xyz',
-    'risuai.net',
-    'sionyw.com',
-]
-
-const assertPluginUrlAllowed = (url: string) => {
-    if(typeof url !== 'string'){
-        throw new Error('Invalid URL');
-    }
-    const hostnames: string[] = [];
-    for(const base of [undefined, location.href]){
-        try {
-            hostnames.push(new URL(url, base).hostname.toLowerCase().replace(/\.+$/, ''));
-        } catch {}
-    }
-    if(hostnames.length === 0){
-        throw new Error('Invalid URL');
-    }
-    for(const blocked of urlBlacklist){
-        if(hostnames.some((hostname) => hostname === blocked || hostname.endsWith('.' + blocked))){
-            throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
-        }
-    }
-}
-
 const authorizationHeaders = [
     'x-api-key',
     'authorization',
@@ -739,6 +714,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         ...(options ?? {}),
         ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
         logPlugin: plugin.name,
+        omitCredentials: true,
     })
     return {
 

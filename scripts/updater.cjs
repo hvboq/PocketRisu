@@ -80,54 +80,110 @@ function readInstalledManifest() {
 }
 
 const MAX_REDIRECTS = 10;
+const REQUEST_TIMEOUT_MS = 30000;
+
+function parseHttpUrl(rawUrl, baseUrl) {
+    const parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+    }
+    return parsed;
+}
 
 function httpsGet(url, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const get = url.startsWith('https') ? https.get : http.get;
-        get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return httpsGet(res.headers.location, redirectCount + 1).then(resolve, reject);
-            }
-            if (res.statusCode !== 200) {
-                return reject(new Error(`HTTP ${res.statusCode}`));
-            }
-            const chunks = [];
-            res.on('data', (c) => chunks.push(c));
-            res.on('end', () => resolve(Buffer.concat(chunks)));
-            res.on('error', reject);
-        }).on('error', reject);
+        let parsed;
+        try {
+            parsed = parseHttpUrl(url);
+        } catch (err) {
+            return reject(err);
+        }
+        const get = parsed.protocol === 'https:' ? https.get : http.get;
+        const req = get(
+            parsed.toString(),
+            { headers: { 'User-Agent': 'PocketRisu-Updater' }, timeout: REQUEST_TIMEOUT_MS },
+            (res) => {
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                    res.resume();
+                    let nextUrl;
+                    try {
+                        nextUrl = parseHttpUrl(res.headers.location, parsed).toString();
+                    } catch (err) {
+                        return reject(err);
+                    }
+                    return httpsGet(nextUrl, redirectCount + 1).then(resolve, reject);
+                }
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`HTTP ${res.statusCode}`));
+                }
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => resolve(Buffer.concat(chunks)));
+                res.on('error', reject);
+            },
+        );
+        req.on('timeout', () => {
+            req.destroy(new Error('Request timed out'));
+        });
+        req.on('error', reject);
     });
 }
 
 function downloadToFile(url, dest, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         if (redirectCount > MAX_REDIRECTS) return reject(new Error('Too many redirects'));
-        const file = fs.createWriteStream(dest);
-        const get = url.startsWith('https') ? https.get : http.get;
-        get(url, { headers: { 'User-Agent': 'PocketRisu-Updater' } }, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                file.close();
-                fs.unlinkSync(dest);
-                return downloadToFile(res.headers.location, dest, redirectCount + 1).then(resolve, reject);
-            }
-            if (res.statusCode !== 200) {
-                file.close();
-                return reject(new Error(`HTTP ${res.statusCode}`));
-            }
-            const total = parseInt(res.headers['content-length'] || '0', 10);
-            let downloaded = 0;
-            res.on('data', (chunk) => {
-                downloaded += chunk.length;
-                if (total > 0) {
-                    const pct = ((downloaded / total) * 100).toFixed(1);
-                    process.stdout.write(`\r[updater] Downloading... ${pct}%  `);
+        let parsed;
+        try {
+            parsed = parseHttpUrl(url);
+        } catch (err) {
+            return reject(err);
+        }
+        const get = parsed.protocol === 'https:' ? https.get : http.get;
+        const req = get(
+            parsed.toString(),
+            { headers: { 'User-Agent': 'PocketRisu-Updater' }, timeout: REQUEST_TIMEOUT_MS },
+            (res) => {
+                if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                    res.resume();
+                    let nextUrl;
+                    try {
+                        nextUrl = parseHttpUrl(res.headers.location, parsed).toString();
+                    } catch (err) {
+                        return reject(err);
+                    }
+                    return downloadToFile(nextUrl, dest, redirectCount + 1).then(resolve, reject);
                 }
-            });
-            res.pipe(file);
-            file.on('finish', () => { file.close(); process.stdout.write('\n'); resolve(); });
-            file.on('error', reject);
-        }).on('error', reject);
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    return reject(new Error(`HTTP ${res.statusCode}`));
+                }
+                const file = fs.createWriteStream(dest);
+                const total = parseInt(res.headers['content-length'] || '0', 10);
+                let downloaded = 0;
+                const cleanupPartial = (err) => {
+                    file.destroy();
+                    try { fs.unlinkSync(dest); } catch {}
+                    reject(err);
+                };
+                res.on('data', (chunk) => {
+                    downloaded += chunk.length;
+                    if (total > 0) {
+                        const pct = ((downloaded / total) * 100).toFixed(1);
+                        process.stdout.write(`\r[updater] Downloading... ${pct}%  `);
+                    }
+                });
+                res.on('error', cleanupPartial);
+                file.on('error', cleanupPartial);
+                file.on('finish', () => { file.close(() => { process.stdout.write('\n'); resolve(); }); });
+                res.pipe(file);
+            },
+        );
+        req.on('timeout', () => {
+            req.destroy(new Error('Request timed out'));
+        });
+        req.on('error', reject);
     });
 }
 
@@ -229,7 +285,9 @@ async function main() {
     const release = JSON.parse(data.toString());
     const latest = release.tag_name;
 
-    if (!latest) error('Could not determine latest version.');
+    if (!latest || typeof latest !== 'string' || !/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(latest)) {
+        error(`Could not determine a valid latest version (${latest || 'empty'}).`);
+    }
 
     if (current === latest) {
         log(`Already up to date (${current}).`);
@@ -239,19 +297,29 @@ async function main() {
     log(`New version available: ${latest}`);
 
     const suffix = getPlatformSuffix();
-    const asset = (release.assets || []).find(a => a.name.includes(suffix));
+    const assets = release.assets || [];
+    const asset = assets.find(a => typeof a.name === 'string' && a.name.startsWith('PocketRisu-') && a.name.includes(suffix))
+        || assets.find(a => typeof a.name === 'string' && a.name.includes(suffix));
     if (!asset) {
         error(`No portable package found for ${suffix}. Download manually from:\n  ${release.html_url}`);
     }
+    if (!/^[A-Za-z0-9._-]+$/.test(asset.name)) {
+        error(`Refusing unsafe release asset filename: ${asset.name}`);
+    }
 
     const tmpDir = path.join(ROOT, '.update-tmp');
+    const inProgressMarker = path.join(tmpDir, 'in-progress');
     if (fs.existsSync(tmpDir)) {
         const prevBackup = path.join(tmpDir, 'backup');
-        if (fs.existsSync(prevBackup)) {
+        if (fs.existsSync(inProgressMarker) && fs.existsSync(prevBackup)) {
             log('Restoring files from previous interrupted update...');
             restoreBackupIntoRoot(prevBackup, true);
         }
-        fs.rmSync(tmpDir, { recursive: true });
+        try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch (e) {
+            log(`Warning: could not clean previous .update-tmp (${e.message}), continuing.`);
+        }
     }
     fs.mkdirSync(tmpDir, { recursive: true });
 
@@ -263,14 +331,22 @@ async function main() {
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
     if (asset.name.endsWith('.zip')) {
-        execFileSync(
-            'powershell',
-            ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:PR_ARCHIVE -DestinationPath $env:PR_DEST -Force'],
-            {
-                env: { ...process.env, PR_ARCHIVE: downloadPath, PR_DEST: extractedPath },
-                stdio: 'inherit',
-            },
-        );
+        if (isWin) {
+            try {
+                execFileSync('tar', ['-xf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
+            } catch {
+                execFileSync(
+                    'powershell',
+                    ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:RISU_ARCHIVE_PATH -DestinationPath $env:RISU_EXTRACT_DIR -Force'],
+                    {
+                        stdio: 'inherit',
+                        env: { ...process.env, RISU_ARCHIVE_PATH: downloadPath, RISU_EXTRACT_DIR: extractedPath },
+                    },
+                );
+            }
+        } else {
+            execFileSync('unzip', ['-q', downloadPath, '-d', extractedPath], { stdio: 'inherit' });
+        }
     } else {
         execFileSync('tar', ['-xzf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
     }
@@ -311,6 +387,7 @@ async function main() {
     const managed = new Set([...newEntries, ...oldManifest.entries]);
     const backupDir = path.join(tmpDir, 'backup');
     fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(inProgressMarker, latest);
 
     // A user file whose name collides with an entry the new release introduces
     // would be overwritten in Phase 2 — evacuate it to backups/ instead of
@@ -401,6 +478,7 @@ async function main() {
     // Record what this release shipped, so the next update knows which entries
     // are app-managed and can leave everything else (user files) alone.
     fs.writeFileSync(path.join(ROOT, MANIFEST_NAME), newEntries.join('\n') + '\n');
+    try { fs.rmSync(inProgressMarker, { force: true }); } catch { /* best effort */ }
 
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {

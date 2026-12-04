@@ -6,8 +6,8 @@ use crate::config::DEFAULT_BACKEND_URL;
 /// offline or when the configured PocketRisu backend is unreachable.
 pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     let token_json = serde_json::to_string(desktop_token).unwrap_or_else(|_| "\"\"".to_string());
-    let default_url_json = serde_json::to_string(DEFAULT_BACKEND_URL)
-        .unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
+    let default_url_json =
+        serde_json::to_string(DEFAULT_BACKEND_URL).unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
     let version_escaped = escape_html(app_version);
 
     format!(
@@ -180,9 +180,6 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       opacity: 0.55;
       cursor: not-allowed;
     }}
-    button[hidden] {{
-      display: none;
-    }}
     .guide {{
       margin-top: 22px;
       padding-top: 18px;
@@ -219,6 +216,13 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       Your existing authentication, password, assets, and SQLite user data remain on your server untouched.
     </p>
 
+    <section id="env-warning" class="status-box warn" hidden>
+      <div class="status-row">
+        <span class="badge">Environment Override Warning</span>
+      </div>
+      <p id="env-warning-detail" class="detail"></p>
+    </section>
+
     <section id="status-box" class="status-box" aria-live="polite">
       <div class="status-row">
         <span id="status-badge" class="badge">Checking backend…</span>
@@ -242,9 +246,6 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 
       <div class="actions">
         <button type="submit" id="btn-save" class="primary">Save &amp; Open PocketRisu</button>
-        <button type="button" id="btn-save-anyway" hidden>Save Anyway</button>
-        <button type="button" id="btn-reassign-port" hidden>Reassign Port</button>
-        <button type="button" id="btn-open-anyway" hidden>Open App Anyway</button>
         <button type="button" id="btn-test">Test Connection</button>
         <button type="button" id="btn-retry">Retry Current</button>
         <button type="button" id="btn-reset">Reset Default</button>
@@ -278,55 +279,26 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     const statusBadge = document.getElementById('status-badge');
     const statusMeta = document.getElementById('status-meta');
     const statusDetail = document.getElementById('status-detail');
+    const envWarning = document.getElementById('env-warning');
+    const envWarningDetail = document.getElementById('env-warning-detail');
     const input = document.getElementById('backend-url');
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
     const btnSave = document.getElementById('btn-save');
-    const btnSaveAnyway = document.getElementById('btn-save-anyway');
-    const btnReassignPort = document.getElementById('btn-reassign-port');
-    const btnOpenAnyway = document.getElementById('btn-open-anyway');
     const btnTest = document.getElementById('btn-test');
     const btnRetry = document.getElementById('btn-retry');
     const btnReset = document.getElementById('btn-reset');
 
-    let pendingUnsavedUrl = '';
-    let conflictBackendUrl = '';
-    let currentTargetOrigin = '';
+    let inputDirty = false;
+    input.addEventListener('input', () => {{
+      inputDirty = true;
+    }});
 
     function setBusy(busy) {{
       btnSave.disabled = busy;
-      btnSaveAnyway.disabled = busy;
-      btnReassignPort.disabled = busy;
-      btnOpenAnyway.disabled = busy;
       btnTest.disabled = busy;
       btnRetry.disabled = busy;
       btnReset.disabled = busy;
-    }}
-
-    function setSaveAnyway(url) {{
-      pendingUnsavedUrl = url || '';
-      btnSaveAnyway.hidden = !pendingUnsavedUrl;
-    }}
-
-    function setOpenAnyway(targetOrigin, probe) {{
-      const show = Boolean(targetOrigin && probe && probe.kind === 'incompatible');
-      btnOpenAnyway.hidden = !show;
-    }}
-
-    function setPortConflict(portConflict) {{
-      if (portConflict && portConflict.port) {{
-        conflictBackendUrl = portConflict.backendUrl || '';
-        btnReassignPort.hidden = false;
-        statusBox.className = 'status-box err';
-        statusBadge.textContent = `Port Conflict (TCP ${{portConflict.port}})`;
-        statusMeta.textContent = [portConflict.backendUrl, `127.0.0.1:${{portConflict.port}}`]
-          .filter(Boolean)
-          .join(' · ');
-        statusDetail.textContent = portConflict.detail || `Saved local bridge port ${{portConflict.port}} is currently busy.`;
-      }} else {{
-        conflictBackendUrl = '';
-        btnReassignPort.hidden = true;
-      }}
     }}
 
     function renderProbe(probe, urlLabel) {{
@@ -358,6 +330,13 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     }}
 
     function updateSourceHint(statusData) {{
+      if (statusData.envOverrideError) {{
+        envWarningDetail.textContent = statusData.envOverrideError;
+        envWarning.hidden = false;
+      }} else {{
+        envWarningDetail.textContent = '';
+        envWarning.hidden = true;
+      }}
       if (statusData.source === 'env') {{
         sourceHint.textContent = 'Active URL came from POCKETRISU_BACKEND_URL. Saving a new URL will switch this session and persist to desktop config.';
       }} else if (statusData.source === 'saved') {{
@@ -367,34 +346,24 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       }}
     }}
 
-    function applyStatusData(data, autoOpenIfReady) {{
-      if (data.backendUrl) {{
-        input.value = data.backendUrl;
-      }} else if (!input.value) {{
-        input.value = DEFAULT_BACKEND_URL;
-      }}
-      currentTargetOrigin = data.targetOrigin || '';
-      updateSourceHint(data);
-      renderProbe(data.probe, data.backendUrl);
-      setOpenAnyway(currentTargetOrigin, data.probe);
-      setPortConflict(data.portConflict || null);
-
-      if (autoOpenIfReady && !data.portConflict && data.probe && data.probe.kind === 'compatible' && currentTargetOrigin) {{
-        window.location.assign(`${{currentTargetOrigin}}/`);
-      }}
-    }}
-
     async function loadStatus(autoOpenIfReady) {{
-      setBusy(true);
-      setSaveAnyway('');
+      if (autoOpenIfReady) setBusy(true);
       try {{
         const res = await fetch('/__desktop/api/status', {{ cache: 'no-store' }});
         const data = await res.json();
-        applyStatusData(data, autoOpenIfReady);
+        if (!inputDirty && !input.value) {{
+          input.value = data.backendUrl || DEFAULT_BACKEND_URL;
+        }}
+        updateSourceHint(data);
+        renderProbe(data.probe, data.backendUrl);
+        if (autoOpenIfReady && data.probe && data.probe.kind === 'compatible') {{
+          const target = data.targetOrigin || window.location.origin;
+          window.location.assign(`${{target}}/`);
+        }}
       }} catch (err) {{
         renderError(`Failed to query desktop bridge status: ${{err}}`);
       }} finally {{
-        setBusy(false);
+        if (autoOpenIfReady) setBusy(false);
       }}
     }}
 
@@ -409,44 +378,13 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       }});
       const data = await res.json().catch(() => ({{}}));
       if (!res.ok) {{
-        const err = new Error(data.error || `Request failed (HTTP ${{res.status}})`);
-        err.status = res.status;
-        err.data = data;
-        throw err;
+        throw new Error(data.error || `Request failed (HTTP ${{res.status}})`);
       }}
       return data;
     }}
 
-    async function submitConfig(backendUrl, force) {{
-      setBusy(true);
-      setPortConflict(null);
-      try {{
-        const data = await postDesktop('/__desktop/api/config', {{ backendUrl, force }});
-        input.value = data.backendUrl;
-        if (data.saved === false) {{
-          setSaveAnyway(data.backendUrl);
-          setOpenAnyway('', null);
-          renderProbe(data.probe, data.backendUrl);
-          statusBadge.textContent = `Not Saved — ${{statusBadge.textContent}}`;
-          statusDetail.textContent = `${{data.probe.detail || ''}} Click "Save Anyway" to switch and save this URL anyway.`;
-          return;
-        }}
-        setSaveAnyway('');
-        applyStatusData(data, true);
-      }} catch (err) {{
-        if (err && err.data && err.data.portConflict) {{
-          setPortConflict(err.data.portConflict);
-        }} else {{
-          renderError(err.message || String(err));
-        }}
-      }} finally {{
-        setBusy(false);
-      }}
-    }}
-
     btnTest.addEventListener('click', async () => {{
       setBusy(true);
-      setSaveAnyway('');
       try {{
         const data = await postDesktop('/__desktop/api/probe', {{ backendUrl: input.value }});
         input.value = data.backendUrl;
@@ -460,35 +398,21 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 
     form.addEventListener('submit', async (ev) => {{
       ev.preventDefault();
-      await submitConfig(input.value, false);
-    }});
-
-    btnSaveAnyway.addEventListener('click', async () => {{
-      await submitConfig(pendingUnsavedUrl || input.value, true);
-    }});
-
-    btnReassignPort.addEventListener('click', async () => {{
       setBusy(true);
-      setSaveAnyway('');
       try {{
-        const data = await postDesktop('/__desktop/api/reassign-port', {{
-          backendUrl: conflictBackendUrl || input.value,
-        }});
-        applyStatusData(data, true);
-      }} catch (err) {{
-        if (err && err.data && err.data.portConflict) {{
-          setPortConflict(err.data.portConflict);
-        }} else {{
-          renderError(err.message || String(err));
+        const data = await postDesktop('/__desktop/api/config', {{ backendUrl: input.value }});
+        input.value = data.backendUrl;
+        inputDirty = false;
+        updateSourceHint(data);
+        renderProbe(data.probe, data.backendUrl);
+        const target = data.targetOrigin || window.location.origin;
+        if (data.probe && data.probe.kind === 'compatible') {{
+          window.location.assign(`${{target}}/`);
         }}
+      }} catch (err) {{
+        renderError(err.message || String(err));
       }} finally {{
         setBusy(false);
-      }}
-    }});
-
-    btnOpenAnyway.addEventListener('click', () => {{
-      if (currentTargetOrigin) {{
-        window.location.assign(`${{currentTargetOrigin}}/?force_app=1`);
       }}
     }});
 
@@ -498,16 +422,14 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 
     btnReset.addEventListener('click', async () => {{
       setBusy(true);
-      setSaveAnyway('');
       try {{
         const data = await postDesktop('/__desktop/api/reset', {{}});
-        applyStatusData(data, false);
+        input.value = data.backendUrl;
+        inputDirty = false;
+        updateSourceHint(data);
+        renderProbe(data.probe, data.backendUrl);
       }} catch (err) {{
-        if (err && err.data && err.data.portConflict) {{
-          setPortConflict(err.data.portConflict);
-        }} else {{
-          renderError(err.message || String(err));
-        }}
+        renderError(err.message || String(err));
       }} finally {{
         setBusy(false);
       }}

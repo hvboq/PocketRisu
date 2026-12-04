@@ -1700,7 +1700,10 @@ const deploymentType = (() => {
     return 'unknown';
 })();
 
+const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 function getSelfUpdateAssetInfo(version) {
+    if (typeof version !== 'string' || !SAFE_SEMVER_RE.test(version)) return null;
     const platformMap = { win32: 'win', linux: 'linux', darwin: 'macos' };
     const platformName = platformMap[process.platform];
     if (!platformName) return null;
@@ -3564,16 +3567,41 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
     }
 }
 
+function parseProxyTargetUrl(req) {
+    let rawUrl = '';
+    if (req.headers['risu-url'] !== undefined) {
+        try {
+            rawUrl = decodeURIComponent(String(req.headers['risu-url']));
+        } catch {
+            return { error: 'Invalid risu-url encoding' };
+        }
+    } else if (typeof req.query.url === 'string') {
+        rawUrl = req.query.url;
+    }
+    if (!rawUrl) {
+        return { error: 'URL has no param' };
+    }
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return { error: 'Invalid proxy target URL' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { error: 'Invalid proxy target URL' };
+    }
+    return { url: rawUrl };
+}
+
 const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
     
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
-
-    if (!urlParam) {
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
+    if (urlError) {
         res.status(400).send({
-            error:'URL has no param'
+            error: urlError
         });
         return;
     }
@@ -3584,6 +3612,7 @@ const reverseProxyFunc = async (req, res, next) => {
     const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
     const idle = createIdleWatchdog(idleMs, timeout.signal);
     abortUpstreamOnClientClose(res, idle);
+
     let originalResponse;
     try {
     const header = buildReverseProxyHeaders(req.headers, {
@@ -3620,8 +3649,6 @@ const reverseProxyFunc = async (req, res, next) => {
             body: requestBody,
             signal: idle.signal
         });
-        // get response body as stream
-        const originalBody = originalResponse.body;
         // get response headers
         const head = new Headers(originalResponse.headers);
         head.delete('content-security-policy');
@@ -3650,8 +3677,12 @@ const reverseProxyFunc = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
-        // send response body to client
-        await pipeline(originalResponse.body, idle.transform(), res);
+        // send response body to client (204/304 responses have null body)
+        if (originalResponse.body) {
+            await pipeline(originalResponse.body, idle.transform(), res);
+        } else {
+            res.end();
+        }
 
 
     }
@@ -3695,11 +3726,10 @@ const reverseProxyFunc_get = async (req, res, next) => {
         return;
     }
     
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
-
-    if (!urlParam) {
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
+    if (urlError) {
         res.status(400).send({
-            error:'URL has no param'
+            error: urlError
         });
         return;
     }
@@ -3722,8 +3752,6 @@ const reverseProxyFunc_get = async (req, res, next) => {
             headers: header,
             signal: idle.signal
         });
-        // get response body as stream
-        const originalBody = originalResponse.body;
         // get response headers
         const head = new Headers(originalResponse.headers);
         head.delete('content-security-policy');
@@ -3752,8 +3780,12 @@ const reverseProxyFunc_get = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
-        // send response body to client
-        await pipeline(originalResponse.body, idle.transform(), res);
+        // send response body to client (204/304 responses have null body)
+        if (originalResponse.body) {
+            await pipeline(originalResponse.body, idle.transform(), res);
+        } else {
+            res.end();
+        }
     }
     catch (err) {
         if (err?.statusCode === 400) {
@@ -4074,7 +4106,11 @@ app.post('/api/login', loginRouteLimiter, async (req, res) => {
         res.status(400).send({error: 'Password not set'})
         return;
     }
-    if(typeof req.body?.password === 'string' && timingSafeStringEqual(req.body.password.trim(), password.trim())){
+    if(typeof req.body?.password !== 'string'){
+        res.status(400).send({error: 'Password must be a string'})
+        return;
+    }
+    if(timingSafeStringEqual(req.body.password.trim(), password.trim())){
         res.send({status:'success', token: createServerJwt()})
     }
     else{
@@ -4413,19 +4449,18 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 
 
 app.post('/api/set_password', async (req, res) => {
-    if(password === ''){
-        const nextPassword = typeof req.body?.password === 'string' ? req.body.password : '';
-        if (!nextPassword.trim()) {
-            res.status(400).send({ error: 'Password must be a non-empty string' });
-            return;
-        }
-        writeFileSync(passwordPath, nextPassword, 'utf-8')
-        password = nextPassword
-        res.send({status: 'success'})
-    }
-    else{
+    if(password !== ''){
         res.status(400).send("already set")
+        return;
     }
+    const nextPassword = req.body?.password;
+    if(typeof nextPassword !== 'string' || nextPassword.trim().length === 0){
+        res.status(400).send({error: 'Invalid password'})
+        return;
+    }
+    writeFileSync(passwordPath, nextPassword, 'utf-8')
+    password = nextPassword
+    res.send({status: 'success'})
 })
 
 app.get('/api/read', async (req, res, next) => {
@@ -9694,11 +9729,16 @@ async function startServer() {
 // Graceful shutdown: flush pending patches and checkpoint WAL before exit.
 // SIGHUP comes when the window or terminal closes (Windows console, Termux
 // session); without a listener Node dies on it at once, even under nohup.
+let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();
-        try { await flushPendingDb(); } catch (e) { logger.error('[Server] Flush error:', e); }
+        try {
+            await queueStorageOperation(() => flushPendingDb());
+        } catch (e) { logger.error('[Server] Flush error:', e); }
         try { checkpointWal('TRUNCATE'); } catch { /* non-fatal */ }
         process.exit(0);
     });

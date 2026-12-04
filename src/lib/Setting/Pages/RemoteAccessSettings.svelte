@@ -4,6 +4,7 @@
     import { forageStorage } from "src/ts/globalApi.svelte";
     import { alertConfirm } from "src/ts/alert";
     import { isSecureContext } from "src/ts/secureContext";
+    import { isTauriDesktop } from "src/ts/platform";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import ShInput from "src/lib/UI/GUI/ShInput.svelte";
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
@@ -112,6 +113,13 @@
 <SettingPage title={language.remoteAccess}>
 <div class="flex flex-col gap-4">
     <p class="text-sm text-textcolor2">{language.remoteAccessDesc}</p>
+
+    {#if isTauriDesktop}
+        <ShAlert variant="info">
+            {#snippet icon()}<InfoIcon />{/snippet}
+            {language.remoteAccessDesktopNotice}
+        </ShAlert>
+    {/if}
 
     {#if platform === 'android'}
         <ShAlert variant="destructive">

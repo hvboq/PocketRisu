@@ -1,11 +1,13 @@
 node_modules
 save
+backups
 .git
 .github
 .claude
 dist
 **/target
 src-tauri
-backups
+server/rust
+server/hono
 *.log
 test/fixtures

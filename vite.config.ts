@@ -17,8 +17,8 @@ export default defineConfig(({command, mode}) => {
       svelte({
         preprocess: vitePreprocess(),
         onwarn: (warning, handler) => {
-          // disable a11y warnings
-          if (warning.code.startsWith("a11y-")) return;
+          // disable a11y warnings (Svelte 4 uses a11y-*, Svelte 5 uses a11y_*)
+          if (warning.code.startsWith("a11y-") || warning.code.startsWith("a11y_")) return;
           handler(warning);
         },
       }),

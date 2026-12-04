@@ -259,4 +259,25 @@ describe('NodeStorage authentication with no answer', () => {
         expect((await first as DOMException).name).toBe('TimeoutError')
         expect(requests.calls('/api/login')[0].signal?.aborted).toBe(true)
     })
+
+    test('refreshes the session cookie after the 6-day TTL expires', async () => {
+        const SESSION_TTL_MS = 6 * 24 * 60 * 60 * 1000
+        const requests = stubAuthFetch({
+            '/api/test_auth': () => new Response(JSON.stringify({ status: 'success', token: 'token' })),
+            '/api/token/refresh': () => new Response(JSON.stringify({ token: 'token2' })),
+            '/api/session': () => new Response('', { status: 200 }),
+        })
+        const storage = freshStorage()
+
+        await expect(storage.getRisuAccountImportStatus()).resolves.toMatchObject({ state: 'idle' })
+        expect(requests.calls('/api/session')).toHaveLength(1)
+        expect((NodeStorage as any).sessionInitialized).toBe(true)
+
+        await vi.advanceTimersByTimeAsync(SESSION_TTL_MS + 1)
+        expect((NodeStorage as any).sessionInitialized).toBe(false)
+
+        await expect(storage.getRisuAccountImportStatus()).resolves.toMatchObject({ state: 'idle' })
+        expect(requests.calls('/api/session')).toHaveLength(2)
+        expect((NodeStorage as any).sessionInitialized).toBe(true)
+    })
 })

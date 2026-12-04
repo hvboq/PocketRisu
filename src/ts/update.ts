@@ -1,5 +1,6 @@
 import { writable, get } from "svelte/store"
 import { forageStorage } from "./globalApi.svelte"
+import { isTauriDesktop } from "./platform"
 import { DBState } from "./stores.svelte"
 
 export interface UpdateInfo {
@@ -38,6 +39,9 @@ export async function checkRisuUpdate(): Promise<UpdateInfo | null> {
         const res = await fetch(`/api/update-check?lang=${lang}`)
         if (!res.ok) return null
         const data: UpdateInfo = await res.json()
+        if (isTauriDesktop) {
+            data.canSelfUpdate = false
+        }
         updateInfoStore.set(data)
 
         if (data.hasUpdate) {
@@ -67,6 +71,14 @@ export function dismissUpdatePopup() {
 /** Execute self-update (portable only). Streams NDJSON progress, then waits for server restart. */
 export async function executeSelfUpdate(): Promise<void> {
     const set = (p: SelfUpdateProgress) => selfUpdateProgressStore.set(p)
+    if (isTauriDesktop) {
+        set({
+            step: 'error',
+            progress: null,
+            message: 'In-app server self-update is disabled in PocketRisu Desktop. Update the desktop app and backend server separately.',
+        })
+        return
+    }
     set({ step: 'checking', progress: 0, message: 'Starting update...' })
 
     try {

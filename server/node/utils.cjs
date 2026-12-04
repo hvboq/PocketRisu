@@ -602,10 +602,19 @@ const FORWARD_HEADER_STRIP_LIST = new Set([
     'risu-timeout-ms',
     'risu-url',
     'risu-header',
+    'risu-location',
+    'cookie',
     'host',
     'connection',
     'content-length',
     'transfer-encoding',
+    'keep-alive',
+    'proxy-connection',
+    'te',
+    'trailer',
+    'upgrade',
+    'proxy-authenticate',
+    'proxy-authorization',
 ]);
 
 const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
@@ -614,6 +623,7 @@ const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
     'referer',
     'x-risu-node-path',
     'x-session-id',
+    'x-user-active',
 ]);
 
 function hasHeaderCaseInsensitive(headers, targetLower) {

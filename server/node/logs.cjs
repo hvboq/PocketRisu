@@ -67,10 +67,12 @@ const MASK_PATTERNS = [
     { re: /"authorization"\s*:\s*"[^"]*"/gi, replacement: '"authorization":"[REDACTED_TOKEN]"' },
     // Bearer tokens
     { re: /Bearer\s+[A-Za-z0-9_.\-+/=]{10,}/gi, replacement: 'Bearer [REDACTED_TOKEN]' },
+    // Query-string secret parameters (?key=..., ?api_key=..., ?token=..., ?access_token=...)
+    { re: /([?&](?:api[-_]?key|key|token|access_token)=)[^&#\s"'<>]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Authorization header values (non-JSON form)
     { re: /(Authorization\s*[:=]\s*)[^\s,;)}{]+/gi, replacement: '$1[REDACTED_TOKEN]' },
     // Header-style api key fields (x-api-key, api-key, api_key, apikey) — non-JSON form
-    { re: /((?:x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{]+/gi, replacement: '$1[REDACTED_API_KEY]' },
+    { re: /((?:x-)?api[-_]?key\s*[:=]\s*)['"]?[^'"\s,;)}{&#]+/gi, replacement: '$1[REDACTED_API_KEY]' },
     // Vendor-specific and generic secret-bearing JSON fields. Value-shape
     // patterns below miss these because the values are opaque (Google ya29.*
     // OAuth tokens, AWS session tokens, plugin-supplied custom headers), so

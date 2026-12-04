@@ -9,6 +9,7 @@
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
     import { alertConfirmMulti, alertError, alertTOS } from "src/ts/alert";
     import { flushSaves, forageStorage } from "src/ts/globalApi.svelte";
+    import { reloadApp } from "src/ts/platform";
     import type { RisuAccountImportStatus } from "src/ts/storage/nodeStorage";
     import { TriangleAlertIcon } from "@lucide/svelte";
     import RisuAccountLoginDialog from "./RisuAccountLoginDialog.svelte";
@@ -48,7 +49,7 @@
             status = next;
             // Started from another device: reload into the import screen.
             if (next.blocking) {
-                location.reload();
+                reloadApp();
                 return;
             }
         }
@@ -101,7 +102,7 @@
             await refresh();
             return;
         }
-        location.reload();
+        reloadApp();
     }
 
     refresh();

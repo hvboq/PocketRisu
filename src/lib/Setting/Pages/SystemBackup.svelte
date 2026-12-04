@@ -23,6 +23,7 @@
     } from '@lucide/svelte'
     import { alertConfirm, alertError, alertWait, notifyError, notifySuccess } from 'src/ts/alert'
     import { forageStorage } from 'src/ts/globalApi.svelte'
+    import { reloadApp } from 'src/ts/platform'
     import { setDatabase } from 'src/ts/storage/database.svelte'
     import { decodeRisuSave } from 'src/ts/storage/risuSave'
     import { language } from 'src/lang'
@@ -151,8 +152,7 @@
             const json = await res.json().catch(() => ({}))
             if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`)
             notifySuccess('Loaded backup')
-            location.search = ''
-            location.reload()
+            reloadApp({ clearSearch: true })
         } catch (err) {
             alertError(err instanceof Error ? err.message : String(err))
         }

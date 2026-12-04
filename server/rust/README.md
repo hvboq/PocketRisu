@@ -30,7 +30,7 @@ cargo test --locked --manifest-path server/rust/backup/Cargo.toml
 cargo build --locked --manifest-path server/rust/backup/Cargo.toml
 ```
 
-With Node.js 24 and the pnpm dependencies installed, set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/backup/target/debug/pocketrisu-backup` (append `.exe` on Windows). Then run:
+With Node.js 22.12+ (CI runs 24) and the pnpm dependencies installed, set `POCKETRISU_RUST_BACKUP_BIN` to the **absolute path** to `server/rust/backup/target/debug/pocketrisu-backup` (append `.exe` on Windows). Then run:
 
 ```sh
 pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts

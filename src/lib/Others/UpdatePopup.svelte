@@ -1,11 +1,13 @@
 <script lang="ts">
     import { updatePopupStore, dismissUpdatePopup, selfUpdateProgressStore, executeSelfUpdate, type UpdateInfo, type SelfUpdateProgress } from "src/ts/update";
     import { openURL } from "src/ts/globalApi.svelte";
+    import { isTauriDesktop, reloadApp } from "src/ts/platform";
     import { SaveServerBackup } from "src/ts/drive/backuplocal";
     import { language } from "src/lang";
-    import { ArrowUpCircle, AlertTriangle, Download, Loader, CheckCircle, XCircle, SaveIcon } from "@lucide/svelte";
+    import { ArrowUpCircle, AlertTriangle, Download, Loader, CheckCircle, XCircle, SaveIcon, InfoIcon } from "@lucide/svelte";
     import ShDialog from "src/lib/UI/GUI/ShDialog.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
+    import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
 
     const info: UpdateInfo | null = $derived($updatePopupStore);
     const progress: SelfUpdateProgress | null = $derived($selfUpdateProgressStore);
@@ -41,7 +43,7 @@
         selfUpdateProgressStore.set(null)
         dismissUpdatePopup()
         if (isDone) {
-            location.reload()
+            reloadApp()
         }
     }
 
@@ -135,6 +137,13 @@
                 <div class="mt-3 text-sm text-textcolor2 leading-relaxed whitespace-pre-line border-t border-darkborderc pt-3">
                     {info.popupMessage}
                 </div>
+            {/if}
+
+            {#if isTauriDesktop}
+                <ShAlert variant="info" className="mt-3">
+                    {#snippet icon()}<InfoIcon />{/snippet}
+                    {language.desktopUpdateNotice}
+                </ShAlert>
             {/if}
         {/if}
     </ShDialog>
