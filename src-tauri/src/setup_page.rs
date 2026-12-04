@@ -1,0 +1,531 @@
+use crate::config::DEFAULT_BACKEND_URL;
+
+/// Renders the self-contained Backend Setup & Diagnostics page served at `/__desktop/setup`.
+///
+/// The page has zero external network dependencies so it always loads cleanly even when
+/// offline or when the configured PocketRisu backend is unreachable.
+pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
+    let token_json = serde_json::to_string(desktop_token).unwrap_or_else(|_| "\"\"".to_string());
+    let default_url_json = serde_json::to_string(DEFAULT_BACKEND_URL)
+        .unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
+    let version_escaped = escape_html(app_version);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PocketRisu Desktop — Backend Setup</title>
+  <style>
+    :root {{
+      color-scheme: dark;
+      --bg: #111318;
+      --panel: #1a1d24;
+      --panel-alt: #222631;
+      --border: #303645;
+      --text: #eef1f7;
+      --muted: #9aa3b5;
+      --accent: #5b8def;
+      --accent-hover: #4a7ce0;
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
+      --err: #f87171;
+      --err-bg: rgba(248, 113, 113, 0.12);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #1b2232 0%, var(--bg) 55%);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 660px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }}
+    .header {{
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }}
+    h1 {{
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }}
+    .version {{
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }}
+    .subtitle {{
+      margin: 0 0 20px 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }}
+    .status-box {{
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 20px;
+    }}
+    .status-box.ok {{ border-color: rgba(52, 211, 153, 0.45); background: var(--ok-bg); }}
+    .status-box.warn {{ border-color: rgba(251, 191, 36, 0.45); background: var(--warn-bg); }}
+    .status-box.err {{ border-color: rgba(248, 113, 113, 0.45); background: var(--err-bg); }}
+    .status-row {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }}
+    .badge {{
+      font-size: 0.8rem;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }}
+    .status-box.ok .badge {{ color: var(--ok); }}
+    .status-box.warn .badge {{ color: var(--warn); }}
+    .status-box.err .badge {{ color: var(--err); }}
+    .meta {{
+      font-size: 0.8rem;
+      color: var(--muted);
+    }}
+    .detail {{
+      margin: 0;
+      font-size: 0.9rem;
+      line-height: 1.5;
+      color: var(--text);
+      word-break: break-word;
+    }}
+    label {{
+      display: block;
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }}
+    input[type="url"] {{
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #12151c;
+      color: var(--text);
+      font-size: 0.95rem;
+      outline: none;
+    }}
+    input[type="url"]:focus {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(91, 141, 239, 0.25);
+    }}
+    .hint {{
+      margin: 7px 0 0 0;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+    }}
+    button {{
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 9px 15px;
+      font-size: 0.9rem;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+    }}
+    button:hover:not(:disabled) {{
+      background: #2b3140;
+      border-color: #465066;
+    }}
+    button.primary {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }}
+    button.primary:hover:not(:disabled) {{
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }}
+    button:disabled {{
+      opacity: 0.55;
+      cursor: not-allowed;
+    }}
+    button[hidden] {{
+      display: none;
+    }}
+    .guide {{
+      margin-top: 22px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 0.84rem;
+      color: var(--muted);
+      line-height: 1.55;
+    }}
+    .guide strong {{ color: var(--text); }}
+    code {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      background: #12151c;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 6px;
+      color: #d6e4ff;
+    }}
+    .guide ul {{
+      margin: 8px 0 0 0;
+      padding-left: 18px;
+    }}
+    .guide li {{ margin-bottom: 6px; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <h1>PocketRisu Desktop</h1>
+      <span class="version">v{version_escaped}</span>
+    </div>
+    <p class="subtitle">
+      Connect the packaged desktop frontend to your self-hosted PocketRisu backend.
+      Your existing authentication, password, assets, and SQLite user data remain on your server untouched.
+    </p>
+
+    <section id="status-box" class="status-box" aria-live="polite">
+      <div class="status-row">
+        <span id="status-badge" class="badge">Checking backend…</span>
+        <span id="status-meta" class="meta"></span>
+      </div>
+      <p id="status-detail" class="detail">Probing configured PocketRisu backend…</p>
+    </section>
+
+    <form id="backend-form">
+      <label for="backend-url">Self-hosted PocketRisu backend URL</label>
+      <input
+        id="backend-url"
+        name="backendUrl"
+        type="url"
+        placeholder="http://127.0.0.1:6001"
+        autocomplete="off"
+        spellcheck="false"
+        required
+      />
+      <p class="hint" id="config-source-hint"></p>
+
+      <div class="actions">
+        <button type="submit" id="btn-save" class="primary">Save &amp; Open PocketRisu</button>
+        <button type="button" id="btn-save-anyway" hidden>Save Anyway</button>
+        <button type="button" id="btn-reassign-port" hidden>Reassign Port</button>
+        <button type="button" id="btn-open-anyway" hidden>Open App Anyway</button>
+        <button type="button" id="btn-test">Test Connection</button>
+        <button type="button" id="btn-retry">Retry Current</button>
+        <button type="button" id="btn-reset">Reset Default</button>
+      </div>
+    </form>
+
+    <section class="guide">
+      <strong>Backend requirements</strong>
+      <ul>
+        <li>
+          Start your self-hosted Node backend in your PocketRisu data directory (for example,
+          <code>pnpm runserver</code> or <code>node server/node/server.cjs</code>), which listens on
+          <code>http://127.0.0.1:6001</code> by default.
+        </li>
+        <li>
+          Remote LAN, Tailscale, or HTTPS PocketRisu servers are supported — enter their base URL above.
+        </li>
+        <li>
+          The experimental Rust prototype server (<code>server/rust</code>) currently only exposes
+          <code>/healthz</code> and static serving; full application API routes require the Node backend.
+        </li>
+      </ul>
+    </section>
+  </main>
+
+  <script>
+    const DESKTOP_TOKEN = {token_json};
+    const DEFAULT_BACKEND_URL = {default_url_json};
+
+    const statusBox = document.getElementById('status-box');
+    const statusBadge = document.getElementById('status-badge');
+    const statusMeta = document.getElementById('status-meta');
+    const statusDetail = document.getElementById('status-detail');
+    const input = document.getElementById('backend-url');
+    const sourceHint = document.getElementById('config-source-hint');
+    const form = document.getElementById('backend-form');
+    const btnSave = document.getElementById('btn-save');
+    const btnSaveAnyway = document.getElementById('btn-save-anyway');
+    const btnReassignPort = document.getElementById('btn-reassign-port');
+    const btnOpenAnyway = document.getElementById('btn-open-anyway');
+    const btnTest = document.getElementById('btn-test');
+    const btnRetry = document.getElementById('btn-retry');
+    const btnReset = document.getElementById('btn-reset');
+
+    let pendingUnsavedUrl = '';
+    let conflictBackendUrl = '';
+    let currentTargetOrigin = '';
+
+    function setBusy(busy) {{
+      btnSave.disabled = busy;
+      btnSaveAnyway.disabled = busy;
+      btnReassignPort.disabled = busy;
+      btnOpenAnyway.disabled = busy;
+      btnTest.disabled = busy;
+      btnRetry.disabled = busy;
+      btnReset.disabled = busy;
+    }}
+
+    function setSaveAnyway(url) {{
+      pendingUnsavedUrl = url || '';
+      btnSaveAnyway.hidden = !pendingUnsavedUrl;
+    }}
+
+    function setOpenAnyway(targetOrigin, probe) {{
+      const show = Boolean(targetOrigin && probe && probe.kind === 'incompatible');
+      btnOpenAnyway.hidden = !show;
+    }}
+
+    function setPortConflict(portConflict) {{
+      if (portConflict && portConflict.port) {{
+        conflictBackendUrl = portConflict.backendUrl || '';
+        btnReassignPort.hidden = false;
+        statusBox.className = 'status-box err';
+        statusBadge.textContent = `Port Conflict (TCP ${{portConflict.port}})`;
+        statusMeta.textContent = [portConflict.backendUrl, `127.0.0.1:${{portConflict.port}}`]
+          .filter(Boolean)
+          .join(' · ');
+        statusDetail.textContent = portConflict.detail || `Saved local bridge port ${{portConflict.port}} is currently busy.`;
+      }} else {{
+        conflictBackendUrl = '';
+        btnReassignPort.hidden = true;
+      }}
+    }}
+
+    function renderProbe(probe, urlLabel) {{
+      statusBox.className = 'status-box';
+      const latency = typeof probe.latencyMs === 'number' ? `${{probe.latencyMs}} ms` : '';
+      statusMeta.textContent = [urlLabel, latency].filter(Boolean).join(' · ');
+      statusDetail.textContent = probe.detail || '';
+
+      if (probe.kind === 'compatible') {{
+        statusBox.classList.add('ok');
+        statusBadge.textContent = 'Backend Ready';
+      }} else if (probe.kind === 'limited_rust_backend') {{
+        statusBox.classList.add('warn');
+        statusBadge.textContent = 'Limited Rust Prototype Detected';
+      }} else if (probe.kind === 'incompatible') {{
+        statusBox.classList.add('warn');
+        statusBadge.textContent = `Incompatible Server (HTTP ${{probe.statusCode || '?'}})`;
+      }} else {{
+        statusBox.classList.add('err');
+        statusBadge.textContent = 'Backend Unreachable';
+      }}
+    }}
+
+    function renderError(message) {{
+      statusBox.className = 'status-box err';
+      statusBadge.textContent = 'Configuration Error';
+      statusMeta.textContent = '';
+      statusDetail.textContent = message;
+    }}
+
+    function updateSourceHint(statusData) {{
+      if (statusData.source === 'env') {{
+        sourceHint.textContent = 'Active URL came from POCKETRISU_BACKEND_URL. Saving a new URL will switch this session and persist to desktop config.';
+      }} else if (statusData.source === 'saved') {{
+        sourceHint.textContent = 'Loaded from saved PocketRisu Desktop configuration.';
+      }} else {{
+        sourceHint.textContent = `Using default local backend URL (${{DEFAULT_BACKEND_URL}}).`;
+      }}
+    }}
+
+    function applyStatusData(data, autoOpenIfReady) {{
+      if (data.backendUrl) {{
+        input.value = data.backendUrl;
+      }} else if (!input.value) {{
+        input.value = DEFAULT_BACKEND_URL;
+      }}
+      currentTargetOrigin = data.targetOrigin || '';
+      updateSourceHint(data);
+      renderProbe(data.probe, data.backendUrl);
+      setOpenAnyway(currentTargetOrigin, data.probe);
+      setPortConflict(data.portConflict || null);
+
+      if (autoOpenIfReady && !data.portConflict && data.probe && data.probe.kind === 'compatible' && currentTargetOrigin) {{
+        window.location.assign(`${{currentTargetOrigin}}/`);
+      }}
+    }}
+
+    async function loadStatus(autoOpenIfReady) {{
+      setBusy(true);
+      setSaveAnyway('');
+      try {{
+        const res = await fetch('/__desktop/api/status', {{ cache: 'no-store' }});
+        const data = await res.json();
+        applyStatusData(data, autoOpenIfReady);
+      }} catch (err) {{
+        renderError(`Failed to query desktop bridge status: ${{err}}`);
+      }} finally {{
+        setBusy(false);
+      }}
+    }}
+
+    async function postDesktop(path, payload) {{
+      const res = await fetch(path, {{
+        method: 'POST',
+        headers: {{
+          'content-type': 'application/json',
+          'x-desktop-token': DESKTOP_TOKEN,
+        }},
+        body: JSON.stringify(payload || {{}}),
+      }});
+      const data = await res.json().catch(() => ({{}}));
+      if (!res.ok) {{
+        const err = new Error(data.error || `Request failed (HTTP ${{res.status}})`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }}
+      return data;
+    }}
+
+    async function submitConfig(backendUrl, force) {{
+      setBusy(true);
+      setPortConflict(null);
+      try {{
+        const data = await postDesktop('/__desktop/api/config', {{ backendUrl, force }});
+        input.value = data.backendUrl;
+        if (data.saved === false) {{
+          setSaveAnyway(data.backendUrl);
+          setOpenAnyway('', null);
+          renderProbe(data.probe, data.backendUrl);
+          statusBadge.textContent = `Not Saved — ${{statusBadge.textContent}}`;
+          statusDetail.textContent = `${{data.probe.detail || ''}} Click "Save Anyway" to switch and save this URL anyway.`;
+          return;
+        }}
+        setSaveAnyway('');
+        applyStatusData(data, true);
+      }} catch (err) {{
+        if (err && err.data && err.data.portConflict) {{
+          setPortConflict(err.data.portConflict);
+        }} else {{
+          renderError(err.message || String(err));
+        }}
+      }} finally {{
+        setBusy(false);
+      }}
+    }}
+
+    btnTest.addEventListener('click', async () => {{
+      setBusy(true);
+      setSaveAnyway('');
+      try {{
+        const data = await postDesktop('/__desktop/api/probe', {{ backendUrl: input.value }});
+        input.value = data.backendUrl;
+        renderProbe(data.probe, data.backendUrl);
+      }} catch (err) {{
+        renderError(err.message || String(err));
+      }} finally {{
+        setBusy(false);
+      }}
+    }});
+
+    form.addEventListener('submit', async (ev) => {{
+      ev.preventDefault();
+      await submitConfig(input.value, false);
+    }});
+
+    btnSaveAnyway.addEventListener('click', async () => {{
+      await submitConfig(pendingUnsavedUrl || input.value, true);
+    }});
+
+    btnReassignPort.addEventListener('click', async () => {{
+      setBusy(true);
+      setSaveAnyway('');
+      try {{
+        const data = await postDesktop('/__desktop/api/reassign-port', {{
+          backendUrl: conflictBackendUrl || input.value,
+        }});
+        applyStatusData(data, true);
+      }} catch (err) {{
+        if (err && err.data && err.data.portConflict) {{
+          setPortConflict(err.data.portConflict);
+        }} else {{
+          renderError(err.message || String(err));
+        }}
+      }} finally {{
+        setBusy(false);
+      }}
+    }});
+
+    btnOpenAnyway.addEventListener('click', () => {{
+      if (currentTargetOrigin) {{
+        window.location.assign(`${{currentTargetOrigin}}/?force_app=1`);
+      }}
+    }});
+
+    btnRetry.addEventListener('click', () => {{
+      loadStatus(true);
+    }});
+
+    btnReset.addEventListener('click', async () => {{
+      setBusy(true);
+      setSaveAnyway('');
+      try {{
+        const data = await postDesktop('/__desktop/api/reset', {{}});
+        applyStatusData(data, false);
+      }} catch (err) {{
+        if (err && err.data && err.data.portConflict) {{
+          setPortConflict(err.data.portConflict);
+        }} else {{
+          renderError(err.message || String(err));
+        }}
+      }} finally {{
+        setBusy(false);
+      }}
+    }});
+
+    loadStatus(false);
+  </script>
+</body>
+</html>
+"#
+    )
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

@@ -1,0 +1,42 @@
+[package]
+name = "pocketrisu-desktop"
+version = "1.18.0"
+description = "Tauri 2 desktop shell for PocketRisu"
+authors = ["PocketRisu"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "pocketrisu_desktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "native-tls"] }
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "json"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# Enabled automatically by `tauri build` to embed `frontendDist` (`../dist`) inside the binary.
+custom-protocol = ["tauri/custom-protocol"]
