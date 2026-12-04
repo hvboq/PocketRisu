@@ -48,7 +48,7 @@ const {
     characterOwnerId,
     personaOwnerId,
 } = require('./assetManifestMigration.cjs');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const os = require('os');
 const { Readable, Transform } = require('stream');
 
@@ -1595,25 +1595,49 @@ function findCloudflaredBinary() {
     const bundled = path.join(process.cwd(), 'bin', 'cloudflared' + ext);
     if (existsSync(bundled)) return bundled;
     try {
-        execSync(process.platform === 'win32' ? 'where cloudflared' : 'which cloudflared', { stdio: 'pipe' });
+        execFileSync(process.platform === 'win32' ? 'where' : 'which', ['cloudflared'], { stdio: 'pipe' });
         return 'cloudflared';
     } catch {
         return null;
     }
 }
 
-function followRedirects(url) {
+const MAX_FOLLOW_REDIRECTS = 10;
+
+function followRedirects(url, redirectCount = 0) {
     return new Promise((resolve, reject) => {
-        const mod = url.startsWith('https') ? require('https') : require('http');
-        mod.get(url, { headers: { 'User-Agent': 'pocketrisu' } }, (res) => {
+        if (redirectCount > MAX_FOLLOW_REDIRECTS) {
+            reject(new Error('Too many redirects'));
+            return;
+        }
+        let parsed;
+        try {
+            parsed = new URL(url);
+        } catch {
+            reject(new Error(`Invalid redirect URL: ${url}`));
+            return;
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            reject(new Error(`Unsupported URL protocol: ${parsed.protocol}`));
+            return;
+        }
+        const mod = parsed.protocol === 'https:' ? require('https') : require('http');
+        const req = mod.get(parsed.toString(), { headers: { 'User-Agent': 'pocketrisu' }, timeout: 30000 }, (res) => {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                followRedirects(res.headers.location).then(resolve, reject);
+                const nextUrl = new URL(res.headers.location, parsed).toString();
+                res.resume();
+                followRedirects(nextUrl, redirectCount + 1).then(resolve, reject);
             } else if (res.statusCode === 200) {
                 resolve(res);
             } else {
+                res.resume();
                 reject(new Error(`HTTP ${res.statusCode}`));
             }
-        }).on('error', reject);
+        });
+        req.on('timeout', () => {
+            req.destroy(new Error('Request timed out'));
+        });
+        req.on('error', reject);
     });
 }
 
@@ -1639,7 +1663,7 @@ async function downloadCloudflared() {
             ws.on('finish', () => { ws.close(); resolve(); });
             ws.on('error', reject);
         });
-        execSync(`tar -xzf "${tmpPath}" -C "${binDir}"`, { stdio: 'pipe' });
+        execFileSync('tar', ['-xzf', tmpPath, '-C', binDir], { stdio: 'pipe' });
         require('fs').unlinkSync(tmpPath);
     } else {
         await new Promise((resolve, reject) => {
@@ -1700,7 +1724,10 @@ const deploymentType = (() => {
     return 'unknown';
 })();
 
+const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 function getSelfUpdateAssetInfo(version) {
+    if (typeof version !== 'string' || !SAFE_SEMVER_RE.test(version)) return null;
     const platformMap = { win32: 'win', linux: 'linux', darwin: 'macos' };
     const platformName = platformMap[process.platform];
     if (!platformName) return null;
@@ -2999,6 +3026,9 @@ function parseBackupChunk(buffer, onEntry) {
     let offset = 0;
     while (offset + 4 <= buffer.length) {
         const nameLength = buffer.readUInt32LE(offset);
+        if (nameLength === 0 || nameLength > BACKUP_ENTRY_NAME_MAX_BYTES) {
+            throw new Error(`Invalid backup entry name length: ${nameLength}`);
+        }
         if (offset + 4 + nameLength > buffer.length) {
             break;
         }
@@ -3298,6 +3328,9 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                     nextEntryThreshold = 8;
                 } else {
                     const nameLen = remaining.readUInt32LE(0);
+                    if (nameLen === 0 || nameLen > BACKUP_ENTRY_NAME_MAX_BYTES) {
+                        throw new Error(`Invalid backup entry name length: ${nameLen}`);
+                    }
                     const headerEnd = 4 + nameLen + 4;
                     if (remaining.length < headerEnd) {
                         nextEntryThreshold = headerEnd;
@@ -3536,16 +3569,85 @@ async function checkAuth(req, res, returnOnlyStatus = false, {allowExpired = fal
     }
 }
 
+function parseProxyTargetUrl(req) {
+    let rawUrl = '';
+    if (req.headers['risu-url'] !== undefined) {
+        try {
+            rawUrl = decodeURIComponent(String(req.headers['risu-url']));
+        } catch {
+            return { error: 'Invalid risu-url encoding' };
+        }
+    } else if (typeof req.query.url === 'string') {
+        rawUrl = req.query.url;
+    }
+    if (!rawUrl) {
+        return { error: 'URL has no param' };
+    }
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return { error: 'Invalid proxy target URL' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { error: 'Invalid proxy target URL' };
+    }
+    return { url: rawUrl };
+}
+
+function buildProxyForwardHeaders(req) {
+    let header;
+    if (req.headers['risu-header']) {
+        let parsed;
+        try {
+            parsed = JSON.parse(decodeURIComponent(req.headers['risu-header']));
+        } catch {
+            const err = new Error('Invalid risu-header JSON');
+            err.statusCode = 400;
+            throw err;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const err = new Error('Invalid risu-header object');
+            err.statusCode = 400;
+            throw err;
+        }
+        header = normalizeForwardHeaders(parsed);
+    } else {
+        header = normalizeForwardHeaders(req.headers);
+        for (const k of Object.keys(header)) {
+            const lower = k.toLowerCase();
+            if (
+                lower === 'cookie' ||
+                lower === 'x-session-id' ||
+                lower === 'x-user-active' ||
+                lower === 'origin' ||
+                lower === 'referer'
+            ) {
+                delete header[k];
+            }
+        }
+    }
+    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
+        header['x-risu-tk'] = req.headers['x-risu-tk'];
+    }
+    if (req.headers['risu-location'] && !header['risu-location']) {
+        header['risu-location'] = req.headers['risu-location'];
+    }
+    if (!header['x-forwarded-for']) {
+        header['x-forwarded-for'] = req.ip;
+    }
+    return header;
+}
+
 const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
     
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
-
-    if (!urlParam) {
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
+    if (urlError) {
         res.status(400).send({
-            error:'URL has no param'
+            error: urlError
         });
         return;
     }
@@ -3556,18 +3658,10 @@ const reverseProxyFunc = async (req, res, next) => {
     const idleMs = Math.max(PROXY_IDLE_TIMEOUT_MS, timeoutMs || 0);
     const idle = createIdleWatchdog(idleMs, timeout.signal);
     abortUpstreamOnClientClose(res, idle);
+
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
-    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
-        header['x-risu-tk'] = req.headers['x-risu-tk'];
-    }
-    if (req.headers['risu-location'] && !header['risu-location']) {
-        header['risu-location'] = req.headers['risu-location'];
-    }
-    if(!header['x-forwarded-for']){
-        header['x-forwarded-for'] = req.ip
-    }
+    const header = buildProxyForwardHeaders(req);
 
     if(req.headers['authorization']?.startsWith('X-SERVER-REGISTER')){
         if(!existsSync(authCodePath)){
@@ -3596,8 +3690,6 @@ const reverseProxyFunc = async (req, res, next) => {
             body: requestBody,
             signal: idle.signal
         });
-        // get response body as stream
-        const originalBody = originalResponse.body;
         // get response headers
         const head = new Headers(originalResponse.headers);
         head.delete('content-security-policy');
@@ -3626,12 +3718,22 @@ const reverseProxyFunc = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
-        // send response body to client
-        await pipeline(originalResponse.body, idle.transform(), res);
+        // send response body to client (204/304 responses have null body)
+        if (originalResponse.body) {
+            await pipeline(originalResponse.body, idle.transform(), res);
+        } else {
+            res.end();
+        }
 
 
     }
     catch (err) {
+        if (err?.statusCode === 400) {
+            if (!res.headersSent) {
+                res.status(400).send({ error: err.message });
+            }
+            return;
+        }
         if (err?.name === 'AbortError') {
             // The client left; there is no one to send an error to.
             if (res.destroyed) return;
@@ -3665,11 +3767,10 @@ const reverseProxyFunc_get = async (req, res, next) => {
         return;
     }
     
-    const urlParam = req.headers['risu-url'] ? decodeURIComponent(req.headers['risu-url']) : req.query.url;
-
-    if (!urlParam) {
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
+    if (urlError) {
         res.status(400).send({
-            error:'URL has no param'
+            error: urlError
         });
         return;
     }
@@ -3682,24 +3783,13 @@ const reverseProxyFunc_get = async (req, res, next) => {
     abortUpstreamOnClientClose(res, idle);
     let originalResponse;
     try {
-    const header = req.headers['risu-header'] ? JSON.parse(decodeURIComponent(req.headers['risu-header'])) : req.headers;
-    if (req.headers['x-risu-tk'] && !header['x-risu-tk']) {
-        header['x-risu-tk'] = req.headers['x-risu-tk'];
-    }
-    if (req.headers['risu-location'] && !header['risu-location']) {
-        header['risu-location'] = req.headers['risu-location'];
-    }
-    if(!header['x-forwarded-for']){
-        header['x-forwarded-for'] = req.ip
-    }
+    const header = buildProxyForwardHeaders(req);
         // make request to original server
         originalResponse = await fetch(urlParam, {
             method: 'GET',
             headers: header,
             signal: idle.signal
         });
-        // get response body as stream
-        const originalBody = originalResponse.body;
         // get response headers
         const head = new Headers(originalResponse.headers);
         head.delete('content-security-policy');
@@ -3728,10 +3818,20 @@ const reverseProxyFunc_get = async (req, res, next) => {
         res.header(headObj);
         // send response status to client
         res.status(originalResponse.status);
-        // send response body to client
-        await pipeline(originalResponse.body, idle.transform(), res);
+        // send response body to client (204/304 responses have null body)
+        if (originalResponse.body) {
+            await pipeline(originalResponse.body, idle.transform(), res);
+        } else {
+            res.end();
+        }
     }
     catch (err) {
+        if (err?.statusCode === 400) {
+            if (!res.headersSent) {
+                res.status(400).send({ error: err.message });
+            }
+            return;
+        }
         if (err?.name === 'AbortError') {
             // The client left; there is no one to send an error to.
             if (res.destroyed) return;
@@ -3755,68 +3855,6 @@ const reverseProxyFunc_get = async (req, res, next) => {
         timeout.cleanup();
     }
 }
-
-let accessTokenCache = {
-    token: null,
-    expiry: 0
-}
-async function getSionywAccessToken() {
-    if(accessTokenCache.token && Date.now() < accessTokenCache.expiry){
-        return accessTokenCache.token;
-    }
-    //Schema of the client data file
-    // {
-    //     refresh_token: string;
-    //     client_id: string;
-    //     client_secret: string;
-    // }
-    
-    const clientDataPath = path.join(process.cwd(), 'save', '__sionyw_client_data.json');
-    let refreshToken = ''
-    let clientId = ''
-    let clientSecret = ''
-    if(!existsSync(clientDataPath)){
-        throw new Error('No Sionyw client data found');
-    }
-    const clientDataRaw = readFileSync(clientDataPath, 'utf-8');
-    const clientData = JSON.parse(clientDataRaw);
-    refreshToken = clientData.refresh_token;
-    clientId = clientData.client_id;
-    clientSecret = clientData.client_secret;
-
-    //Oauth Refresh Token Flow
-    
-    const tokenResponse = await fetch('account.sionyw.com/account/api/oauth/token', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: new URLSearchParams({
-            grant_type: 'refresh_token',
-            refresh_token: refreshToken,
-            client_id: clientId,
-            client_secret: clientSecret
-        })
-    })
-
-    if(!tokenResponse.ok){
-        throw new Error('Failed to refresh Sionyw access token');
-    }
-
-    const tokenData = await tokenResponse.json();
-
-    //Update the refresh token in the client data file
-    if(tokenData.refresh_token && tokenData.refresh_token !== refreshToken){
-        clientData.refresh_token = tokenData.refresh_token;
-        writeFileSync(clientDataPath, JSON.stringify(clientData), 'utf-8');
-    }
-
-    accessTokenCache.token = tokenData.access_token;
-    accessTokenCache.expiry = Date.now() + (tokenData.expires_in * 1000) - (5 * 60 * 1000); //5 minutes early
-
-    return tokenData.access_token;
-}
-
 
 async function hubProxyFunc(req, res) {
     const excludedHeaders = [
@@ -3844,18 +3882,6 @@ async function hubProxyFunc(req, res) {
 
         headersToSend.origin = hubOrigin;
 
-        //if Authorization header is "Server-Auth, set the token to be Server-Auth
-        if(headersToSend['Authorization'] === 'X-Node-Server-Auth'){
-            //this requires password auth
-            if(!await checkAuth(req, res)){
-                return;
-            }
-
-            headersToSend['Authorization'] = "Bearer " + await getSionywAccessToken();
-            delete headersToSend['risu-auth'];
-        }
-        
-        
         const response = await fetch(externalURL, {
             method: req.method,
             headers: headersToSend,
@@ -4043,7 +4069,11 @@ app.post('/api/login', loginRouteLimiter, async (req, res) => {
         res.status(400).send({error: 'Password not set'})
         return;
     }
-    if(req.body.password && req.body.password.trim() === password.trim()){
+    if(typeof req.body?.password !== 'string'){
+        res.status(400).send({error: 'Password must be a string'})
+        return;
+    }
+    if(req.body.password.trim() === password.trim()){
         res.send({status:'success', token: createServerJwt()})
     }
     else{
@@ -4382,14 +4412,18 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 
 
 app.post('/api/set_password', async (req, res) => {
-    if(password === ''){
-        password = req.body.password
-        writeFileSync(passwordPath, password, 'utf-8')
-        res.send({status: 'success'})
-    }
-    else{
+    if(password !== ''){
         res.status(400).send("already set")
+        return;
     }
+    const nextPassword = req.body?.password;
+    if(typeof nextPassword !== 'string' || nextPassword.trim().length === 0){
+        res.status(400).send({error: 'Invalid password'})
+        return;
+    }
+    writeFileSync(passwordPath, nextPassword, 'utf-8')
+    password = nextPassword
+    res.send({status: 'success'})
 })
 
 app.get('/api/read', async (req, res, next) => {
@@ -9086,15 +9120,19 @@ app.post('/api/self-update', async (req, res) => {
         if (process.platform === 'win32') {
             try {
                 // Windows 10 1803+ has tar.exe built-in, handles zip, much faster than PowerShell
-                execSync(`tar -xf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+                execFileSync('tar', ['-xf', archivePath, '-C', extractDir], { timeout: 300000 });
             } catch {
-                execSync(
-                    `powershell -NoProfile -Command "Expand-Archive -Force -Path '${archivePath}' -DestinationPath '${extractDir}'"`,
-                    { timeout: 300000 },
+                execFileSync(
+                    'powershell',
+                    ['-NoProfile', '-Command', 'Expand-Archive -Force -LiteralPath $env:RISU_ARCHIVE_PATH -DestinationPath $env:RISU_EXTRACT_DIR'],
+                    {
+                        timeout: 300000,
+                        env: { ...process.env, RISU_ARCHIVE_PATH: archivePath, RISU_EXTRACT_DIR: extractDir },
+                    },
                 );
             }
         } else {
-            execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+            execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { timeout: 300000 });
         }
 
         // Resolve possibly nested root directory (same as updater.cjs resolveExtractedRoot)
@@ -9616,11 +9654,16 @@ async function startServer() {
 // Graceful shutdown: flush pending patches and checkpoint WAL before exit.
 // SIGHUP comes when the window or terminal closes (Windows console, Termux
 // session); without a listener Node dies on it at once, even under nohup.
+let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         console.log(`[Server] Received ${sig}, flushing pending data...`);
         stopTunnel();
-        try { await flushPendingDb(); } catch (e) { logger.error('[Server] Flush error:', e); }
+        try {
+            await queueStorageOperation(() => flushPendingDb());
+        } catch (e) { logger.error('[Server] Flush error:', e); }
         try { checkpointWal('TRUNCATE'); } catch { /* non-fatal */ }
         process.exit(0);
     });

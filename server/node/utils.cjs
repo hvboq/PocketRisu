@@ -597,6 +597,17 @@ function normalizeJSON(value) {
 // header object upstream. Shared by server.cjs (/proxy2, proxy-stream) and
 // model-jobs.cjs — a single copy of the security strip-list. Keys are passed
 // through as-is (no case normalization); the strip-set matches lowercase names.
+const FORWARD_STRIP_HEADERS = new Set([
+    'risu-auth',
+    'risu-timeout-ms',
+    'risu-url',
+    'risu-header',
+    'host',
+    'connection',
+    'content-length',
+    'transfer-encoding',
+]);
+
 function normalizeForwardHeaders(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
@@ -604,15 +615,11 @@ function normalizeForwardHeaders(input) {
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
         if (typeof key !== 'string') continue;
+        if (FORWARD_STRIP_HEADERS.has(key.toLowerCase())) continue;
         if (typeof value === 'string') {
             normalized[key] = value;
         }
     }
-    delete normalized['risu-auth'];
-    delete normalized['risu-timeout-ms'];
-    delete normalized['host'];
-    delete normalized['connection'];
-    delete normalized['content-length'];
     return normalized;
 }
 

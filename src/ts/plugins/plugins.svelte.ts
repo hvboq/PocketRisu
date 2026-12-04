@@ -14,13 +14,15 @@ import { pluginCodeTranspiler } from "./apiV3/transpiler";
 import * as pluginStorageStore from "./pluginStorageStore";
 import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy } from "./pluginDbProxy";
 import { hydratePluginCharacterSnapshotSync, restorePluginCharacterManifest, restorePluginDbKey } from './pluginCharacterSnapshot';
+import { assertPluginUrlAllowed } from "./pluginUrlGuard";
 
 export const customProviderStore = writable([] as string[])
 
-const withPluginFetchLog = <T extends { logCategory?: unknown, logSource?: unknown } | undefined>(options: T): T => {
-    if (options?.logCategory) return options
-    return { ...options, logCategory: 'other', logSource: 'plugin' } as T
-}
+const withPluginFetchLog = <T extends { logCategory?: unknown, logSource?: unknown, omitCredentials?: boolean } | undefined>(options: T): T => ({
+    ...(options ?? {}),
+    ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
+    omitCredentials: true,
+}) as T
 
 interface ProviderPlugin {
     /** Optional folder membership (see `db.pluginFolders`). Missing means uncategorized. */
@@ -586,10 +588,27 @@ export const allowedDbKeys = [
 
 export const getV2PluginAPIs = () => {
     return {
-        risuFetch: (url: string, options?: Parameters<typeof globalFetch>[1]) =>
-            globalFetch(url, withPluginFetchLog(options)),
-        nativeFetch: (url: string, options: Parameters<typeof fetchNative>[1]) =>
-            fetchNative(url, withPluginFetchLog(options)),
+        risuFetch: (url: string, options?: Parameters<typeof globalFetch>[1]) => {
+            assertPluginUrlAllowed(url)
+            return globalFetch(url, withPluginFetchLog(options))
+        },
+        nativeFetch: (url: string, options: Parameters<typeof fetchNative>[1]) => {
+            assertPluginUrlAllowed(url)
+            return fetchNative(url, withPluginFetchLog(options))
+        },
+        safeFetch: (input: string | URL | Request, init?: RequestInit) => {
+            const targetUrl =
+                typeof input === 'string'
+                    ? input
+                    : input instanceof URL
+                        ? input.href
+                        : input?.url;
+            assertPluginUrlAllowed(targetUrl);
+            return globalThis.fetch(input, {
+                ...(init ?? {}),
+                credentials: 'omit',
+            });
+        },
         getArg: (arg: string) => {
             const db = getDatabase()
             const [name, realArg] = arg.split('::')
@@ -729,7 +748,15 @@ export const getV2PluginAPIs = () => {
             safeGlobal.innerWidth = window.innerWidth;
             safeGlobal.innerHeight = window.innerHeight;
             safeGlobal.getComputedStyle = window.getComputedStyle
-            safeGlobal.navigator = window.navigator;
+            safeGlobal.navigator = new Proxy(window.navigator, {
+                get(target, prop) {
+                    if (prop === 'sendBeacon') return undefined;
+                    const value = Reflect.get(target, prop);
+                    return typeof value === 'function' ? value.bind(target) : value;
+                },
+            });
+            safeGlobal.fetch = globalThis.__pluginApis__.safeFetch;
+            safeGlobal.safeFetch = globalThis.__pluginApis__.safeFetch;
             safeGlobal.localStorage = globalThis.__pluginApis__.safeLocalStorage;
             safeGlobal.indexedDB = globalThis.__pluginApis__.safeIdbFactory;
             safeGlobal.__pluginApis__ = globalThis.__pluginApis__
@@ -752,6 +779,7 @@ export const getV2PluginAPIs = () => {
                 //@ts-expect-error spreading any[] into removeEventListener - expects (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions)
                 window.removeEventListener(...args);
             }
+            globalThis.__pluginApis__.safeGlobalThis = safeGlobal;
             return safeGlobal;
         },
         safeLocalStorage: new SafeLocalStorage(),
@@ -969,6 +997,11 @@ export async function loadV2Plugin(plugins: RisuPlugin[]) {
                             const setDatabase = globalThis.__pluginApis__.setDatabase
                             const loadPlugins = globalThis.__pluginApis__.loadPlugins
                             const SafeFunction = globalThis.__pluginApis__.SafeFunction
+                            const fetch = globalThis.__pluginApis__.safeFetch
+                            const safeFetch = globalThis.__pluginApis__.safeFetch
+                            const XMLHttpRequest = undefined
+                            const WebSocket = undefined
+                            const EventSource = undefined
                         ` : ''}
 
                         ${data}

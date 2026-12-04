@@ -345,6 +345,19 @@ describe('url masking', () => {
         expect(row.url).toContain('generativelanguage.googleapis.com')
     })
 
+    it('redacts non-AIza query keys and tokens while preserving other params', () => {
+        logs.addRequestLogBatch([entry({
+            url: 'https://api.example.com/v1/stream?key=custom-secret-key&api_key=second-secret&token=tok123&alt=sse',
+        })])
+        const [row] = logs.queryRequestLogs({})
+        expect(row.url).not.toContain('custom-secret-key')
+        expect(row.url).not.toContain('second-secret')
+        expect(row.url).not.toContain('tok123')
+        expect(row.url).toContain('https://api.example.com/v1/stream')
+        expect(row.url).toContain('&alt=sse')
+        expect(row.url).toContain('REDACTED')
+    })
+
     it('re-masks urls written before the column was masked', () => {
         // Simulate a row from the leaky build by writing straight to the table.
         const dbFile = path.join(tmpDir, 'request-logs.db')
@@ -364,6 +377,17 @@ describe('url masking', () => {
         const [row] = logs.queryRequestLogs({})
         expect(row.url).not.toContain('AIzaSy')
         expect(row.url).toContain('REDACTED')
+    })
+
+    it('preserves surrounding JSON quotes when redacting query secrets', () => {
+        logs.addRequestLogBatch([entry({
+            responseBody: '{"url":"https://generativelanguage.googleapis.com/v1beta/models?key=secret123","ok":true}',
+        })])
+        const [row] = logs.queryRequestLogs({})
+        const detail = logs.getRequestLog(row.id)
+        const parsed = JSON.parse(detail.responseBody)
+        expect(parsed.ok).toBe(true)
+        expect(parsed.url).toBe('https://generativelanguage.googleapis.com/v1beta/models?key=[REDACTED_API_KEY]')
     })
 })
 

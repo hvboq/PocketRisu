@@ -43,6 +43,30 @@ const SAFETY_BLACKLIST: BlacklistRule[] = [
         message: 'Access to "cookieStore" is forbidden.',
         userAlertKey: 'storageAccess'
     },
+    {
+        nodeType: 'Identifier',
+        identifierName: 'XMLHttpRequest',
+        message: 'Usage of "XMLHttpRequest" is forbidden.',
+        userAlertKey: 'globalAccess'
+    },
+    {
+        nodeType: 'Identifier',
+        identifierName: 'WebSocket',
+        message: 'Usage of "WebSocket" is forbidden.',
+        userAlertKey: 'globalAccess'
+    },
+    {
+        nodeType: 'Identifier',
+        identifierName: 'EventSource',
+        message: 'Usage of "EventSource" is forbidden.',
+        userAlertKey: 'globalAccess'
+    },
+    {
+        nodeType: 'Identifier',
+        identifierName: 'sendBeacon',
+        message: 'Usage of "sendBeacon" is forbidden.',
+        userAlertKey: 'globalAccess'
+    },
 ];
 
 export type PluginSafetyErrors = {
@@ -52,7 +76,7 @@ export type PluginSafetyErrors = {
 
 
 // Increment this version if the safety rules change to invalidate the cache
-const checkerVersion = 3;
+const checkerVersion = 5;
 const safetyCache = new Map<string, CheckResult>();
 const pluginSafetyCachePrefix = 'cache/plugin-safety/';
 
@@ -92,9 +116,23 @@ export async function checkCodeSafety(code: string): Promise<CheckResult> {
                     validateNode(node, 'NewExpression', node.callee.name, errors);
                 }
             },
+            MemberExpression(node: any) {
+                const propName =
+                    !node.computed && node.property?.type === 'Identifier'
+                        ? node.property.name
+                        : node.computed && node.property?.type === 'Literal' && typeof node.property.value === 'string'
+                            ? node.property.value
+                            : undefined;
+                if (!propName) return;
+                const isTarget = SAFETY_BLACKLIST.some(r => r.nodeType === 'Identifier' && r.identifierName === propName);
+                if (isTarget) {
+                    validateNode(node, 'Identifier', propName, errors);
+                }
+            },
 
             Identifier(node, state, ancestors:any[]) {
                 const name = node.name;
+                const parent = ancestors[ancestors.length - 2];
 
                 switch (name) {
                     case 'window':
@@ -116,6 +154,9 @@ export async function checkCodeSafety(code: string): Promise<CheckResult> {
                         node.name = 'safeDocument';
                         return;
                     case 'Function':
+                        if (parent?.type === 'NewExpression' && parent.callee === node) {
+                            validateNode(parent, 'NewExpression', 'Function', errors);
+                        }
                         node.name = 'SafeFunction';
                         return;
                     case 'prototype':
@@ -127,6 +168,20 @@ export async function checkCodeSafety(code: string): Promise<CheckResult> {
                     case 'constructor':
                         node.name = 'safeConstructor';
                         return;
+                    case 'fetch': {
+                        const isMemberProp =
+                            parent?.type === 'MemberExpression' &&
+                            parent.property === node &&
+                            !parent.computed;
+                        const isObjKey =
+                            (parent?.type === 'Property' || parent?.type === 'MethodDefinition') &&
+                            parent.key === node &&
+                            !parent.computed;
+                        if (!isMemberProp && !isObjKey && !parent?.shorthand) {
+                            node.name = 'safeFetch';
+                        }
+                        return;
+                    }
                 }
                 const isTarget = SAFETY_BLACKLIST.some(r => r.nodeType === 'Identifier' && r.identifierName === name);
                 if (!isTarget) return;
