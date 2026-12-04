@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y python3 make g++ && rm -rf /var/lib/apt
 # scripts/portable/server-deps/; regenerating verifies the committed list
 # still matches what the server actually requires, and the frozen install
 # keeps transitive versions reproducible.
-COPY server ./server
+COPY server/node ./server/node
 COPY scripts/portable ./scripts/portable
 COPY scripts/updater.cjs ./scripts/updater.cjs
 RUN node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check \
@@ -59,7 +59,8 @@ RUN apt-get update \
 
 COPY package.json .
 COPY --from=deps /app/server-deps/node_modules /app/node_modules
-COPY --from=builder /app/server ./server
+COPY --from=builder /app/server/node ./server/node
+RUN rm -f /app/server/node/*.test.ts
 COPY --from=builder /app/dist ./dist
 
 ENV NODE_ENV=production

@@ -4,3 +4,8 @@ save
 .github
 .claude
 dist
+**/target
+src-tauri
+backups
+*.log
+test/fixtures
