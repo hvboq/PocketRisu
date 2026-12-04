@@ -3,6 +3,6 @@ name = "pocketrisu-backup"
 version = "0.1.0"
 edition = "2021"
 description = "Offline validator, inspector, and lossless roundtrip tool for unencrypted PocketRisu .bin backup containers"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [dependencies]

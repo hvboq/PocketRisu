@@ -670,7 +670,11 @@ pub fn roundtrip_file(
     output: &Path,
     limits: Limits,
 ) -> Result<BackupSummary, BackupError> {
-    if output.file_name().is_none() {
+    if matches!(
+        output.as_os_str().as_encoded_bytes().last(),
+        Some(b'/' | b'\\')
+    ) || output.file_name().is_none()
+    {
         return Err(BackupError::InvalidDestination);
     }
 

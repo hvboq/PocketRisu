@@ -43,6 +43,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust backup CLI for compat interop
+        run: cargo build --locked --manifest-path server/rust/backup/Cargo.toml
+
       - name: install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -56,4 +62,44 @@ jobs:
         run: pnpm test
 
       - name: Run compatibility tests
+        env:
+          POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/backup/target/debug/pocketrisu-backup
         run: pnpm test:compat
+
+  rust-check:
+    name: Linux / Rust & Desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Tauri Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            libssl-dev
+
+      - name: Test server/rust
+        run: cargo test --locked --manifest-path server/rust/Cargo.toml
+
+      - name: Test and clippy server/rust/backup
+        run: |
+          cargo test --locked --manifest-path server/rust/backup/Cargo.toml
+          cargo clippy --locked --manifest-path server/rust/backup/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test src-tauri desktop shell
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          cargo clippy --locked --no-default-features --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings

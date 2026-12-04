@@ -39,7 +39,7 @@ jobs:
           name: app-build
           path: |
             dist/
-            server/
+            server/node/
             package.json
             pnpm-lock.yaml
             update.sh

@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pocketrisu_backup::{
-    inspect_reader, roundtrip_stream, BackupError, Limits, MAX_ENTRY_NAME_BYTES,
+    inspect_reader, roundtrip_file, roundtrip_stream, BackupError, Limits, MAX_ENTRY_NAME_BYTES,
 };
 
 const MAGIC_RISUSAVE_RAW: &[u8] = &[0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7];
@@ -685,4 +685,29 @@ fn enforces_exact_entry_name_boundary_and_never_uses_names_as_paths() {
         !stderr.contains("SECRET_MISSING_FILE_CANARY"),
         "missing input stderr leaked path: {stderr}"
     );
+}
+
+#[test]
+fn rejects_trailing_separator_output_path() {
+    let dir = TempDir::new("trailing_sep_out");
+    let input_path = dir.path().join("in.bin");
+    let db = synthetic_db(MAGIC_RISUSAVE_RAW, b"db-body");
+    let valid = encode_backup(&[("database.risudat", &db)]);
+    fs::write(&input_path, &valid).expect("write input");
+
+    let forward_out = Path::new("sub/");
+    assert_eq!(
+        roundtrip_file(&input_path, forward_out, Limits::default()),
+        Err(BackupError::InvalidDestination)
+    );
+
+    let trailing_arg = format!("{}{}target/", dir.path().display(), std::path::MAIN_SEPARATOR);
+    let cli_out = run_cli(&[Path::new("roundtrip"), &input_path, Path::new(&trailing_arg)]);
+    assert!(!cli_out.status.success());
+
+    let backslash_arg = format!("{}{}target\\", dir.path().display(), std::path::MAIN_SEPARATOR);
+    let cli_win_out = run_cli(&[Path::new("roundtrip"), &input_path, Path::new(&backslash_arg)]);
+    assert!(!cli_win_out.status.success());
+
+    assert_eq!(list_dir_entries(dir.path()), vec!["in.bin"]);
 }

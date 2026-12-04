@@ -22,8 +22,7 @@
     "test": "vitest run && vitest run --config vitest.config.server.ts",
     "test:compat": "vitest run --config vitest.config.compat.ts",
     "test:server": "vitest run --config vitest.config.server.ts",
-    "runserver": "node server/node/server.cjs",
-    "hono:build": "vite build --sourcemap && node server/hono/src/utils/postbuild.js"
+    "runserver": "node server/node/server.cjs"
   },
   "dependencies": {
     "@adobe/css-tools": "4.4.4",
