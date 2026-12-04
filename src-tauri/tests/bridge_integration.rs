@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use pocketrisu_desktop_lib::bridge::{start_bridge, AssetSource, BridgeOptions, DESKTOP_TOKEN_HEADER};
 use pocketrisu_desktop_lib::config::{
     backend_cookie_prefix, deterministic_port_for_backend, load_saved_config, persist_backend_port,
+    save_config,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -200,17 +201,31 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
         .build()
         .unwrap();
 
-    // GET / must redirect to setup when pointed at limited Rust server
+    // GET / must redirect to setup on the isolated control origin when pointed at limited Rust server
     let root_resp = client.get(format!("{}/", bridge.base_url)).send().await.unwrap();
     assert_eq!(root_resp.status(), StatusCode::FOUND);
     assert_eq!(
         root_resp.headers().get(header::LOCATION).unwrap(),
-        "/__desktop/setup"
+        &format!("{}/__desktop/setup", bridge.control_base_url)
     );
 
-    // Status API reports limited_rust_backend explicitly
-    let status_json: Value = client
+    // App origin must NOT expose desktop control endpoints
+    let app_setup_resp = client
+        .get(format!("{}/__desktop/setup", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app_setup_resp.status(), StatusCode::NOT_FOUND);
+    let app_status_resp = client
         .get(format!("{}/__desktop/api/status", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app_status_resp.status(), StatusCode::NOT_FOUND);
+
+    // Status API on the isolated control origin reports limited_rust_backend explicitly
+    let status_json: Value = client
+        .get(format!("{}/__desktop/api/status", bridge.control_base_url))
         .send()
         .await
         .unwrap()
@@ -249,32 +264,56 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
         .build()
         .unwrap();
 
-    // 1. Unreachable backend redirects to /__desktop/setup
+    // 1. Unreachable backend redirects to control origin's /__desktop/setup
     let root_resp = client.get(format!("{}/", bridge.base_url)).send().await.unwrap();
     assert_eq!(root_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        root_resp.headers().get(header::LOCATION).unwrap(),
+        &format!("{}/__desktop/setup", bridge.control_base_url)
+    );
 
-    // 2. Setup page renders with embedded token
-    let setup_html = client
-        .get(format!("{}/__desktop/setup", bridge.base_url))
+    // 2. Setup page renders on control origin with embedded token and security headers
+    let setup_resp = client
+        .get(format!("{}/__desktop/setup", bridge.control_base_url))
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    assert_eq!(
+        setup_resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+        "DENY"
+    );
+    assert!(setup_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("default-src 'none'"));
+    let setup_html = setup_resp.text().await.unwrap();
     assert!(setup_html.contains(&bridge.desktop_token));
 
-    // 3. Desktop config mutation rejects missing token and cross-origin requests
+    // 3. Desktop config mutation rejects missing token, missing Origin, and cross-origin requests
     let no_token = client
-        .post(format!("{}/__desktop/api/config", bridge.base_url))
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(header::ORIGIN, &bridge.control_base_url)
         .json(&json!({ "backendUrl": &backend_url }))
         .send()
         .await
         .unwrap();
     assert_eq!(no_token.status(), StatusCode::FORBIDDEN);
 
+    let missing_origin = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .json(&json!({ "backendUrl": &backend_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
     let cross_origin = client
-        .post(format!("{}/__desktop/api/config", bridge.base_url))
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
         .header(header::ORIGIN, "https://evil.example")
         .json(&json!({ "backendUrl": &backend_url }))
@@ -285,9 +324,9 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
 
     // 4. Valid config update persists backend.json and returns backend's dedicated stable origin
     let saved_resp = client
-        .post(format!("{}/__desktop/api/config", bridge.base_url))
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
-        .header(header::ORIGIN, &bridge.base_url)
+        .header(header::ORIGIN, &bridge.control_base_url)
         .json(&json!({ "backendUrl": &backend_url }))
         .send()
         .await
@@ -458,9 +497,9 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
 
     // Save Backend A explicitly and shut down Launch 1 (simulate app quit)
     let save_a = client
-        .post(format!("{origin_a_first}/__desktop/api/config"))
+        .post(format!("{}/__desktop/api/config", bridge1.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge1.desktop_token)
-        .header(header::ORIGIN, &origin_a_first)
+        .header(header::ORIGIN, &bridge1.control_base_url)
         .json(&json!({ "backendUrl": &backend_a_url }))
         .send()
         .await
@@ -494,11 +533,11 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
         .unwrap();
     assert_eq!(asset_a_after_relaunch.status(), StatusCode::OK);
 
-    // Switch to Backend B via Setup API
+    // Switch to Backend B via Setup API on control origin
     let switch_to_b = client
-        .post(format!("{}/__desktop/api/config", bridge2.base_url))
+        .post(format!("{}/__desktop/api/config", bridge2.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge2.desktop_token)
-        .header(header::ORIGIN, &bridge2.base_url)
+        .header(header::ORIGIN, &bridge2.control_base_url)
         .json(&json!({ "backendUrl": &backend_b_url }))
         .send()
         .await
@@ -559,9 +598,9 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
 
     // Switching back to Backend A returns its exact original stable origin and forwards ONLY Backend A's cookie
     let switch_back_a = client
-        .post(format!("{origin_b}/__desktop/api/config"))
+        .post(format!("{}/__desktop/api/config", bridge2.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge2.desktop_token)
-        .header(header::ORIGIN, &origin_b)
+        .header(header::ORIGIN, &bridge2.control_base_url)
         .json(&json!({ "backendUrl": &backend_a_url }))
         .send()
         .await
@@ -681,4 +720,352 @@ async fn rejects_occupied_persisted_port_without_silently_replacing_saved_origin
     assert_eq!(saved.backend_ports.get(&backend_a_url).copied(), Some(saved_port));
 
     drop(blocker);
+}
+
+#[tokio::test]
+async fn rewrites_subpath_cookies_and_downgrades_samesite_none() {
+    let subpath_backend = Router::new()
+        .route(
+            "/risu/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/risu/api/session",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        header::SET_COOKIE,
+                        "risu-session=subpath-tok; HttpOnly; SameSite=None; Secure; Path=/risu",
+                    )
+                    .body(Body::from(r#"{"ok":true}"#))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/risu/api/echo-cookie",
+            get(|headers: HeaderMap| async move {
+                let cookie = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                Json(json!({ "cookie": cookie }))
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(subpath_backend).await;
+    let backend_url = format!("http://{backend_addr}/risu");
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let session_resp = client
+        .post(format!("{}/api/session", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_resp.status(), StatusCode::OK);
+    let set_cookie = session_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("Path=/"), "expected Path=/: {set_cookie}");
+    assert!(!set_cookie.contains("Path=/risu"));
+    assert!(
+        set_cookie.contains("SameSite=Lax"),
+        "expected SameSite=Lax downgrade: {set_cookie}"
+    );
+    assert!(!set_cookie.to_ascii_lowercase().contains("secure"));
+
+    let cookie_pair = extract_cookie_pair(&set_cookie);
+    let echo: Value = client
+        .get(format!("{}/api/echo-cookie", bridge.base_url))
+        .header(header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echo["cookie"], "risu-session=subpath-tok");
+}
+
+#[tokio::test]
+async fn surfaces_invalid_env_override_warning_in_desktop_status() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some("ftp://invalid-env-backend:6001".to_string()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let status: Value = client
+        .get(format!("{}/__desktop/api/status", bridge.control_base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["envOverrideError"]
+        .as_str()
+        .unwrap_or("")
+        .contains("POCKETRISU_BACKEND_URL"));
+}
+
+#[tokio::test]
+async fn preserves_config_and_active_backend_when_switch_or_reset_conflicts() {
+    let backend_a_url = "http://127.0.0.1:16111".to_string();
+    let backend_b_url = "http://127.0.0.1:16112".to_string();
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    // Reserve and occupy Backend B's persisted port before starting on Backend A.
+    let occupied_b = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let occupied_b_port = occupied_b.local_addr().unwrap().port();
+    save_config(config_dir.path(), &backend_a_url).unwrap();
+    persist_backend_port(config_dir.path(), &backend_b_url, occupied_b_port).unwrap();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: None,
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let switch_resp = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .json(&json!({ "backendUrl": &backend_b_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(bridge.active_backend_url(), backend_a_url);
+    assert_eq!(
+        load_saved_config(config_dir.path())
+            .unwrap()
+            .backend_url
+            .as_deref(),
+        Some(backend_a_url.as_str())
+    );
+
+    // Also occupy the default reset target port and verify reset returns 409 without deleting backend_url.
+    let default_blocker = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let blocked_default_port = default_blocker.local_addr().unwrap().port();
+    persist_backend_port(config_dir.path(), "http://127.0.0.1:6001", blocked_default_port).unwrap();
+
+    let reset_resp = client
+        .post(format!("{}/__desktop/api/reset", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        load_saved_config(config_dir.path())
+            .unwrap()
+            .backend_url
+            .as_deref(),
+        Some(backend_a_url.as_str())
+    );
+
+    drop(occupied_b);
+    drop(default_blocker);
+}
+
+#[tokio::test]
+async fn preserves_websocket_close_code_and_reason() {
+    let ws_backend = Router::new().route(
+        "/proxy-stream-jobs/{id}/ws",
+        get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4001,
+                        reason: "job-expired".into(),
+                    })))
+                    .await;
+            })
+        }),
+    );
+
+    let backend_addr = spawn_mock_server(ws_backend).await;
+    let backend_url = format!("http://{backend_addr}");
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_url),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let ws_url = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j1/ws", bridge.addr.port());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let msg = ws_stream.next().await.unwrap().unwrap();
+    match msg {
+        TungsteniteMsg::Close(Some(frame)) => {
+            assert_eq!(u16::from(frame.code), 4001);
+            assert_eq!(frame.reason.as_str(), "job-expired");
+        }
+        other => panic!("Expected Close frame 4001, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
+    let seen_ws_headers = Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+    let seen_for_route = Arc::clone(&seen_ws_headers);
+
+    let mock_backend = Router::new()
+        .route(
+            "/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/api/bad-cookie",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::SET_COOKIE, "malformed-cookie-no-equals; Path=/")
+                    .header(header::SET_COOKIE, "=empty-name; Path=/")
+                    .header(header::SET_COOKIE, "good=ok; Path=/")
+                    .body(Body::from("{}"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/proxy-stream-jobs/{id}/ws",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let seen = Arc::clone(&seen_for_route);
+                async move {
+                    let origin = headers
+                        .get(header::ORIGIN)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let sess = headers
+                        .get("x-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *seen.lock().unwrap() = Some((origin, sess));
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.send(Message::Text("ok".into())).await;
+                    })
+                }
+            }),
+        );
+
+    let backend_a_addr = spawn_mock_server(mock_backend.clone()).await;
+    let backend_b_addr = spawn_mock_server(mock_backend).await;
+    let backend_a_url = format!("http://{backend_a_addr}");
+    let backend_b_url = format!("http://{backend_b_addr}");
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let addr_file_dir = tempfile::tempdir().unwrap();
+    let addr_file = addr_file_dir.path().join("nested").join("bridge.addr");
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_a_url.clone()),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: Some(addr_file.clone()),
+    })
+    .await
+    .unwrap();
+
+    // addr_file created atomically inside nested parent dir
+    assert_eq!(
+        fs::read_to_string(&addr_file).unwrap().trim(),
+        bridge.base_url
+    );
+
+    // Malformed Set-Cookie headers dropped; valid one namespaced
+    let client = reqwest::Client::new();
+    let cookie_resp = client
+        .post(format!("{}/api/bad-cookie", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    let set_cookies: Vec<String> = cookie_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let prefix = backend_cookie_prefix(&backend_a_url);
+    assert_eq!(set_cookies, vec![format!("{prefix}good=ok; Path=/")]);
+
+    // WS loopback Origin rewritten to backend origin & x-session-id forwarded
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut ws_req = format!("ws://127.0.0.1:{}/proxy-stream-jobs/j2/ws", bridge.addr.port())
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert(header::ORIGIN, bridge.base_url.parse().unwrap());
+    ws_req
+        .headers_mut()
+        .insert("x-session-id", "ws-sess-42".parse().unwrap());
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let _ = ws_stream.next().await;
+    assert_eq!(
+        seen_ws_headers.lock().unwrap().as_ref(),
+        Some(&(backend_a_url, "ws-sess-42".to_string()))
+    );
+
+    // Switching backend updates addr_file atomically too
+    let switch_resp = client
+        .post(format!("{}/__desktop/api/config", bridge.control_base_url))
+        .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
+        .header(header::ORIGIN, &bridge.control_base_url)
+        .json(&json!({ "backendUrl": &backend_b_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), StatusCode::OK);
+    let target_origin = switch_resp.json::<Value>().await.unwrap()["targetOrigin"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(fs::read_to_string(&addr_file).unwrap().trim(), target_origin);
 }

@@ -216,6 +216,13 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       Your existing authentication, password, assets, and SQLite user data remain on your server untouched.
     </p>
 
+    <section id="env-warning" class="status-box warn" hidden>
+      <div class="status-row">
+        <span class="badge">Environment Override Warning</span>
+      </div>
+      <p id="env-warning-detail" class="detail"></p>
+    </section>
+
     <section id="status-box" class="status-box" aria-live="polite">
       <div class="status-row">
         <span id="status-badge" class="badge">Checking backend…</span>
@@ -272,6 +279,8 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     const statusBadge = document.getElementById('status-badge');
     const statusMeta = document.getElementById('status-meta');
     const statusDetail = document.getElementById('status-detail');
+    const envWarning = document.getElementById('env-warning');
+    const envWarningDetail = document.getElementById('env-warning-detail');
     const input = document.getElementById('backend-url');
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
@@ -321,6 +330,13 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     }}
 
     function updateSourceHint(statusData) {{
+      if (statusData.envOverrideError) {{
+        envWarningDetail.textContent = statusData.envOverrideError;
+        envWarning.hidden = false;
+      }} else {{
+        envWarningDetail.textContent = '';
+        envWarning.hidden = true;
+      }}
       if (statusData.source === 'env') {{
         sourceHint.textContent = 'Active URL came from POCKETRISU_BACKEND_URL. Saving a new URL will switch this session and persist to desktop config.';
       }} else if (statusData.source === 'saved') {{
@@ -386,13 +402,12 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       try {{
         const data = await postDesktop('/__desktop/api/config', {{ backendUrl: input.value }});
         input.value = data.backendUrl;
+        inputDirty = false;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
         const target = data.targetOrigin || window.location.origin;
         if (data.probe && data.probe.kind === 'compatible') {{
           window.location.assign(`${{target}}/`);
-        }} else if (target !== window.location.origin) {{
-          window.location.assign(`${{target}}/__desktop/setup`);
         }}
       }} catch (err) {{
         renderError(err.message || String(err));
@@ -410,12 +425,9 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       try {{
         const data = await postDesktop('/__desktop/api/reset', {{}});
         input.value = data.backendUrl;
+        inputDirty = false;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
-        const target = data.targetOrigin || window.location.origin;
-        if (target !== window.location.origin) {{
-          window.location.assign(`${{target}}/__desktop/setup`);
-        }}
       }} catch (err) {{
         renderError(err.message || String(err));
       }} finally {{

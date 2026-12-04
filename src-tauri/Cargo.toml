@@ -4,14 +4,20 @@ version = "1.18.0"
 description = "Tauri 2 desktop shell for PocketRisu"
 authors = ["PocketRisu"]
 edition = "2021"
-rust-version = "1.77"
+license = "GPL-3.0-only"
+rust-version = "1.92"
 
 [lib]
 name = "pocketrisu_desktop_lib"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "pocketrisu-desktop"
+path = "src/main.rs"
+required-features = ["desktop-shell"]
+
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -20,7 +26,7 @@ mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = [], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 url = "2"
@@ -38,5 +44,7 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["c
 tempfile = "3"
 
 [features]
+default = ["desktop-shell"]
+desktop-shell = ["dep:tauri", "dep:tauri-build"]
 # Enabled automatically by `tauri build` to embed `frontendDist` (`../dist`) inside the binary.
-custom-protocol = ["tauri/custom-protocol"]
+custom-protocol = ["desktop-shell", "tauri/custom-protocol"]

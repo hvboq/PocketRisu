@@ -18,8 +18,8 @@ The experimental Rust server prototype (`server/rust` on the `rust-backend` bran
 - **Stable Per-Backend Loopback Origins & Cookie Isolation**: On startup, `src-tauri` assigns each normalized backend URL a deterministic, persisted loopback port (`127.0.0.1:31000..46999`) so WebView `localStorage` (ToS acceptance, plugin metadata, UI state) and IndexedDB survive relaunches and stay isolated across different servers. Because RFC 6265 scopes browser cookies by host rather than port, the bridge also namespaces `Set-Cookie` headers per backend (`__pr_<hash>_<name>`) and filters incoming `Cookie` headers on both HTTP and WebSocket requests so session cookies from one backend can never be forwarded to another.
   - Serves the packaged frontend assets and injects `globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true;` into `index.html`.
   - Reverse-proxies `/api/*`, `/proxy`, `/proxy2`, `/hub-proxy/*`, and `/proxy-stream-jobs*` (including 1.18.0 routes such as `/api/asset-manifests/*`, `/api/risu-account/*`, `/api/characters/*/archive`, streaming SSE/NDJSON bodies, binary assets, isolated cookies, and WebSocket upgrades) to the pinned self-hosted backend.
-- **Backend Setup & Failure Handling**: Before serving `/`, the bridge probes `<backend>/api/test_auth`. If the backend is unreachable, misconfigured, or is the limited Rust prototype (`/healthz` ok + `/api/test_auth` 404), it opens the built-in Backend Setup & Diagnostics page (`/__desktop/setup`). Users can also open **PocketRisu → Backend Settings…** from the native menu at any time.
-- **Minimal Native Permissions**: `withGlobalTauri: false`, no filesystem/shell/http/dialog/process plugins, no remote IPC URLs, and only `"core:default"` in `capabilities/default.json`. Desktop setup mutations require a per-process random `X-Desktop-Token` and same-origin loopback verification.
+- **Backend Setup & Failure Handling**: Before serving `/`, the bridge probes `<backend>/api/test_auth`. If the backend is unreachable, misconfigured, or is the limited Rust prototype (`/healthz` ok + `/api/test_auth` 404), it redirects to the isolated Desktop Control Origin's built-in Backend Setup & Diagnostics page (`/__desktop/setup`). App origins return `404` for `/__desktop/*`. Users can also open **PocketRisu → Backend Settings…** from the native menu at any time.
+- **Minimal Native Permissions**: `withGlobalTauri: false`, no filesystem/shell/http/dialog/process plugins, no remote IPC URLs, and only `"core:default"` in `capabilities/default.json`. Desktop setup mutations are served on an isolated loopback control origin and require a per-process random `X-Desktop-Token` plus explicit same-origin loopback `Origin` verification.
 
 ## Entry Points
 
@@ -43,10 +43,11 @@ corepack pnpm run tauri:build
 corepack pnpm run tauri:build:nobundle
 ```
 
-Run Rust bridge & config tests:
+Run Rust bridge & config tests (full desktop build, or headless without WebView/GTK system libraries):
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --no-default-features --manifest-path src-tauri/Cargo.toml
 ```
 
 ## Optional Environment Variables
@@ -54,5 +55,5 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - `POCKETRISU_BACKEND_URL` — Override the target backend URL on launch (for example `http://127.0.0.1:6123`).
 - `POCKETRISU_DESKTOP_CONFIG_DIR` — Override where `backend.json` is stored (useful for isolated testing).
 - `POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR` — Override WebView profile storage directory (useful for isolated testing).
-- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Bind the loopback bridge on a specific port instead of an ephemeral OS port (`0`).
+- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Override the deterministic persisted per-backend origin port (`31000..46999`) with an explicit fixed loopback port.
 - `POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE` — Write the active loopback bridge URL to a file once listening.

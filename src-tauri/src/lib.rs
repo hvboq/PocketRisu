@@ -3,23 +3,36 @@ pub mod config;
 pub mod probe;
 pub mod setup_page;
 
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "desktop-shell")]
 use crate::bridge::{start_bridge, AssetSource, BridgeHandle, BridgeOptions};
+#[cfg(feature = "desktop-shell")]
 use crate::config::{
     ENV_BACKEND_URL, ENV_BRIDGE_ADDR_FILE, ENV_BRIDGE_PORT, ENV_CONFIG_DIR, ENV_WEBVIEW_DATA_DIR,
 };
-use std::path::PathBuf;
+#[cfg(feature = "desktop-shell")]
 use std::sync::Mutex;
+#[cfg(feature = "desktop-shell")]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
+#[cfg(feature = "desktop-shell")]
+use tauri::webview::{DownloadEvent, NewWindowResponse};
+#[cfg(feature = "desktop-shell")]
+use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+#[cfg(feature = "desktop-shell")]
 const MENU_OPEN_APP: &str = "desktop_open_app";
+#[cfg(feature = "desktop-shell")]
 const MENU_BACKEND_SETUP: &str = "desktop_backend_setup";
+#[cfg(feature = "desktop-shell")]
 const MENU_RELOAD: &str = "desktop_reload";
 
+#[cfg(feature = "desktop-shell")]
 struct DesktopBridgeState {
     handle: Mutex<BridgeHandle>,
 }
 
+#[cfg(feature = "desktop-shell")]
 fn resolve_config_dir(app: &tauri::App) -> Result<PathBuf, String> {
     if let Ok(override_dir) = std::env::var(ENV_CONFIG_DIR) {
         let trimmed = override_dir.trim();
@@ -32,6 +45,7 @@ fn resolve_config_dir(app: &tauri::App) -> Result<PathBuf, String> {
         .map_err(|err| format!("Failed to resolve Tauri app config directory: {err}"))
 }
 
+#[cfg(feature = "desktop-shell")]
 fn resolve_fixed_bridge_port() -> Option<u16> {
     std::env::var(ENV_BRIDGE_PORT)
         .ok()
@@ -39,6 +53,7 @@ fn resolve_fixed_bridge_port() -> Option<u16> {
         .filter(|p| *p > 0)
 }
 
+#[cfg(feature = "desktop-shell")]
 fn resolve_addr_file() -> Option<PathBuf> {
     std::env::var(ENV_BRIDGE_ADDR_FILE)
         .ok()
@@ -47,6 +62,7 @@ fn resolve_addr_file() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(feature = "desktop-shell")]
 fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let open_app = MenuItemBuilder::with_id(MENU_OPEN_APP, "Open PocketRisu").build(app)?;
     let backend_setup =
@@ -79,25 +95,125 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
         .build()
 }
 
-fn navigate_main_window(app: &tauri::AppHandle, path: &str) {
-    let Some(state) = app.try_state::<DesktopBridgeState>() else {
-        return;
-    };
+#[cfg(feature = "desktop-shell")]
+fn navigate_main_window(app: &tauri::AppHandle, target_url: String) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let base_url = match state.handle.lock() {
-        Ok(guard) => guard.active_base_url(),
-        Err(_) => return,
-    };
-    let target = format!("{base_url}{path}");
-    // Allow intentional desktop navigation without triggering the web app's beforeunload prompt.
-    let _ = window.eval("globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true;");
-    if let Ok(url) = Url::parse(&target) {
-        let _ = window.navigate(url);
+    let target_json = serde_json::to_string(&target_url).unwrap_or_else(|_| "\"/\"".to_string());
+    // Perform navigation synchronously in JS right after setting the bypass flag to avoid racing
+    // WebView2's beforeunload prompt with a separate native navigate() call.
+    let script = format!(
+        "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.assign({target_json});"
+    );
+    if window.eval(&script).is_err() {
+        if let Ok(url) = Url::parse(&target_url) {
+            let _ = window.navigate(url);
+        }
     }
 }
 
+pub fn is_allowed_external_url(raw: &str) -> bool {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https" | "mailto")
+}
+
+#[cfg(feature = "desktop-shell")]
+fn open_external_url(url: &Url) {
+    let raw = url.as_str();
+    if !is_allowed_external_url(raw) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(raw).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(raw).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", raw])
+            .spawn();
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn sanitize_download_filename(desired_name: &str) -> String {
+    let leaf = desired_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(desired_name);
+    let mut sanitized: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while sanitized.ends_with(['.', ' ']) {
+        sanitized.pop();
+    }
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download.bin".to_string();
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed);
+    if is_windows_reserved_stem(stem) {
+        return format!("_{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
+    let raw_name = sanitize_download_filename(desired_name);
+    let initial = dir.join(&raw_name);
+    if !initial.exists() {
+        return initial;
+    }
+    let stem = Path::new(&raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let ext = Path::new(&raw_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    for idx in 1..10_000 {
+        let candidate_name = match ext {
+            Some(ext) => format!("{stem} ({idx}).{ext}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    initial
+}
+
+#[cfg(feature = "desktop-shell")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -148,7 +264,43 @@ pub fn run() {
                     .title("PocketRisu")
                     .inner_size(1280.0, 840.0)
                     .min_inner_size(420.0, 560.0)
-                    .resizable(true);
+                    .resizable(true)
+                    .on_new_window(|url, _features| {
+                        open_external_url(&url);
+                        NewWindowResponse::Deny
+                    })
+                    .on_download(|webview, event| {
+                        if let DownloadEvent::Requested { destination, .. } = event {
+                            let target_dir = webview
+                                .app_handle()
+                                .path()
+                                .download_dir()
+                                .ok()
+                                .or_else(|| {
+                                    destination
+                                        .parent()
+                                        .filter(|p| !p.as_os_str().is_empty())
+                                        .map(Path::to_path_buf)
+                                })
+                                .unwrap_or_else(|| {
+                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                                });
+                            let abs_dir = if target_dir.is_absolute() {
+                                target_dir
+                            } else {
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| PathBuf::from("."))
+                                    .join(target_dir)
+                            };
+                            let _ = std::fs::create_dir_all(&abs_dir);
+                            let desired = destination
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("download.bin");
+                            *destination = unique_download_path(&abs_dir, desired);
+                        }
+                        true
+                    });
 
             if let Ok(data_dir) = std::env::var(ENV_WEBVIEW_DATA_DIR) {
                 let trimmed = data_dir.trim();
@@ -157,13 +309,37 @@ pub fn run() {
                 }
             }
 
-            window_builder.build()?;
+            let window = window_builder.build()?;
+            let window_for_close = window.clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // Destroy directly so closing the desktop shell never blocks on web beforeunload prompts.
+                    api.prevent_close();
+                    let _ = window_for_close.destroy();
+                }
+            });
 
             Ok(())
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
-            MENU_OPEN_APP => navigate_main_window(app, "/"),
-            MENU_BACKEND_SETUP => navigate_main_window(app, "/__desktop/setup"),
+            MENU_OPEN_APP => {
+                if let Some(state) = app.try_state::<DesktopBridgeState>() {
+                    if let Ok(guard) = state.handle.lock() {
+                        let target = format!("{}/", guard.active_base_url());
+                        drop(guard);
+                        navigate_main_window(app, target);
+                    }
+                }
+            }
+            MENU_BACKEND_SETUP => {
+                if let Some(state) = app.try_state::<DesktopBridgeState>() {
+                    if let Ok(guard) = state.handle.lock() {
+                        let target = format!("{}/__desktop/setup", guard.control_base_url());
+                        drop(guard);
+                        navigate_main_window(app, target);
+                    }
+                }
+            }
             MENU_RELOAD => {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.eval(
@@ -175,4 +351,61 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running PocketRisu Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_download_filenames_and_deduplicates_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            unique_download_path(dir.path(), "../../evil:name?.bin")
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "evil_name_.bin"
+        );
+        assert_eq!(
+            unique_download_path(dir.path(), "CON.txt")
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "_CON.txt"
+        );
+        assert_eq!(
+            unique_download_path(dir.path(), "...")
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "download.bin"
+        );
+
+        let first = unique_download_path(dir.path(), "backup.bin");
+        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "backup.bin");
+        std::fs::write(&first, b"1").unwrap();
+
+        let second = unique_download_path(dir.path(), "backup.bin");
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "backup (1).bin"
+        );
+    }
+
+    #[test]
+    fn validates_allowed_external_urls() {
+        assert!(is_allowed_external_url("https://example.com/docs"));
+        assert!(is_allowed_external_url("http://127.0.0.1:6001/setup"));
+        assert!(is_allowed_external_url("mailto:support@example.com"));
+
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("custom://open"));
+        assert!(!is_allowed_external_url("https://example.com/\r\nbad"));
+    }
 }
