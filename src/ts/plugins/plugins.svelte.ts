@@ -357,6 +357,7 @@ export async function importPlugin(code:string|null = null, argu:{
                 jsFile = await pluginCodeTranspiler(jsFile)                
             } catch (error) {
                 showError('Failed to transpile TypeScript code: ' + error.message)
+                return
             }
         }
 
@@ -708,10 +709,16 @@ export const getV2PluginAPIs = () => {
                 )
             }
             safeGlobal.setInterval = (...args: any[]) => {
+                if (typeof args[0] !== 'function') {
+                    throw new Error('String timers are not allowed in plugins');
+                }
                 //@ts-expect-error spreading any[] into setInterval params causes type mismatch with TimerHandler signature
                 return globalThis.setInterval(...args);
             }
             safeGlobal.setTimeout = (...args: any[]) => {
+                if (typeof args[0] !== 'function') {
+                    throw new Error('String timers are not allowed in plugins');
+                }
                 //@ts-expect-error spreading any[] into setTimeout params causes type mismatch with TimerHandler signature
                 return globalThis.setTimeout(...args);
             }
@@ -836,6 +843,9 @@ export const getV2PluginAPIs = () => {
         setDatabaseLite: (newDb: any) => {
             const db = getDatabase();
             for (const key of Object.keys(newDb)) {
+                if (key === 'plugins' || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                    continue;
+                }
                 if (applyPluginDbKey(key, newDb[key])) {
                     continue;
                 }

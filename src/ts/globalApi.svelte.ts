@@ -1927,6 +1927,7 @@ interface GlobalFetchArgs {
     logSource?: RequestLogSource;
     logModel?: string;
     logPlugin?: string;
+    omitCredentials?: boolean;
 }
 
 /**
@@ -2056,7 +2057,13 @@ async function fetchWithPlainFetch(url: string, arg: GlobalFetchArgs): Promise<G
     try {
         const started = Date.now();
         const headers = { 'Content-Type': 'application/json', ...arg.headers };
-        const response = await fetch(new URL(url), { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
+        const response = await fetch(new URL(url), {
+            body: JSON.stringify(arg.body),
+            headers,
+            method: arg.method ?? "POST",
+            signal: arg.abortSignal,
+            ...(arg.omitCredentials ? { credentials: 'omit' as const } : {}),
+        });
         const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
         const ok = response.ok && response.status >= 200 && response.status < 300;
         addFetchLogInGlobalFetch(data, ok, url, arg, response.status, started);
@@ -2757,6 +2764,7 @@ export interface FetchNativeArgs {
      *  logCategory, so a caller that logs at a higher level (the model-preset
      *  path) can record the true route instead of guessing. */
     onLogRoute?: (route: RequestLogRoute) => void
+    omitCredentials?: boolean
 }
 
 export async function fetchNative(url: string, arg: FetchNativeArgs): Promise<Response> {
@@ -2902,6 +2910,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
                 headers: headers,
                 method: arg.method,
                 signal: requestSignal,
+                ...(arg.omitCredentials ? { credentials: 'omit' as const } : {}),
             })
             hooks?.onRoute?.('direct')
             return res

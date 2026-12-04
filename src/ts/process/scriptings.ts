@@ -401,22 +401,52 @@ export async function runScripted(code:string, arg:{
                         })
                     }
 
-                    if(!url.startsWith('https://')){
+                    let parsedUrl: URL
+                    try {
+                        parsedUrl = new URL(url)
+                    } catch {
+                        return JSON.stringify({
+                            status: 400,
+                            data: "Invalid URL"
+                        })
+                    }
+
+                    if(parsedUrl.protocol !== 'https:'){
                         return JSON.stringify({
                             status: 400,
                             data: "Only https requests are allowed"
                         })
                     }
 
+                    const hostname = parsedUrl.hostname.toLowerCase().replace(/\.+$/, '')
+                    const cleanHost = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+                    if(typeof location !== 'undefined' && parsedUrl.origin === location.origin){
+                        return JSON.stringify({
+                            status: 400,
+                            data: "request to " + url + ' is not allowed'
+                        })
+                    }
+                    if(
+                        cleanHost.startsWith('169.254.')
+                        || cleanHost.startsWith('fe80:')
+                        || cleanHost.startsWith('::ffff:169.254.')
+                        || cleanHost.startsWith('::ffff:a9fe:')
+                    ){
+                        return JSON.stringify({
+                            status: 400,
+                            data: "request to " + url + ' is not allowed'
+                        })
+                    }
+
                     const bannedURL = [
-                        "https://realm.risuai.net",
-                        "https://risuai.net",
-                        "https://risuai.xyz"
+                        "realm.risuai.net",
+                        "risuai.net",
+                        "risuai.xyz",
+                        "sionyw.com"
                     ]
 
-                    for(const burl of bannedURL){
-
-                        if(url.startsWith(burl)){
+                    for(const bhost of bannedURL){
+                        if(cleanHost === bhost || cleanHost.endsWith('.' + bhost)){
                             return JSON.stringify({
                                 status: 400,
                                 data: "request to " + url + ' is not allowed'
@@ -426,7 +456,8 @@ export async function runScripted(code:string, arg:{
 
                     //browser fetch
                     const d = await fetchNative(url, {
-                        method: "GET"
+                        method: "GET",
+                        omitCredentials: true
                     })
                     const text = await d.text()
                     return JSON.stringify({
@@ -741,8 +772,11 @@ export async function runScripted(code:string, arg:{
                 }
                 const db = getDatabase()
                 const selectedChar = get(selectedCharID)
-                const char =db.characters[selectedChar]
-                if(typeof data !== 'string'){
+                const char = db.characters[selectedChar]
+                if(!char){
+                    return
+                }
+                if(typeof desc !== 'string'){
                     throw('Invalid data type')
                 }
                 char.desc = desc

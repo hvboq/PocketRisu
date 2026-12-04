@@ -4,7 +4,7 @@ import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguo
 const clone = <T,>(value: T): T => structuredClone(value)
 const passChats = (chats: any[]) => chats
 const chr = (chaId: string, fields: Record<string, any> = {}) => ({ chaId, name: chaId.toUpperCase(), chats: [], ...fields })
-const toSave = (over: Partial<{ character: string[]; chat: [string, string][]; botPreset: boolean; modules: boolean }> = {}) => ({
+const toSave = (over: Partial<{ character: string[]; chat: [string, string][]; botPreset: boolean; modules: boolean; plugins: boolean }> = {}) => ({
     character: [], chat: [], root: false, botPreset: false, modules: false, plugins: false, pluginCustomStorage: false, ...over,
 })
 
@@ -218,5 +218,15 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
         const { mergedDb } = mergeServerDbWithTrackedLocalChanges(server, local, toSave() as any, clone, passChats)
         expect(mergedDb.nodeOnlyArchivedCharacters.map((s: any) => s.chaId)).toEqual(['p', 'q'])
         expect(server.nodeOnlyArchivedCharacters).toHaveLength(2)
+    })
+
+    test('tracked plugin changes come from local while untracked plugins keep server state', () => {
+        const server = { characters: [], plugins: [{ name: 'server-plugin' }] } as any
+        const local = { characters: [], plugins: [{ name: 'local-plugin' }] } as any
+        const keptServer = mergeServerDbWithTrackedLocalChanges(server, local, toSave() as any, clone, passChats)
+        expect(keptServer.mergedDb.plugins).toEqual([{ name: 'server-plugin' }])
+
+        const keptLocal = mergeServerDbWithTrackedLocalChanges(server, local, toSave({ plugins: true }) as any, clone, passChats)
+        expect(keptLocal.mergedDb.plugins).toEqual([{ name: 'local-plugin' }])
     })
 })

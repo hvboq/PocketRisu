@@ -675,20 +675,43 @@ const urlBlacklist = [
 ]
 
 const assertPluginUrlAllowed = (url: string) => {
-    if(typeof url !== 'string'){
+    if(typeof url !== 'string' || !url.trim()){
         throw new Error('Invalid URL');
     }
-    const hostnames: string[] = [];
-    for(const base of [undefined, location.href]){
-        try {
-            hostnames.push(new URL(url, base).hostname.toLowerCase().replace(/\.+$/, ''));
-        } catch {}
-    }
-    if(hostnames.length === 0){
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
         throw new Error('Invalid URL');
+    }
+    if(parsed.protocol !== 'http:' && parsed.protocol !== 'https:'){
+        throw new Error('Only HTTP and HTTPS URLs are allowed in plugins.');
+    }
+    if(typeof location !== 'undefined' && parsed.origin === location.origin){
+        throw new Error('Requests to the PocketRisu origin are blocked for security reasons.');
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    const cleanHost = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+    const effectivePort = (u: URL | Location) => u.port || (u.protocol === 'https:' ? '443' : '80');
+    const isLoopback = cleanHost === 'localhost'
+        || cleanHost.endsWith('.localhost')
+        || cleanHost.startsWith('127.')
+        || cleanHost === '0.0.0.0'
+        || cleanHost === '::1'
+        || cleanHost === '::';
+    if(typeof location !== 'undefined' && isLoopback && effectivePort(parsed) === effectivePort(location)){
+        throw new Error('Requests to the PocketRisu port on loopback are blocked for security reasons.');
+    }
+    if(
+        cleanHost.startsWith('169.254.')
+        || cleanHost.startsWith('fe80:')
+        || cleanHost.startsWith('::ffff:169.254.')
+        || cleanHost.startsWith('::ffff:a9fe:')
+    ){
+        throw new Error('Requests to link-local/metadata addresses are blocked for security reasons.');
     }
     for(const blocked of urlBlacklist){
-        if(hostnames.some((hostname) => hostname === blocked || hostname.endsWith('.' + blocked))){
+        if(hostname === blocked || hostname.endsWith('.' + blocked)){
             throw new Error(`Requests to ${blocked} are blocked for security reasons.`);
         }
     }
@@ -739,6 +762,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         ...(options ?? {}),
         ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
         logPlugin: plugin.name,
+        omitCredentials: true,
     })
     return {
 

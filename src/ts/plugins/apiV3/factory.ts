@@ -943,6 +943,7 @@ export class SandboxHost {
         window.addEventListener('message', this.messageHandlerRef);
 
 
+        const safeUserCode = userCode.replace(/<\/script/gi, '<\\/script');
         const html = `
       <!DOCTYPE html>
       <html>
@@ -962,7 +963,7 @@ export class SandboxHost {
                 ${GUEST_BRIDGE_SCRIPT}
                     
                 (async () => {
-                    ${userCode}
+                    ${safeUserCode}
                 })()
             })();
         </script>

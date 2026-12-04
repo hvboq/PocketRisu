@@ -49,16 +49,22 @@
 
         const keyToRemove = [
             'characters', 'loreBook', 'plugins', 'account', 'personas', 'username', 'userIcon', 'userNote',
-            'modules', 'enabledModules', 'botPresets', 'characterOrder', 'webUiUrl', 'characterOrder',
+            'modules', 'enabledModules', 'botPresets', 'characterOrder', 'webUiUrl',
             'hordeConfig', 'novelai', 'koboldURL', 'ooba', 'ainconfig', 'personaPrompt', 'promptTemplate',
-            'deeplOptions', 'google', 'customPromptTemplateToggle', 'globalChatVariables', 'comfyConfig',
-            'comfyUiUrl', 'translatorPrompt', 'translatorPresets', 'translatorPresetId', 'customModels', 'mcpURLs', 'authRefreshes'
+            'deeplOptions', 'deeplXOptions', 'google', 'customPromptTemplateToggle', 'globalChatVariables', 'comfyConfig',
+            'comfyUiUrl', 'translatorPrompt', 'translatorPresets', 'translatorPresetId', 'customModels', 'mcpURLs', 'authRefreshes',
+            'vertexAccessToken', 'vertexClientEmail', 'novellistAPI', 'wavespeedImage', 'falToken'
         ]
         for(const key in db) {
+            const lowerKey = key.toLowerCase()
             if(
                 keyToRemove.includes(key) ||
-                key.toLowerCase().includes('key') || key.toLowerCase().includes('proxy')
-                || key.toLowerCase().includes('hypa')
+                lowerKey.includes('key') || lowerKey.includes('proxy') ||
+                lowerKey.includes('hypa') || lowerKey.includes('accesstoken') ||
+                lowerKey.includes('refreshtoken') || lowerKey.includes('authtoken') ||
+                lowerKey.includes('apitoken') || lowerKey.includes('secret') ||
+                lowerKey.includes('password') || lowerKey.includes('credential') ||
+                lowerKey.includes('oauth')
             ) {
                 delete db[key]
             }

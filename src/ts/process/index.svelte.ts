@@ -1969,8 +1969,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             bias: {}
         },'emotion', abortSignal)
 
-        if(!abortSignal.aborted){
-            DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+        if(!abortSignal.aborted && rq.type === 'success' && typeof rq.result === 'string'){
+            const msgs = DBState.db.characters[selectedChar].chats[selectedChat].message
+            if(msgs.length > 0){
+                msgs[msgs.length - 1].data += rq.result
+            }
         }
     }
 
