@@ -1,5 +1,9 @@
 node_modules
 save
+backups
+.update-tmp
+*.log
+server/rust/target
 .git
 .github
 .claude

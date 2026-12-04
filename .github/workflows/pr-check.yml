@@ -46,6 +46,11 @@ jobs:
       - name: install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify server-deps sync
+        run: |
+          node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
+          diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+
       - name: Run svelte-check
         run: pnpm check
 
@@ -57,3 +62,22 @@ jobs:
 
       - name: Run compatibility tests
         run: pnpm test:compat
+
+  rust:
+    name: Linux / Rust
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run cargo test
+        run: cargo test --locked --manifest-path server/rust/Cargo.toml
+
+      - name: Run cargo clippy
+        run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --all-targets -- -D warnings

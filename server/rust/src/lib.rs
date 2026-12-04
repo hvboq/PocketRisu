@@ -1,10 +1,13 @@
+use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
+use axum::extract::Request;
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, any_service, get};
 use axum::Router;
 use tower_http::services::ServeDir;
 
@@ -40,11 +43,24 @@ impl Config {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::parse_args_os(args.into_iter().map(|s| OsString::from(s.as_ref())))
+    }
+
+    /// Parses OS-native CLI arguments without panicking on non-UTF-8 paths.
+    /// Returns `Ok(None)` when help was requested.
+    pub fn parse_args_os<I, S>(args: I) -> Result<Option<Self>, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
         let mut config = Self::default();
         let mut iter = args.into_iter();
 
         while let Some(raw) = iter.next() {
-            let arg = raw.as_ref();
+            let raw_os: OsString = raw.into();
+            let Some(arg) = raw_os.to_str() else {
+                return Err(format!("unknown argument: {}", raw_os.to_string_lossy()));
+            };
             if arg == "-h" || arg == "--help" {
                 return Ok(None);
             }
@@ -52,7 +68,11 @@ impl Config {
                 let value = iter
                     .next()
                     .ok_or_else(|| "missing value for --port".to_string())?;
-                config.port = parse_port(value.as_ref())?;
+                let value_os: OsString = value.into();
+                let value_str = value_os
+                    .to_str()
+                    .ok_or_else(|| format!("invalid --port value: {}", value_os.to_string_lossy()))?;
+                config.port = parse_port(value_str)?;
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--port=") {
@@ -63,7 +83,11 @@ impl Config {
                 let value = iter
                     .next()
                     .ok_or_else(|| "missing value for --dist".to_string())?;
-                config.dist = Some(parse_dist(value.as_ref())?);
+                let value_os: OsString = value.into();
+                if value_os.is_empty() {
+                    return Err("--dist value must not be empty".to_string());
+                }
+                config.dist = Some(PathBuf::from(value_os));
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--dist=") {
@@ -105,9 +129,48 @@ pub fn build_router(dist: Option<&Path>) -> Router {
         .route("/api/{*path}", any(api_not_found));
 
     match dist {
-        Some(dir) => router.fallback_service(ServeDir::new(dir)),
+        Some(dir) => router.fallback_service(
+            any_service(ServeDir::new(dir)).layer(middleware::from_fn(require_canonical_path)),
+        ),
         None => router,
     }
+}
+
+async fn require_canonical_path(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if is_canonical_path(path) {
+        next.run(request).await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+pub fn is_canonical_path(path: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let mut segments = path.split('/');
+    let first = segments.next().unwrap_or_default();
+    if ["api", "healthz"]
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    // Accept Vite's portable filenames only. Avoid normalization aliases
+    // before ServeDir interprets the path using host filesystem rules.
+    std::iter::once(first).chain(segments).all(|part| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b'+' | b'~')
+            })
+    })
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -178,5 +241,30 @@ mod tests {
         assert!(Config::parse_args(["--port", "70000"]).is_err());
         assert!(Config::parse_args(["--dist"]).is_err());
         assert!(Config::parse_args(["--dist="]).is_err());
+    }
+
+    #[test]
+    fn parses_os_args_and_canonical_paths() {
+        let cfg = Config::parse_args_os(["--port", "0", "--dist", "synthetic-dist"])
+            .expect("valid os args")
+            .expect("not help");
+        assert_eq!(cfg.port, 0);
+        assert_eq!(cfg.dist, Some(PathBuf::from("synthetic-dist")));
+        assert!(Config::parse_args_os(["--dist", ""]).is_err());
+
+        assert!(is_canonical_path("/"));
+        assert!(is_canonical_path("/assets/app.js"));
+        assert!(is_canonical_path("/assets/"));
+        assert!(!is_canonical_path("assets/app.js"));
+        assert!(!is_canonical_path("/api/leak.txt"));
+        assert!(!is_canonical_path("/API/leak.txt"));
+        assert!(!is_canonical_path("/healthz"));
+        assert!(!is_canonical_path("/HEALTHZ"));
+        assert!(!is_canonical_path("/%61pi/leak.txt"));
+        assert!(!is_canonical_path("//api/leak.txt"));
+        assert!(!is_canonical_path("/./api/leak.txt"));
+        assert!(!is_canonical_path("/assets//app.js"));
+        assert!(!is_canonical_path("/.hidden"));
+        assert!(!is_canonical_path("/assets/file."));
     }
 }
