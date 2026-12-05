@@ -67,6 +67,17 @@ async fn main() -> ExitCode {
 
     let app = build_router(Arc::clone(&state));
     let shutdown_state = Arc::clone(&state);
+    let wal_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Ok(db) = wal_state.db.lock() {
+                let _ = db.checkpoint_wal("TRUNCATE");
+            }
+        }
+    });
 
     if let Err(err) = axum::serve(
         listener,

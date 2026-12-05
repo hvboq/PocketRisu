@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -54,10 +54,13 @@ pub struct SionywTokenCache {
     pub expiry: i64,
 }
 
+pub const BACKUP_PATH_CONFIG_KEY: &str = "config/server-backup-path";
+
 pub struct AppState {
     pub cwd: PathBuf,
     pub save_dir: PathBuf,
-    pub backups_dir: PathBuf,
+    pub default_backups_dir: PathBuf,
+    pub backups_dir: Mutex<PathBuf>,
     pub inlay_dir: PathBuf,
     pub dist_dir: Option<PathBuf>,
     pub port: u16,
@@ -89,13 +92,22 @@ pub struct AppState {
 impl AppState {
     pub fn init(cwd: PathBuf, dist_dir: Option<PathBuf>, port: u16) -> Result<Arc<Self>, String> {
         let save_dir = cwd.join("save");
-        let backups_dir = cwd.join("backups");
+        let default_backups_dir = cwd.join("backups");
         let inlay_dir = save_dir.join("inlays");
         std::fs::create_dir_all(&save_dir)
             .map_err(|e| format!("create save dir: {e}"))?;
-        let _ = std::fs::create_dir_all(&backups_dir);
 
         let kv_db = KvDb::open_in(&save_dir)?;
+        let mut backups_dir = read_backups_dir_config(&kv_db, &default_backups_dir);
+        if !backups_dir.exists() {
+            if std::fs::create_dir_all(&backups_dir).is_err() {
+                backups_dir = default_backups_dir.clone();
+                let _ = std::fs::create_dir_all(&backups_dir);
+            }
+        }
+        write_backup_path_marker(&save_dir, &backups_dir);
+        sweep_stale_backup_tmp(&backups_dir);
+
         let asset_manifests = AssetManifestStore::init(kv_db.conn())?;
         let db_arc = Arc::new(Mutex::new(kv_db));
 
@@ -117,7 +129,8 @@ impl AppState {
         let state = Arc::new(Self {
             cwd,
             save_dir: save_dir.clone(),
-            backups_dir,
+            default_backups_dir,
+            backups_dir: Mutex::new(backups_dir),
             inlay_dir: inlay_dir.clone(),
             dist_dir,
             port,
@@ -154,6 +167,13 @@ impl AppState {
         Ok(state)
     }
 
+    pub fn current_backups_dir(&self) -> PathBuf {
+        self.backups_dir
+            .lock()
+            .expect("backups_dir lock")
+            .clone()
+    }
+
     pub fn is_account_import_blocking(&self) -> bool {
         self.account_import_blocking
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -168,5 +188,52 @@ impl AppState {
             let _ = db.checkpoint_wal("TRUNCATE");
         }
         self.model_jobs.checkpoint_and_close_info();
+    }
+}
+
+pub fn read_backups_dir_config(db: &KvDb, default_dir: &Path) -> PathBuf {
+    let Ok(Some(raw)) = db.kv_get(BACKUP_PATH_CONFIG_KEY) else {
+        return default_dir.to_path_buf();
+    };
+    let text = String::from_utf8_lossy(&raw).trim().to_string();
+    if text.is_empty() {
+        default_dir.to_path_buf()
+    } else {
+        PathBuf::from(text)
+    }
+}
+
+pub fn write_backup_path_marker(save_dir: &Path, abs_path: &Path) {
+    let marker = save_dir.join("__backup_path");
+    let _ = std::fs::write(marker, abs_path.to_string_lossy().as_bytes());
+}
+
+pub fn sweep_stale_backup_tmp(backups_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(backups_dir) else {
+        return;
+    };
+    let stale_dur = Duration::from_secs(60 * 60);
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if !name.starts_with("risu-backup-") || !name.ends_with(".bin.tmp") {
+            continue;
+        }
+        let middle = &name["risu-backup-".len()..name.len() - ".bin.tmp".len()];
+        if middle.is_empty() || !middle.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let full = entry.path();
+        if let Ok(meta) = std::fs::metadata(&full) {
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(age) = now.duration_since(mtime) {
+                    if age >= stale_dur && std::fs::remove_file(&full).is_ok() {
+                        println!("[Server Backup] Removed stale temp file: {name}");
+                    }
+                }
+            }
+        }
     }
 }

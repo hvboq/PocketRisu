@@ -1003,6 +1003,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "libc",
  "md-5",
  "percent-encoding",
  "rand 0.8.8",

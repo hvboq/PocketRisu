@@ -134,7 +134,7 @@ pub fn migrate_remote_blocks_if_needed(state: &AppState) -> Result<bool, String>
     Ok(ran)
 }
 
-fn assign_missing_chat_ids(db_obj: &mut Value) -> bool {
+pub fn assign_missing_chat_ids(db_obj: &mut Value) -> bool {
     let mut changed = false;
     let Some(chars) = db_obj.get_mut("characters").and_then(|v| v.as_array_mut()) else {
         return false;
@@ -259,11 +259,26 @@ fn normalize_orphan_folder_ids(db_obj: &mut Value) -> bool {
     changed
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeMigrationResult {
+    pub cold_storage_failed: usize,
+    pub plugin_storage_cold_failed: usize,
+}
+
 pub fn decode_database_with_persistent_chat_ids(
+    state: &AppState,
+    raw: Vec<u8>,
+    create_backup: bool,
+) -> Result<Value, String> {
+    let (db_obj, _) = decode_database_with_persistent_chat_ids_report(state, raw, create_backup)?;
+    Ok(db_obj)
+}
+
+pub fn decode_database_with_persistent_chat_ids_report(
     state: &AppState,
     mut raw: Vec<u8>,
     create_backup: bool,
-) -> Result<Value, String> {
+) -> Result<(Value, DecodeMigrationResult), String> {
     if migrate_remote_blocks_if_needed(state)? {
         let db = state.db.lock().expect("db lock");
         if let Some(fresh) = db.kv_get(DB_BLOB_KEY)? {
@@ -380,7 +395,10 @@ pub fn decode_database_with_persistent_chat_ids(
     if cold_failed > 0 {
         eprintln!("[ColdStorage] {cold_failed} character(s) failed restore: {cold_failed_names:?}");
     }
-    let _ = (cold_plugin_failed, leaked_plugin_failed);
+    let report = DecodeMigrationResult {
+        cold_storage_failed: cold_failed,
+        plugin_storage_cold_failed: cold_plugin_failed + leaked_plugin_failed,
+    };
 
     if needs_persist {
         let encoded = encode_risu_save_legacy(&db_obj, false)?;
@@ -413,11 +431,11 @@ pub fn decode_database_with_persistent_chat_ids(
         if let Some(err) = persist_err {
             eprintln!("[PluginStorage] Blob persist after split failed; serving from kv: {err}");
             record_persist_failure(state, &err, Some(encoded.len()), "decode:plugin-split");
-            return Ok(db_obj);
+            return Ok((db_obj, report));
         }
     }
 
-    Ok(db_obj)
+    Ok((db_obj, report))
 }
 
 pub fn chat_to_stub(chat: &Value) -> Value {

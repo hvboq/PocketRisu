@@ -236,6 +236,13 @@ pub async fn post_write(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         execute_post_write(&state_task, &file_path, &key, raw_bytes, if_match).await
     });
 
@@ -729,6 +736,13 @@ pub async fn get_remove(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if key.starts_with("assets/") || key.starts_with("remotes/") {
             return (
                 StatusCode::CONFLICT,
@@ -906,6 +920,13 @@ pub async fn post_patch(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         let queue_ms = started.elapsed().as_millis() as u64;
         execute_post_patch(
             &state_task,

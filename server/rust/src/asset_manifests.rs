@@ -439,6 +439,298 @@ impl AssetManifestStore {
             "cacheRawBytes": self.cache_bytes,
         }))
     }
+
+    pub fn list_migration_state(&self, conn: &Connection) -> Result<Vec<Value>, String> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT owner_kind, owner_id, manifest_id, source_hash, item_count, \
+                 status, error, updated_at \
+                 FROM asset_manifest_migration ORDER BY owner_kind, owner_id",
+            )
+            .map_err(|e| format!("prepare migration list: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(serde_json::json!({
+                    "owner_kind": r.get::<_, String>(0)?,
+                    "owner_id": r.get::<_, String>(1)?,
+                    "manifest_id": r.get::<_, Option<String>>(2)?,
+                    "source_hash": r.get::<_, Option<String>>(3)?,
+                    "item_count": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "error": r.get::<_, Option<String>>(6)?,
+                    "updated_at": r.get::<_, i64>(7)?,
+                }))
+            })
+            .map_err(|e| format!("query migration list: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect migration list: {e}"))
+    }
+
+    pub fn get_page(
+        &mut self,
+        conn: &Connection,
+        manifest_id: &str,
+        offset: Option<i64>,
+        limit: Option<i64>,
+        search: Option<&str>,
+    ) -> Result<Option<Value>, ManifestError> {
+        let Some(items) = self.load_items(conn, manifest_id)? else {
+            return Ok(None);
+        };
+        let safe_offset = offset.unwrap_or(0).max(0) as usize;
+        let raw_limit = limit.unwrap_or(100);
+        let nonzero_limit = if raw_limit == 0 { 100 } else { raw_limit };
+        let safe_limit = nonzero_limit.clamp(1, 500) as usize;
+        let query = search.unwrap_or("").to_lowercase();
+        let filtered: Vec<Vec<String>> = if query.is_empty() {
+            items
+        } else {
+            items
+                .into_iter()
+                .filter(|item| item[0].to_lowercase().contains(&query))
+                .collect()
+        };
+        let total = filtered.len();
+        let start = safe_offset.min(total);
+        let end = safe_offset.saturating_add(safe_limit).min(total);
+        Ok(Some(serde_json::json!({
+            "total": total,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "items": filtered[start..end],
+        })))
+    }
+
+    pub fn resolve_names(
+        &mut self,
+        conn: &Connection,
+        owners: &[Value],
+        names: &[String],
+        max_distance: Option<usize>,
+    ) -> Result<(Map<String, Value>, Vec<String>), ManifestError> {
+        let mut wanted: Vec<String> = Vec::new();
+        let mut wanted_set: HashSet<String> = HashSet::new();
+        for n in names {
+            let lower = n.to_lowercase();
+            if wanted_set.insert(lower.clone()) {
+                wanted.push(lower);
+            }
+        }
+        let mut resolved = Map::new();
+        if wanted_set.is_empty() {
+            return Ok((resolved, Vec::new()));
+        }
+
+        struct LoadedOwner {
+            items: Vec<Vec<String>>,
+            fuzzy: bool,
+        }
+        let mut loaded_owners: Vec<LoadedOwner> = Vec::new();
+
+        for owner in owners {
+            let Some(o_obj) = owner.as_object() else {
+                continue;
+            };
+            let manifest_id = o_obj
+                .get("manifestId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let kind = o_obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let owner_id = o_obj
+                .get("ownerId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+
+            let descriptor_id = if let Some(mid) = manifest_id {
+                Some(mid.to_string())
+            } else if let (Some(k), Some(oi)) = (kind, owner_id) {
+                self.get_live_descriptor(conn, k, oi)?.map(|d| d.id)
+            } else {
+                None
+            };
+            let Some(mut desc_id) = descriptor_id else {
+                continue;
+            };
+
+            let mut items = self.load_items(conn, &desc_id)?;
+            if items.is_none() {
+                if let (Some(k), Some(oi)) = (kind, owner_id) {
+                    if let Some(live) = self.get_live_descriptor(conn, k, oi)? {
+                        desc_id = live.id;
+                        items = self.load_items(conn, &desc_id)?;
+                    }
+                }
+            }
+            let Some(items) = items else {
+                continue;
+            };
+            let fuzzy_allowed = o_obj.get("fuzzy").and_then(|v| v.as_bool()) != Some(false);
+            for item in &items {
+                let key = item[0].to_lowercase();
+                if wanted_set.contains(&key) && !resolved.contains_key(&key) {
+                    resolved.insert(key, Value::String(item[1].clone()));
+                }
+            }
+            loaded_owners.push(LoadedOwner {
+                items,
+                fuzzy: fuzzy_allowed,
+            });
+            if resolved.len() >= wanted_set.len() {
+                break;
+            }
+        }
+
+        let distance_ceiling = max_distance.unwrap_or(DEFAULT_FUZZY_DISTANCE);
+        let mut fuzzy_out = Vec::new();
+        for name in wanted {
+            if resolved.contains_key(&name) {
+                continue;
+            }
+            let trimmed_name = trim_asset_name(&name);
+            let trimmed_utf16_len = trimmed_name.encode_utf16().count();
+            let mut best_distance = usize::MAX;
+            let mut best_path = String::new();
+            for loaded in &loaded_owners {
+                if !loaded.fuzzy {
+                    continue;
+                }
+                for item in &loaded.items {
+                    let candidate = trim_asset_name(&item[0].to_lowercase());
+                    let cand_utf16_len = candidate.encode_utf16().count();
+                    if cand_utf16_len.abs_diff(trimmed_utf16_len) > distance_ceiling {
+                        continue;
+                    }
+                    let distance = string_distance(&trimmed_name, &candidate);
+                    if distance < best_distance {
+                        best_distance = distance;
+                        best_path = item[1].clone();
+                    }
+                }
+            }
+            if !best_path.is_empty() && best_distance <= distance_ceiling {
+                resolved.insert(name.clone(), Value::String(best_path));
+                fuzzy_out.push(name);
+            }
+        }
+
+        Ok((resolved, fuzzy_out))
+    }
+
+    pub fn apply_operations(
+        &mut self,
+        db: &mut KvDb,
+        kind: &str,
+        owner_id: &str,
+        expected_manifest_id: Option<&str>,
+        operations: &[Value],
+    ) -> Result<ManifestDescriptor, ManifestError> {
+        assert_owner(kind, owner_id)?;
+        if operations.is_empty() || operations.len() > 1000 {
+            return Err(ManifestError::Validation(
+                "Asset manifest operations must contain 1-1000 entries".to_string(),
+            ));
+        }
+        let current = self
+            .get_live_descriptor(db.conn(), kind, owner_id)?
+            .ok_or_else(|| {
+                ManifestError::Validation(format!(
+                    "Asset manifest owner not found: {kind}/{owner_id}"
+                ))
+            })?;
+        if let Some(exp) = expected_manifest_id.filter(|s| !s.is_empty()) {
+            if exp != current.id {
+                return Err(ManifestError::Conflict {
+                    message: "Asset manifest revision conflict".to_string(),
+                    current,
+                });
+            }
+        }
+        let mut next = self
+            .load_items(db.conn(), &current.id)?
+            .ok_or_else(|| {
+                ManifestError::Validation(format!("Asset manifest missing: {}", current.id))
+            })?;
+
+        for operation in operations {
+            let op_type = operation.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if op_type == "append" {
+                let item_val = operation
+                    .get("item")
+                    .ok_or_else(|| ManifestError::Validation("Invalid asset tuple at index 0".to_string()))?;
+                let item = parse_single_json_item(item_val)?;
+                next.push(item);
+                continue;
+            }
+
+            let raw_idx = operation.get("index");
+            let idx_i64 = parse_js_trunc_index(raw_idx).ok_or_else(|| {
+                ManifestError::Validation(format!(
+                    "Invalid asset manifest operation index: {}",
+                    raw_idx.map(|v| v.to_string()).unwrap_or_else(|| "undefined".to_string())
+                ))
+            })?;
+            let max_allowed = next.len() + usize::from(op_type == "insert");
+            if idx_i64 < 0 || (idx_i64 as usize) >= max_allowed {
+                return Err(ManifestError::Validation(format!(
+                    "Invalid asset manifest operation index: {idx_i64}"
+                )));
+            }
+            let index = idx_i64 as usize;
+
+            match op_type {
+                "insert" => {
+                    let item_val = operation.get("item").ok_or_else(|| {
+                        ManifestError::Validation("Invalid asset tuple at index 0".to_string())
+                    })?;
+                    let item = parse_single_json_item(item_val)?;
+                    next.insert(index, item);
+                }
+                "remove" => {
+                    if index >= next.len() {
+                        return Err(ManifestError::Validation(format!(
+                            "Invalid remove index: {index}"
+                        )));
+                    }
+                    next.remove(index);
+                }
+                "rename" => {
+                    let Some(new_name) = operation.get("name").and_then(|v| v.as_str()) else {
+                        return Err(ManifestError::Validation(format!(
+                            "Invalid rename operation at index: {index}"
+                        )));
+                    };
+                    if index >= next.len() {
+                        return Err(ManifestError::Validation(format!(
+                            "Invalid rename operation at index: {index}"
+                        )));
+                    }
+                    next[index][0] = new_name.to_string();
+                }
+                "replace" => {
+                    if index >= next.len() {
+                        return Err(ManifestError::Validation(format!(
+                            "Invalid replace index: {index}"
+                        )));
+                    }
+                    let item_val = operation.get("item").ok_or_else(|| {
+                        ManifestError::Validation("Invalid asset tuple at index 0".to_string())
+                    })?;
+                    let item = parse_single_json_item(item_val)?;
+                    next[index] = item;
+                }
+                other => {
+                    return Err(ManifestError::Validation(format!(
+                        "Unsupported asset manifest operation: {other}"
+                    )));
+                }
+            }
+        }
+
+        self.put_manifest(db, kind, owner_id, &next, true)
+    }
 }
 
 pub struct VerifiedManifest {
@@ -508,6 +800,45 @@ fn assert_items(items: &[Vec<String>]) -> Result<(), ManifestError> {
         }
     }
     Ok(())
+}
+
+fn parse_js_trunc_index(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i)
+            } else {
+                let f = n.as_f64()?;
+                if f.is_finite() {
+                    Some(f.trunc() as i64)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(0)
+            } else if let Ok(f) = trimmed.parse::<f64>() {
+                if f.is_finite() {
+                    Some(f.trunc() as i64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
+fn parse_single_json_item(entry: &Value) -> Result<Vec<String>, ManifestError> {
+    let parsed = parse_json_items(&Value::Array(vec![entry.clone()]))?;
+    Ok(parsed.into_iter().next().unwrap_or_default())
 }
 
 fn parse_json_items(val: &Value) -> Result<Vec<Vec<String>>, ManifestError> {
@@ -1128,6 +1459,160 @@ pub fn find_asset_manifest_loss_owners(
     losses
 }
 
+pub fn asset_manifest_summary(db_obj: &Value) -> Value {
+    let mut descriptors = Vec::new();
+    let mut items_total: u64 = 0;
+
+    if let Some(modules) = db_obj.get("modules").and_then(|v| v.as_array()) {
+        for m in modules {
+            if let Some(d) = m.get("assetManifest").filter(|v| v.is_object()) {
+                items_total += d.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                descriptors.push(d.clone());
+            }
+        }
+    }
+    if let Some(characters) = db_obj.get("characters").and_then(|v| v.as_array()) {
+        for c in characters {
+            if let Some(d) = c.get("additionalAssetManifest").filter(|v| v.is_object()) {
+                items_total += d.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                descriptors.push(d.clone());
+            }
+        }
+    }
+    if let Some(personas) = db_obj.get("personas").and_then(|v| v.as_array()) {
+        for p in personas {
+            if let Some(d) = p
+                .get("embeddedModule")
+                .and_then(|e| e.get("assetManifest"))
+                .filter(|v| v.is_object())
+            {
+                items_total += d.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                descriptors.push(d.clone());
+            }
+        }
+    }
+
+    serde_json::json!({
+        "manifests": descriptors.len(),
+        "items": items_total,
+        "descriptors": descriptors,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestOwnerLocation {
+    pub collection_key: &'static str,
+    pub index: usize,
+    pub descriptor_key: &'static str,
+    pub nested: bool,
+}
+
+pub fn locate_asset_manifest_owner(
+    database: &Value,
+    kind: &str,
+    owner_id: &str,
+) -> Option<ManifestOwnerLocation> {
+    match kind {
+        "module" => {
+            let list = database.get("modules").and_then(|v| v.as_array())?;
+            let index = list.iter().enumerate().position(|(i, owner)| {
+                let id = owner
+                    .get("assetManifest")
+                    .and_then(|m| m.get("ownerId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| module_owner_id(owner, i));
+                id == owner_id
+            })?;
+            Some(ManifestOwnerLocation {
+                collection_key: "modules",
+                index,
+                descriptor_key: "assetManifest",
+                nested: false,
+            })
+        }
+        "character" => {
+            let list = database.get("characters").and_then(|v| v.as_array())?;
+            let index = list.iter().enumerate().position(|(i, owner)| {
+                let id = owner
+                    .get("additionalAssetManifest")
+                    .and_then(|m| m.get("ownerId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| character_owner_id(owner, i));
+                id == owner_id
+            })?;
+            Some(ManifestOwnerLocation {
+                collection_key: "characters",
+                index,
+                descriptor_key: "additionalAssetManifest",
+                nested: false,
+            })
+        }
+        "persona-module" => {
+            let list = database.get("personas").and_then(|v| v.as_array())?;
+            let index = list.iter().enumerate().position(|(i, owner)| {
+                let id = owner
+                    .get("embeddedModule")
+                    .and_then(|e| e.get("assetManifest"))
+                    .and_then(|m| m.get("ownerId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| persona_owner_id(owner, i));
+                id == owner_id
+            })?;
+            Some(ManifestOwnerLocation {
+                collection_key: "personas",
+                index,
+                descriptor_key: "assetManifest",
+                nested: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn replace_cached_asset_manifest_descriptor(
+    database: &Value,
+    kind: &str,
+    owner_id: &str,
+    descriptor: &Value,
+) -> Result<(Value, &'static str), ManifestError> {
+    let location = locate_asset_manifest_owner(database, kind, owner_id).ok_or_else(|| {
+        ManifestError::Validation(format!(
+            "Asset manifest owner not found in database cache: {kind}/{owner_id}"
+        ))
+    })?;
+    let mut next_db = database.as_object().cloned().unwrap_or_default();
+    let mut next_list = database
+        .get(location.collection_key)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut next_owner = next_list[location.index]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+
+    if location.nested {
+        let mut next_emb = next_owner
+            .get("embeddedModule")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        next_emb.insert(location.descriptor_key.to_string(), descriptor.clone());
+        next_owner.insert("embeddedModule".to_string(), Value::Object(next_emb));
+    } else {
+        next_owner.insert(location.descriptor_key.to_string(), descriptor.clone());
+    }
+    next_list[location.index] = Value::Object(next_owner);
+    next_db.insert(location.collection_key.to_string(), Value::Array(next_list));
+    Ok((Value::Object(next_db), location.collection_key))
+}
+
 pub fn trim_asset_name(mut s: &str) -> String {
     for ext in TRIMMED_EXTENSIONS {
         let suffix = format!(".{ext}");
@@ -1135,13 +1620,36 @@ pub fn trim_asset_name(mut s: &str) -> String {
             s = &s[..s.len() - suffix.len()];
         }
     }
+    // Mirrors JS regex /[_ -.]/g where ` -.` is an ASCII character range (' '..='.').
     s.trim()
         .chars()
-        .filter(|c| !matches!(c, '_' | '-' | '.' | ' '))
+        .filter(|c| *c != '_' && !(' '..='.').contains(c))
         .collect()
 }
 
-pub fn _unused_keep_warning_away() -> (&'static [&'static str], usize, usize) {
-    let _ = Map::new();
-    (TRIMMED_EXTENSIONS, DEFAULT_CACHE_BYTES, DEFAULT_FUZZY_DISTANCE)
+pub fn string_distance(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let a_u16: Vec<u16> = a.encode_utf16().collect();
+    let b_u16: Vec<u16> = b.encode_utf16().collect();
+    if a_u16.is_empty() {
+        return b_u16.len();
+    }
+    if b_u16.is_empty() {
+        return a_u16.len();
+    }
+    let mut previous: Vec<usize> = (0..=b_u16.len()).collect();
+    for (i, &ac) in a_u16.iter().enumerate() {
+        let mut current = Vec::with_capacity(b_u16.len() + 1);
+        current.push(i + 1);
+        for (j, &bc) in b_u16.iter().enumerate() {
+            let c = (current[j] + 1)
+                .min(previous[j + 1] + 1)
+                .min(previous[j] + usize::from(ac != bc));
+            current.push(c);
+        }
+        previous = current;
+    }
+    previous[b_u16.len()]
 }

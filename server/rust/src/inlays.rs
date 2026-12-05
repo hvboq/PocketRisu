@@ -404,12 +404,22 @@ pub fn delete_inlay_file(inlay_dir: &Path, id: &str) {
     }
 }
 
-pub fn list_inlay_file_ids(inlay_dir: &Path) -> Vec<String> {
+#[derive(Debug, Clone)]
+pub struct InlayFileEntry {
+    pub id: String,
+    pub ext: String,
+    pub file_path: PathBuf,
+    pub size: u64,
+    pub sidecar_path: Option<PathBuf>,
+    pub sidecar_size: u64,
+}
+
+pub fn list_inlay_files(inlay_dir: &Path) -> Vec<InlayFileEntry> {
     let _ = fs::create_dir_all(inlay_dir);
     let Ok(entries) = fs::read_dir(inlay_dir) else {
         return Vec::new();
     };
-    let mut ids = Vec::new();
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
@@ -421,15 +431,46 @@ pub fn list_inlay_file_ids(inlay_dir: &Path) -> Vec<String> {
         if name_str == ".migrated_to_fs" || name_str.ends_with(".meta.json") {
             continue;
         }
-        let id = match name_str.rfind('.') {
-            Some(idx) => &name_str[..idx],
-            None => name_str,
+        let (id, raw_ext) = match name_str.rfind('.') {
+            Some(idx) => (&name_str[..idx], Some(&name_str[idx + 1..])),
+            None => (name_str, None),
         };
-        if is_safe_inlay_id(id) {
-            ids.push(id.to_string());
+        if !is_safe_inlay_id(id) {
+            continue;
         }
+        let ext = normalize_inlay_ext(raw_ext);
+        let file_path = entry.path();
+        let size = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let (sidecar_path, sidecar_size) = match get_inlay_sidecar_path(inlay_dir, id) {
+            Ok(sp) => match fs::metadata(&sp) {
+                Ok(m) if m.is_file() => (Some(sp), m.len()),
+                _ => (None, 0),
+            },
+            Err(_) => (None, 0),
+        };
+        out.push(InlayFileEntry {
+            id: id.to_string(),
+            ext,
+            file_path,
+            size,
+            sidecar_path,
+            sidecar_size,
+        });
     }
-    ids
+    out
+}
+
+pub fn sum_inlay_fs_bytes(inlay_dir: &Path) -> u64 {
+    list_inlay_files(inlay_dir)
+        .into_iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size).saturating_add(e.sidecar_size))
+}
+
+pub fn list_inlay_file_ids(inlay_dir: &Path) -> Vec<String> {
+    list_inlay_files(inlay_dir)
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
 }
 
 fn read_inlay_legacy_info(db: &KvDb, id: &str) -> Option<InlaySidecar> {

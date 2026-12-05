@@ -137,6 +137,35 @@ pub fn trim_snapshots_to_limits(
     Ok((entries.len() - deleted_count, deleted_count))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapshotUsage {
+    pub count: usize,
+    pub bytes: usize,
+    pub logical_bytes: usize,
+}
+
+pub fn snapshot_usage(db: &KvDb) -> Result<SnapshotUsage, String> {
+    let keys = list_snapshot_keys(db)?;
+    let p_sizes = plugin_storage::snapshot_sizer(db)?;
+    let mut bytes = 0usize;
+    let mut logical_bytes = 0usize;
+    for k in &keys {
+        let id = snapshot_plugin_id(k)?;
+        let plugin = plugin_storage::snapshot_usage_for(db, &p_sizes, &id)?;
+        bytes = bytes
+            .saturating_add(db.snapshot_footprint(k)?)
+            .saturating_add(plugin.bytes);
+        logical_bytes = logical_bytes
+            .saturating_add(db.kv_size(k)?.unwrap_or(0))
+            .saturating_add(plugin.logical_bytes);
+    }
+    Ok(SnapshotUsage {
+        count: keys.len(),
+        bytes,
+        logical_bytes,
+    })
+}
+
 pub fn create_backup_and_rotate(
     db: &mut KvDb,
     force: bool,

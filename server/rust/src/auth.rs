@@ -205,6 +205,16 @@ pub fn check_session_cookie_only(state: &AppState, headers: &HeaderMap) -> bool 
     sessions.is_valid(&tok)
 }
 
+pub fn check_backup_download_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if check_session_cookie_only(state, headers) {
+        return Ok(());
+    }
+    check_auth(state, headers)
+}
+
 pub async fn session_auth_middleware(
     State(state): State<std::sync::Arc<AppState>>,
     request: Request,

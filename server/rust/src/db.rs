@@ -14,6 +14,20 @@ pub struct KvEntrySize {
     pub size: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct SqliteStats {
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub reclaimable: i64,
+    pub journal_mode: String,
+    pub auto_vacuum: i64,
+    pub chunk_count: i64,
+    pub chunk_bytes: i64,
+    pub kv_rows: i64,
+    pub kv_total_bytes: i64,
+}
+
 pub struct KvDb {
     conn: Connection,
     chunk_threshold: usize,
@@ -377,6 +391,72 @@ impl KvDb {
         let _ = self.conn.execute_batch(
             "DELETE FROM characters; DELETE FROM chats; DELETE FROM settings; DELETE FROM presets; DELETE FROM modules;",
         );
+    }
+
+    pub fn sqlite_stats(&self) -> Result<SqliteStats, String> {
+        let page_size: i64 = self
+            .conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .map_err(|e| format!("pragma page_size: {e}"))?;
+        let page_count: i64 = self
+            .conn
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .map_err(|e| format!("pragma page_count: {e}"))?;
+        let freelist_count: i64 = self
+            .conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .map_err(|e| format!("pragma freelist_count: {e}"))?;
+        let journal_mode: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .map_err(|e| format!("pragma journal_mode: {e}"))?;
+        let auto_vacuum: i64 = self
+            .conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .map_err(|e| format!("pragma auto_vacuum: {e}"))?;
+        let (chunk_count, chunk_bytes): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM chunks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("query chunk stats: {e}"))?;
+        let kv_rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+            .map_err(|e| format!("query kv rows: {e}"))?;
+        let kv_total_bytes: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(SUM(LENGTH(value)), 0) FROM kv", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| format!("query kv total bytes: {e}"))?;
+
+        Ok(SqliteStats {
+            page_size,
+            page_count,
+            freelist_count,
+            reclaimable: freelist_count.saturating_mul(page_size),
+            journal_mode,
+            auto_vacuum,
+            chunk_count,
+            chunk_bytes,
+            kv_rows,
+            kv_total_bytes,
+        })
+    }
+
+    pub fn vacuum_with_file_temp_store(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA temp_store = FILE;")
+            .map_err(|e| format!("pragma temp_store=FILE: {e}"))?;
+        let res = self
+            .conn
+            .execute_batch("VACUUM;")
+            .map_err(|e| format!("VACUUM failed: {e}"));
+        let _ = self.conn.execute_batch("PRAGMA temp_store = MEMORY;");
+        res
     }
 }
 

@@ -7,26 +7,51 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, any_service, get, post};
+use axum::routing::{any, any_service, delete, get, post};
 use axum::Router;
 use tower_http::compression::predicate::Predicate;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 
+use crate::archive_routes::{
+    delete_character_archive, get_characters_archived_inline, get_inlays_references,
+    post_archive_purge_orphans, post_character_activate, post_character_archive,
+    post_character_archive_batch,
+};
 use crate::auth::{
     get_session_lock_status, get_test_auth, post_crypto, post_login, post_session,
     post_session_claim, post_set_password, post_token_refresh, session_auth_middleware,
 };
+use crate::backup::{
+    delete_backup_server_file, get_backup_boot_reminder, get_backup_export,
+    get_backup_export_settings_estimate, get_backup_server_download, get_backup_server_list,
+    get_backup_server_path, post_backup_import, post_backup_import_prepare,
+    post_backup_server_restore, post_backup_server_save, put_backup_boot_reminder,
+    put_backup_server_path,
+};
 use crate::chat_routes::{get_chat_content, post_chat_content};
 use crate::config::is_canonical_path;
 use crate::http_utils::enforce_body_limit_middleware;
+use crate::manifest_routes::{
+    get_asset_manifest_owner, get_asset_manifest_page, get_asset_manifests_stats,
+    patch_asset_manifest_owner, post_asset_manifests_resolve, post_assets_bulk_read,
+    post_assets_bulk_write,
+};
 use crate::model_jobs::{
     delete_model_job, delete_pending_send, get_model_job_by_id, get_model_job_stream,
     get_model_jobs, get_pending_sends, post_claim_pending_send, post_model_job_claim,
     post_model_jobs, post_pending_sends,
 };
 use crate::proxy::{hub_proxy_handler, reverse_proxy_handler};
+use crate::snapshot_routes::{
+    delete_snapshots, get_snapshots, get_snapshots_limits, post_snapshots_restore,
+    put_snapshots_limits,
+};
 use crate::state::AppState;
+use crate::stats_routes::{
+    get_db_stats, get_db_stats_characters, get_db_stats_modules, post_assets_auto_sweep,
+    post_assets_purge_orphans, post_db_optimize, post_db_wal_checkpoint,
+};
 use crate::storage_routes::{
     get_asset_by_hex_key, get_list, get_plugin_storage_all, get_plugin_storage_index, get_read,
     get_remove, post_db_flush, post_patch, post_write,
@@ -39,10 +64,16 @@ const NOT_FOUND_BODY: &str = "{\"error\":\"not found\"}\n";
 pub struct CompressNdjson;
 
 #[derive(Clone, Copy)]
+pub struct SkipCompression;
+
+#[derive(Clone, Copy)]
 struct PocketRisuCompressPredicate;
 
 impl Predicate for PocketRisuCompressPredicate {
     fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool {
+        if response.extensions().get::<SkipCompression>().is_some() {
+            return false;
+        }
         let ct = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -115,6 +146,65 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/chat-content/{chaId}/{chatIndex}",
             get(get_chat_content).post(post_chat_content),
         )
+        // Asset manifests & bulk assets (7 routes)
+        .route("/api/asset-manifests/stats", get(get_asset_manifests_stats))
+        .route("/api/asset-manifests/resolve", post(post_asset_manifests_resolve))
+        .route(
+            "/api/asset-manifests/owner/{kind}/{ownerId}",
+            get(get_asset_manifest_owner).patch(patch_asset_manifest_owner),
+        )
+        .route("/api/asset-manifests/{manifestId}", get(get_asset_manifest_page))
+        .route("/api/assets/bulk-read", post(post_assets_bulk_read))
+        .route("/api/assets/bulk-write", post(post_assets_bulk_write))
+        // Character archive & inlay references (7 routes)
+        .route("/api/characters/archive-batch", post(post_character_archive_batch))
+        .route("/api/characters/archived/inline", get(get_characters_archived_inline))
+        .route(
+            "/api/characters/{chaId}/archive",
+            post(post_character_archive).delete(delete_character_archive),
+        )
+        .route("/api/characters/{chaId}/activate", post(post_character_activate))
+        .route("/api/db/archive/purge-orphans", post(post_archive_purge_orphans))
+        .route("/api/inlays/references", get(get_inlays_references))
+        // Backups (13 routes)
+        .route(
+            "/api/backup/export/settings-estimate",
+            get(get_backup_export_settings_estimate),
+        )
+        .route("/api/backup/export", get(get_backup_export))
+        .route("/api/backup/import/prepare", post(post_backup_import_prepare))
+        .route("/api/backup/import", post(post_backup_import))
+        .route("/api/backup/server/save", post(post_backup_server_save))
+        .route("/api/backup/server/list", get(get_backup_server_list))
+        .route("/api/backup/server/restore", post(post_backup_server_restore))
+        .route("/api/backup/server/download/{filename}", get(get_backup_server_download))
+        .route(
+            "/api/backup/server/path",
+            get(get_backup_server_path).put(put_backup_server_path),
+        )
+        .route("/api/backup/server/{filename}", delete(delete_backup_server_file))
+        .route(
+            "/api/backup/boot-reminder",
+            get(get_backup_boot_reminder).put(put_backup_boot_reminder),
+        )
+        // Snapshots (5 routes)
+        .route(
+            "/api/db/snapshots/limits",
+            get(get_snapshots_limits).put(put_snapshots_limits),
+        )
+        .route(
+            "/api/db/snapshots",
+            get(get_snapshots).delete(delete_snapshots),
+        )
+        .route("/api/db/snapshots/restore", post(post_snapshots_restore))
+        // DB Stats, Purge, Auto-Sweep, Optimize & WAL Checkpoint (7 routes)
+        .route("/api/db/stats", get(get_db_stats))
+        .route("/api/db/stats/characters", get(get_db_stats_characters))
+        .route("/api/db/stats/modules", get(get_db_stats_modules))
+        .route("/api/db/assets/purge-orphans", post(post_assets_purge_orphans))
+        .route("/api/db/assets/auto-sweep", post(post_assets_auto_sweep))
+        .route("/api/db/optimize", post(post_db_optimize))
+        .route("/api/db/wal-checkpoint", post(post_db_wal_checkpoint))
         // Model jobs & pending sends (10 routes)
         .route("/api/model-jobs", post(post_model_jobs).get(get_model_jobs))
         .route(

@@ -74,6 +74,9 @@ where
 }
 
 pub async fn enforce_body_limit_middleware(request: Request, next: Next) -> Response {
+    if request.uri().path() == "/api/backup/import" {
+        return next.run(request).await;
+    }
     let limit = body_limit_for_request(request.uri().path(), request.headers());
     if let Some(len) = request
         .headers()
