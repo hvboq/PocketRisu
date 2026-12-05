@@ -7,7 +7,10 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::Bytes;
+use futures_util::stream;
 use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
 
 use crate::archive_guards::{
     find_archive_conflicts, find_unmerged_archived_chats, restore_archived_chats_for_disk,
@@ -28,11 +31,12 @@ use crate::http_utils::{
     RAW_BINARY_LIMIT_BYTES,
 };
 use crate::inlays::{
-    decode_data_uri, delete_inlay_file, get_inlay_sidecar_path, get_inlay_thumb_path,
-    inlay_source_version, list_inlay_file_ids, normalize_inlay_ext, read_inlay_asset_payload,
-    read_inlay_file, read_inlay_info_payload, read_inlay_sidecar, resolve_asset_payload,
-    resolve_inlay_file_path, safe_asset_mime, write_inlay_file, write_inlay_sidecar,
-    ALLOWED_ASSET_KEY_PREFIXES, THUMB_IMAGE_EXTS,
+    decode_data_uri, delete_inlay_file, encode_image_webp, get_inlay_sidecar_path,
+    get_or_build_inlay_thumbnail, inlay_source_version, list_inlay_file_ids, list_inlay_files,
+    normalize_inlay_ext, read_inlay_asset_payload, read_inlay_file, read_inlay_info_payload,
+    read_inlay_sidecar, resolve_asset_payload, resolve_inlay_file_path, safe_asset_mime,
+    write_inlay_file, write_inlay_sidecar, ALLOWED_ASSET_KEY_PREFIXES, COMPRESS_IMAGE_EXTS,
+    THUMB_IMAGE_EXTS,
 };
 use crate::patch::{
     apply_patch, find_chat_internal_field_ops, find_stub_flag_loss_chats,
@@ -1464,11 +1468,15 @@ pub async fn get_asset_by_hex_key(
             )
                 .into_response();
         }
-        // Phase 3 adds pure-Rust WebP thumbnail synthesis; serve pre-cached thumbnail if present.
-        if let Ok(thumb_path) =
-            get_inlay_thumb_path(&state.inlay_dir, id, &inlay_source_version(&meta))
+        match get_or_build_inlay_thumbnail(
+            &state,
+            id,
+            file_path,
+            inlay_source_version(&meta),
+        )
+        .await
         {
-            if let Ok(thumb_bytes) = fs::read(&thumb_path) {
+            Ok(thumb_bytes) => {
                 let mut rh = HeaderMap::new();
                 rh.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
                 rh.insert(
@@ -1488,13 +1496,11 @@ pub async fn get_asset_by_hex_key(
                 }
                 return (StatusCode::OK, rh, Body::from(thumb_bytes)).into_response();
             }
+            Err(e) => {
+                eprintln!("[Thumb] Failed to generate thumbnail for {id}: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
-        return (
-            StatusCode::NOT_FOUND,
-            [(header::CACHE_CONTROL, "no-store")],
-            Body::empty(),
-        )
-            .into_response();
     }
 
     let (updated_at, data_opt) = {
@@ -1626,5 +1632,177 @@ pub async fn get_plugin_storage_all(
     )
         .into_response();
     resp.extensions_mut().insert(crate::router::CompressNdjson);
+    resp
+}
+
+struct InlayCompressFlagGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for InlayCompressFlagGuard {
+    fn drop(&mut self) {
+        self.state
+            .cache
+            .lock()
+            .expect("cache lock")
+            .inlay_compress_in_progress = false;
+    }
+}
+
+pub async fn post_inlays_compress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let write_guard = match check_active_session(&state, &headers, true, false) {
+        Ok(g) => g,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+
+    {
+        let mut cache = state.cache.lock().expect("cache lock");
+        if cache.inlay_compress_in_progress || cache.import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Inlay compression or import is already in progress" })),
+            )
+                .into_response();
+        }
+        cache.inlay_compress_in_progress = true;
+    }
+    let compress_guard = InlayCompressFlagGuard {
+        state: Arc::clone(&state),
+    };
+
+    let raw_bytes = match read_body_bytes(&headers, body, JSON_TEXT_LIMIT_BYTES).await {
+        Ok(b) => b,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+    let quality = if raw_bytes.is_empty() {
+        85u8
+    } else {
+        serde_json::from_slice::<Value>(&raw_bytes)
+            .ok()
+            .and_then(|v| v.get("quality").and_then(|q| q.as_f64()))
+            .filter(|q| q.is_finite())
+            .map(|q| q.round().clamp(1.0, 100.0) as u8)
+            .unwrap_or(85)
+    };
+    let _ = quality;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let state_task = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _wg = write_guard;
+        let _cg = compress_guard;
+        let files = list_inlay_files(&state_task.inlay_dir);
+        let mut image_files = Vec::new();
+        for entry in files {
+            if !COMPRESS_IMAGE_EXTS.contains(&entry.ext.as_str()) {
+                continue;
+            }
+            if let Some(sc) = read_inlay_sidecar(&state_task.inlay_dir, &entry.id) {
+                if sc.kind != "image" {
+                    continue;
+                }
+            }
+            image_files.push(entry);
+        }
+
+        let total = image_files.len();
+        let mut compressed = 0usize;
+        let mut skipped = 0usize;
+        let mut total_saved = 0usize;
+
+        for (i, entry) in image_files.into_iter().enumerate() {
+            if tx.is_closed() {
+                break;
+            }
+            match fs::read(&entry.file_path) {
+                Ok(original) => {
+                    let orig_len = original.len();
+                    let webp_res = tokio::task::spawn_blocking(move || encode_image_webp(&original))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    match webp_res {
+                        Ok(webp_buf) if webp_buf.len() < orig_len => {
+                            let existing_sc = read_inlay_sidecar(&state_task.inlay_dir, &entry.id);
+                            let mut info_obj = existing_sc
+                                .and_then(|sc| serde_json::to_value(sc).ok())
+                                .and_then(|v| v.as_object().cloned())
+                                .unwrap_or_default();
+                            info_obj.insert("ext".to_string(), Value::String("webp".to_string()));
+                            if let Err(e) = write_inlay_file(
+                                &state_task.inlay_dir,
+                                &entry.id,
+                                "webp",
+                                &webp_buf,
+                                Some(&Value::Object(info_obj)),
+                            ) {
+                                eprintln!("[Inlays] Compress write failed {}: {e}", entry.id);
+                                skipped += 1;
+                            } else {
+                                let _ = state_task
+                                    .db
+                                    .lock()
+                                    .expect("db lock")
+                                    .kv_del(&format!("inlay_thumb/{}", entry.id));
+                                total_saved += orig_len - webp_buf.len();
+                                compressed += 1;
+                            }
+                        }
+                        Ok(_) => {
+                            skipped += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[Inlays] Compress skipped {}: {e}", entry.id);
+                            skipped += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[Inlays] Compress read skipped {}: {e}", entry.id);
+                    skipped += 1;
+                }
+            }
+
+            let evt = json!({
+                "type": "progress",
+                "current": i + 1,
+                "total": total,
+                "compressed": compressed,
+                "skipped": skipped,
+                "totalSaved": total_saved,
+            });
+            let _ = tx.send(Ok(Bytes::from(format!("data: {evt}\n\n")))).await;
+        }
+
+        if !tx.is_closed() {
+            let done = json!({
+                "type": "done",
+                "total": total,
+                "compressed": compressed,
+                "skipped": skipped,
+                "totalSaved": total_saved,
+            });
+            let _ = tx.send(Ok(Bytes::from(format!("data: {done}\n\n")))).await;
+        }
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        Body::from_stream(body_stream),
+    )
+        .into_response();
+    resp.extensions_mut().insert(crate::router::SkipCompression);
     resp
 }

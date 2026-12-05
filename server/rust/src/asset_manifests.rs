@@ -181,6 +181,12 @@ impl AssetManifestStore {
         }
     }
 
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.lru_order.clear();
+        self.cache_bytes = 0;
+    }
+
     pub fn load_items(
         &mut self,
         conn: &Connection,

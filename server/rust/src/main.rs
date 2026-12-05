@@ -78,6 +78,17 @@ async fn main() -> ExitCode {
             }
         }
     });
+    let ps_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(
+            pocketrisu_server::proxy_stream::PROXY_STREAM_GC_INTERVAL_MS,
+        ));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            ps_state.proxy_streams.gc_tick();
+        }
+    });
 
     if let Err(err) = axum::serve(
         listener,

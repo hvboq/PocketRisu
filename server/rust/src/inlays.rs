@@ -1,18 +1,25 @@
 use std::fs::{self, Metadata};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat};
 use rand::RngCore;
 use serde_json::Value;
 
 use crate::chunk_store::now_ms;
 use crate::db::KvDb;
+use crate::disk_space::strip_windows_verbatim;
+use crate::state::AppState;
 
 pub const ALLOWED_ASSET_KEY_PREFIXES: &[&str] = &["assets/", "inlay/", "inlay_thumb/", "remotes/"];
 pub const THUMB_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+pub const THUMB_MAX_SIDE: u32 = 320;
+pub const COMPRESS_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp"];
 
 pub fn is_safe_inlay_id(id: &str) -> bool {
     !id.is_empty()
@@ -158,21 +165,31 @@ pub fn inlay_source_version(meta: &Metadata) -> String {
 }
 
 fn canonical_dir(dir: &Path) -> PathBuf {
-    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    fs::canonicalize(dir)
+        .map(|p| strip_windows_verbatim(&p))
+        .unwrap_or_else(|_| strip_windows_verbatim(dir))
 }
 
 fn assert_inside_dir(dir: &Path, candidate: &Path) -> Result<(), String> {
     let canon_dir = canonical_dir(dir);
     let abs = if candidate.is_absolute() {
-        candidate.to_path_buf()
+        strip_windows_verbatim(candidate)
     } else {
         canon_dir.join(candidate)
     };
-    let parent_canon = abs
-        .parent()
-        .and_then(|p| fs::canonicalize(p).ok())
-        .unwrap_or_else(|| abs.parent().map(|p| p.to_path_buf()).unwrap_or_default());
-    if !parent_canon.starts_with(&canon_dir) {
+    let mut probe = abs.parent();
+    while let Some(p) = probe {
+        if let Ok(real) = fs::canonicalize(p) {
+            let real_clean = strip_windows_verbatim(&real);
+            if !real_clean.starts_with(&canon_dir) {
+                return Err(format!("Path escapes inlay directory: {}", candidate.display()));
+            }
+            return Ok(());
+        }
+        probe = p.parent();
+    }
+    let parent = abs.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if !parent.starts_with(&canon_dir) {
         return Err(format!("Path escapes inlay directory: {}", candidate.display()));
     }
     Ok(())
@@ -201,12 +218,78 @@ pub fn get_inlay_thumb_path(inlay_dir: &Path, id: &str, version: &str) -> Result
         return Err(format!("Invalid inlay id: {id}"));
     }
     let thumb_dir = inlay_dir.join(".thumbs");
-    if !thumb_dir.exists() {
-        let _ = fs::create_dir_all(&thumb_dir);
-    }
     let p = thumb_dir.join(format!("{id}.{version}.webp"));
     assert_inside_dir(inlay_dir, &p)?;
     Ok(p)
+}
+
+fn encode_dynamic_webp(img: DynamicImage) -> Result<Vec<u8>, String> {
+    let normalized = if img.color().has_alpha() {
+        DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    };
+    let mut out = Cursor::new(Vec::new());
+    normalized
+        .write_to(&mut out, ImageFormat::WebP)
+        .map_err(|e| format!("encode webp: {e}"))?;
+    Ok(out.into_inner())
+}
+
+pub fn generate_thumbnail_webp(buffer: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(buffer).map_err(|e| format!("decode image: {e}"))?;
+    let resized = if img.width() > THUMB_MAX_SIDE || img.height() > THUMB_MAX_SIDE {
+        img.resize(THUMB_MAX_SIDE, THUMB_MAX_SIDE, FilterType::Triangle)
+    } else {
+        img
+    };
+    encode_dynamic_webp(resized)
+}
+
+pub fn encode_image_webp(buffer: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(buffer).map_err(|e| format!("decode image: {e}"))?;
+    encode_dynamic_webp(img)
+}
+
+pub async fn get_or_build_inlay_thumbnail(
+    state: &Arc<AppState>,
+    id: &str,
+    source_path: PathBuf,
+    version: String,
+) -> Result<Vec<u8>, String> {
+    let thumb_path = get_inlay_thumb_path(&state.inlay_dir, id, &version)?;
+    if let Ok(cached) = fs::read(&thumb_path) {
+        return Ok(cached);
+    }
+
+    let _guard = state.thumbnail_queue.lock().await;
+    if let Ok(cached) = fs::read(&thumb_path) {
+        return Ok(cached);
+    }
+
+    let inlay_dir = state.inlay_dir.clone();
+    let id_owned = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let thumb_dir = inlay_dir.join(".thumbs");
+        fs::create_dir_all(&thumb_dir).map_err(|e| format!("create thumb dir: {e}"))?;
+        let src = fs::read(&source_path).map_err(|e| format!("read source inlay: {e}"))?;
+        let webp = generate_thumbnail_webp(&src)?;
+
+        let mut rand_bytes = [0u8; 4];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let tmp_path = thumb_dir.join(format!(".tmp-{id_owned}-{}", hex::encode(rand_bytes)));
+        fs::write(&tmp_path, &webp).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("write temp thumb: {e}")
+        })?;
+        if let Err(e) = atomic_rename(&tmp_path, &thumb_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(webp)
+    })
+    .await
+    .map_err(|e| format!("thumbnail worker join error: {e}"))?
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

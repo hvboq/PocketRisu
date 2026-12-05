@@ -11,7 +11,10 @@ use crate::chat_store;
 use crate::db::KvDb;
 use crate::hash::PatchHashCache;
 use crate::inlays;
+use crate::logs::LogsStore;
 use crate::model_jobs::ModelJobsManager;
+use crate::proxy_stream::ProxyStreamManager;
+use crate::request_logs::RequestLogsStore;
 use crate::session::{IpRateLimiter, SessionLock, SessionStore};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -42,6 +45,7 @@ pub struct DbRuntimeCache {
     pub save_timer_gens: HashMap<String, u64>,
     pub next_timer_gen: u64,
     pub import_in_progress: bool,
+    pub inlay_compress_in_progress: bool,
     pub restoring_snapshot_key: Option<String>,
     pub pre_import_snapshot_key: Option<String>,
     pub last_backup_time: Option<i64>,
@@ -68,9 +72,12 @@ pub struct AppState {
     pub enable_patch_sync: bool,
 
     pub db: Arc<Mutex<KvDb>>,
+    pub logs: Mutex<LogsStore>,
+    pub request_logs: Mutex<RequestLogsStore>,
     pub asset_manifests: Mutex<AssetManifestStore>,
     pub storage_queue: Arc<AsyncMutex<()>>,
     pub flush_lock: AsyncMutex<()>,
+    pub thumbnail_queue: AsyncMutex<()>,
     pub cache: Mutex<DbRuntimeCache>,
 
     pub password: Mutex<String>,
@@ -83,6 +90,7 @@ pub struct AppState {
     pub sionyw_token_cache: AsyncMutex<SionywTokenCache>,
 
     pub model_jobs: Arc<ModelJobsManager>,
+    pub proxy_streams: Arc<ProxyStreamManager>,
     pub proxy_client: reqwest::Client,
     pub hub_client: reqwest::Client,
 
@@ -108,6 +116,8 @@ impl AppState {
         write_backup_path_marker(&save_dir, &backups_dir);
         sweep_stale_backup_tmp(&backups_dir);
 
+        let logs = LogsStore::open_in(&save_dir)?;
+        let request_logs = RequestLogsStore::open_in(&save_dir)?;
         let asset_manifests = AssetManifestStore::init(kv_db.conn())?;
         let db_arc = Arc::new(Mutex::new(kv_db));
 
@@ -117,6 +127,7 @@ impl AppState {
         let sessions = SessionStore::load(&save_dir);
         let session_lock = Arc::new(SessionLock::new(Arc::clone(&db_arc)));
         let model_jobs = ModelJobsManager::open_in(&save_dir)?;
+        let proxy_streams = Arc::new(ProxyStreamManager::new());
 
         let proxy_client = reqwest::Client::builder()
             .build()
@@ -137,9 +148,12 @@ impl AppState {
             https_mode: false,
             enable_patch_sync: true,
             db: db_arc,
+            logs: Mutex::new(logs),
+            request_logs: Mutex::new(request_logs),
             asset_manifests: Mutex::new(asset_manifests),
             storage_queue: Arc::new(AsyncMutex::new(())),
             flush_lock: AsyncMutex::new(()),
+            thumbnail_queue: AsyncMutex::new(()),
             cache: Mutex::new(DbRuntimeCache::default()),
             password: Mutex::new(password),
             jwt_secret: Mutex::new(jwt_secret),
@@ -153,6 +167,7 @@ impl AppState {
                 expiry: 0,
             }),
             model_jobs,
+            proxy_streams,
             proxy_client,
             hub_client,
             account_import_blocking: std::sync::atomic::AtomicBool::new(false),
@@ -180,12 +195,19 @@ impl AppState {
     }
 
     pub async fn shutdown_flush(self: &Arc<Self>) {
+        self.proxy_streams.shutdown_all();
         {
             let _q = self.storage_queue.lock().await;
             let _ = chat_store::flush_pending_db(self, "shutdown").await;
         }
         if let Ok(db) = self.db.lock() {
             let _ = db.checkpoint_wal("TRUNCATE");
+        }
+        if let Ok(logs) = self.logs.lock() {
+            logs.checkpoint_wal();
+        }
+        if let Ok(req_logs) = self.request_logs.lock() {
+            req_logs.checkpoint_wal();
         }
         self.model_jobs.checkpoint_and_close_info();
     }

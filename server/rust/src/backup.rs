@@ -1308,8 +1308,21 @@ where
     })
 }
 
-struct ImportFlagGuard {
+pub struct ImportFlagGuard {
     state: Arc<AppState>,
+}
+
+impl ImportFlagGuard {
+    pub fn try_acquire(state: &Arc<AppState>) -> Option<Self> {
+        let mut cache = state.cache.lock().expect("cache lock");
+        if cache.import_in_progress {
+            return None;
+        }
+        cache.import_in_progress = true;
+        Some(Self {
+            state: Arc::clone(state),
+        })
+    }
 }
 
 impl Drop for ImportFlagGuard {

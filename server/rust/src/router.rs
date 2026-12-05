@@ -31,7 +31,9 @@ use crate::backup::{
 };
 use crate::chat_routes::{get_chat_content, post_chat_content};
 use crate::config::is_canonical_path;
+use crate::google_sa::post_google_service_account_token;
 use crate::http_utils::enforce_body_limit_middleware;
+use crate::logs::{delete_logs, get_logs, post_logs};
 use crate::manifest_routes::{
     get_asset_manifest_owner, get_asset_manifest_page, get_asset_manifests_stats,
     patch_asset_manifest_owner, post_asset_manifests_resolve, post_assets_bulk_read,
@@ -43,6 +45,17 @@ use crate::model_jobs::{
     post_model_jobs, post_pending_sends,
 };
 use crate::proxy::{hub_proxy_handler, reverse_proxy_handler};
+use crate::proxy_stream::{
+    delete_proxy_stream_job, get_proxy_stream_job_ws, post_proxy_stream_jobs,
+};
+use crate::request_logs::{
+    delete_request_logs, get_request_log_by_id, get_request_logs, get_request_logs_stats,
+    get_request_logs_usage, post_request_logs,
+};
+use crate::save_folder_migrate::{
+    post_save_folder_cleanup_execute, post_save_folder_cleanup_scan, post_save_folder_execute,
+    post_save_folder_scan, post_save_folder_upload,
+};
 use crate::snapshot_routes::{
     delete_snapshots, get_snapshots, get_snapshots_limits, post_snapshots_restore,
     put_snapshots_limits,
@@ -54,7 +67,7 @@ use crate::stats_routes::{
 };
 use crate::storage_routes::{
     get_asset_by_hex_key, get_list, get_plugin_storage_all, get_plugin_storage_index, get_read,
-    get_remove, post_db_flush, post_patch, post_write,
+    get_remove, post_db_flush, post_inlays_compress, post_patch, post_write,
 };
 
 const HEALTHZ_BODY: &str = "{\"status\":\"ok\"}\n";
@@ -117,6 +130,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_session_routes = Router::new()
         .route("/api/db/flush", post(post_db_flush))
         .route("/api/asset/{hexKey}", get(get_asset_by_hex_key))
+        .route("/api/inlays/compress", post(post_inlays_compress))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             session_auth_middleware,
@@ -222,6 +236,38 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/pending-sends/{chatId}/claim",
             post(post_claim_pending_send),
         )
+        // Save-folder migration (5 routes)
+        .route("/api/migrate/save-folder/scan", post(post_save_folder_scan))
+        .route("/api/migrate/save-folder/execute", post(post_save_folder_execute))
+        .route("/api/migrate/save-folder/upload", post(post_save_folder_upload))
+        .route(
+            "/api/migrate/save-folder/cleanup/scan",
+            post(post_save_folder_cleanup_scan),
+        )
+        .route(
+            "/api/migrate/save-folder/cleanup/execute",
+            post(post_save_folder_cleanup_execute),
+        )
+        // Logs & Request Logs (9 routes)
+        .route("/api/logs", post(post_logs).get(get_logs).delete(delete_logs))
+        .route(
+            "/api/request-logs",
+            post(post_request_logs)
+                .get(get_request_logs)
+                .delete(delete_request_logs),
+        )
+        .route("/api/request-logs/usage", get(get_request_logs_usage))
+        .route("/api/request-logs/stats", get(get_request_logs_stats))
+        .route("/api/request-logs/{id}", get(get_request_log_by_id))
+        // Google Service Account OAuth2 token exchange
+        .route(
+            "/api/model-preset/google-service-account/token",
+            post(post_google_service_account_token),
+        )
+        // Proxy stream jobs + WebSocket upgrade
+        .route("/proxy-stream-jobs", post(post_proxy_stream_jobs))
+        .route("/proxy-stream-jobs/{jobId}", delete(delete_proxy_stream_job))
+        .route("/proxy-stream-jobs/{jobId}/ws", get(get_proxy_stream_job_ws))
         // Reverse & hub proxy routes
         .route(
             "/proxy",
