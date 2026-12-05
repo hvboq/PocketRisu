@@ -233,7 +233,17 @@ pub fn check_active_session(
     changes_data: bool,
     replaces_data: bool,
 ) -> Result<Option<SessionWriteGuard>, (StatusCode, Json<Value>)> {
-    if state.is_account_import_blocking() {
+    check_active_session_opts(state, headers, changes_data, replaces_data, false)
+}
+
+pub fn check_active_session_opts(
+    state: &AppState,
+    headers: &HeaderMap,
+    changes_data: bool,
+    replaces_data: bool,
+    allow_during_account_import: bool,
+) -> Result<Option<SessionWriteGuard>, (StatusCode, Json<Value>)> {
+    if state.is_account_import_blocking() && !allow_during_account_import {
         return Err((
             StatusCode::LOCKED,
             Json(json!({

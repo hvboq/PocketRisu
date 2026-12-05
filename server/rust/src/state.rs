@@ -13,8 +13,10 @@ use crate::hash::PatchHashCache;
 use crate::inlays;
 use crate::logs::LogsStore;
 use crate::model_jobs::ModelJobsManager;
+use crate::ops_routes::{SupportersCache, TunnelManager};
 use crate::proxy_stream::ProxyStreamManager;
 use crate::request_logs::RequestLogsStore;
+use crate::risu_account::RisuAccountManager;
 use crate::session::{IpRateLimiter, SessionLock, SessionStore};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -46,6 +48,7 @@ pub struct DbRuntimeCache {
     pub next_timer_gen: u64,
     pub import_in_progress: bool,
     pub inlay_compress_in_progress: bool,
+    pub self_update_in_progress: bool,
     pub restoring_snapshot_key: Option<String>,
     pub pre_import_snapshot_key: Option<String>,
     pub last_backup_time: Option<i64>,
@@ -93,12 +96,24 @@ pub struct AppState {
     pub proxy_streams: Arc<ProxyStreamManager>,
     pub proxy_client: reqwest::Client,
     pub hub_client: reqwest::Client,
+    pub risu_account: Arc<RisuAccountManager>,
+    pub tunnel: Arc<TunnelManager>,
+    pub supporters_cache: AsyncMutex<SupportersCache>,
 
-    pub account_import_blocking: std::sync::atomic::AtomicBool,
+    pub account_import_blocking: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
     pub fn init(cwd: PathBuf, dist_dir: Option<PathBuf>, port: u16) -> Result<Arc<Self>, String> {
+        Self::init_with_https(cwd, dist_dir, port, false)
+    }
+
+    pub fn init_with_https(
+        cwd: PathBuf,
+        dist_dir: Option<PathBuf>,
+        port: u16,
+        https_mode: bool,
+    ) -> Result<Arc<Self>, String> {
         let save_dir = cwd.join("save");
         let default_backups_dir = cwd.join("backups");
         let inlay_dir = save_dir.join("inlays");
@@ -137,6 +152,13 @@ impl AppState {
             .build()
             .map_err(|e| format!("build hub reqwest client: {e}"))?;
 
+        let account_import_blocking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let risu_account = Arc::new(RisuAccountManager::init(
+            &save_dir,
+            Arc::clone(&account_import_blocking),
+        ));
+        let tunnel = Arc::new(TunnelManager::new());
+
         let state = Arc::new(Self {
             cwd,
             save_dir: save_dir.clone(),
@@ -145,7 +167,7 @@ impl AppState {
             inlay_dir: inlay_dir.clone(),
             dist_dir,
             port,
-            https_mode: false,
+            https_mode,
             enable_patch_sync: true,
             db: db_arc,
             logs: Mutex::new(logs),
@@ -170,7 +192,10 @@ impl AppState {
             proxy_streams,
             proxy_client,
             hub_client,
-            account_import_blocking: std::sync::atomic::AtomicBool::new(false),
+            risu_account,
+            tunnel,
+            supporters_cache: AsyncMutex::new(SupportersCache::default()),
+            account_import_blocking,
         });
 
         {
@@ -191,10 +216,11 @@ impl AppState {
 
     pub fn is_account_import_blocking(&self) -> bool {
         self.account_import_blocking
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn shutdown_flush(self: &Arc<Self>) {
+        self.tunnel.stop();
         self.proxy_streams.shutdown_all();
         {
             let _q = self.storage_queue.lock().await;

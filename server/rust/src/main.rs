@@ -36,7 +36,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    let state = match AppState::init(cwd, dist_dir, config.port) {
+    let tls_acceptor = pocketrisu_server::tls::try_load_tls_acceptor(&cwd);
+    let https_mode = tls_acceptor.is_some();
+    let state = match AppState::init_with_https(cwd, dist_dir, config.port, https_mode) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error: failed to initialize backend state: {err}");
@@ -60,9 +62,15 @@ async fn main() -> ExitCode {
         }
     };
 
-    println!("listening on http://{local_addr}");
-    println!("[Server] HTTP server is running.");
-    println!("[Server] http://localhost:{}/", local_addr.port());
+    if https_mode {
+        println!("listening on https://{local_addr}");
+        println!("[Server] HTTPS server is running.");
+        println!("[Server] https://localhost:{}/", local_addr.port());
+    } else {
+        println!("listening on http://{local_addr}");
+        println!("[Server] HTTP server is running.");
+        println!("[Server] http://localhost:{}/", local_addr.port());
+    }
     let _ = std::io::stdout().flush();
 
     let app = build_router(Arc::clone(&state));
@@ -90,16 +98,26 @@ async fn main() -> ExitCode {
         }
     });
 
-    if let Err(err) = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+    let shutdown_fut = async move {
+        let sig = shutdown_signal().await;
+        println!("[Server] Received {sig}, flushing pending data...");
+        let _ = std::io::stdout().flush();
         shutdown_state.shutdown_flush().await;
-    })
-    .await
-    {
+    };
+
+    let serve_result: Result<(), String> = if let Some(acceptor) = tls_acceptor {
+        pocketrisu_server::tls::serve_https(listener, acceptor, app, shutdown_fut).await
+    } else {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_fut)
+        .await
+        .map_err(|e| e.to_string())
+    };
+
+    if let Err(err) = serve_result {
         eprintln!("error: server failed: {err}");
         return ExitCode::FAILURE;
     }
@@ -107,20 +125,21 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
         let mut sighup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-            _ = sighup.recv() => {}
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+            _ = sighup.recv() => "SIGHUP",
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }

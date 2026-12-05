@@ -265,31 +265,105 @@ fn is_falsy_json(val: &Value) -> bool {
     }
 }
 
-pub fn decode_risu_save_with_remote<F>(
+pub fn list_remote_blocks(data: &[u8]) -> Vec<(String, u8)> {
+    let mut out = Vec::new();
+    if data.len() < MAGIC_RISU_SAVE_HEADER.len()
+        || check_header(data) != Some(HeaderKind::RisuSave)
+    {
+        return out;
+    }
+    let mut offset = MAGIC_RISU_SAVE_HEADER.len();
+    while offset + 3 <= data.len() {
+        let block_type = data[offset];
+        let compression = data[offset + 1] == 1;
+        let name_len = data[offset + 2] as usize;
+        offset += 3;
+        if offset + name_len + 4 > data.len() {
+            break;
+        }
+        offset += name_len;
+        let block_len = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + block_len > data.len() {
+            break;
+        }
+        let block_data = &data[offset..offset + block_len];
+        offset += block_len;
+        if block_type == RisuSaveType::Remote as u8 {
+            let plain = if compression {
+                match gunzip_bytes(block_data) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            } else {
+                block_data.to_vec()
+            };
+            if let Ok(val) = serde_json::from_slice::<Value>(&plain) {
+                let name = val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rtype = val
+                    .get("type")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(0);
+                out.push((name, rtype));
+            }
+        }
+    }
+    out
+}
+
+pub fn decode_risu_save_with_hooks<F, E>(
     data: &[u8],
     mut resolve_remote: Option<&mut F>,
+    mut on_block_error: Option<&mut E>,
+) -> Result<Value, String>
+where
+    F: FnMut(&str, u8) -> Option<Vec<u8>>,
+    E: FnMut(&str, u8),
+{
+    let mut val = decode_risu_save_internal(
+        data,
+        resolve_remote.as_deref_mut(),
+        on_block_error.as_deref_mut(),
+    )?;
+    ensure_bot_preset_ids(&mut val);
+    Ok(val)
+}
+
+pub fn decode_risu_save_with_remote<F>(
+    data: &[u8],
+    resolve_remote: Option<&mut F>,
 ) -> Result<Value, String>
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
 {
-    let mut val = decode_risu_save_internal(data, resolve_remote.as_deref_mut())?;
-    ensure_bot_preset_ids(&mut val);
-    Ok(val)
+    let mut noop_err: Option<&mut fn(&str, u8)> = None;
+    decode_risu_save_with_hooks(data, resolve_remote, noop_err.as_deref_mut())
 }
 
 pub fn decode_risu_save(data: &[u8]) -> Result<Value, String> {
     let mut noop: Option<&mut fn(&str, u8) -> Option<Vec<u8>>> = None;
-    let mut val = decode_risu_save_internal(data, noop.as_deref_mut())?;
-    ensure_bot_preset_ids(&mut val);
-    Ok(val)
+    let mut noop_err: Option<&mut fn(&str, u8)> = None;
+    decode_risu_save_with_hooks(data, noop.as_deref_mut(), noop_err.as_deref_mut())
 }
 
-fn decode_risu_save_internal<F>(
+fn decode_risu_save_internal<F, E>(
     data: &[u8],
     mut resolve_remote: Option<&mut F>,
+    mut on_block_error: Option<&mut E>,
 ) -> Result<Value, String>
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
+    E: FnMut(&str, u8),
 {
     if let Some(header) = check_header(data) {
         let primary = match header {
@@ -305,7 +379,9 @@ where
                 let sliced = &data[MAGIC_STREAM_COMPRESSED_HEADER.len()..];
                 gunzip_bytes(sliced).and_then(|dec| decode_msgpack(&dec))
             }
-            HeaderKind::RisuSave => decode_block_format(data, resolve_remote.as_deref_mut()),
+            HeaderKind::RisuSave => {
+                decode_block_format(data, resolve_remote.as_deref_mut(), on_block_error.as_deref_mut())
+            }
             HeaderKind::None => decode_msgpack(data),
         };
         if let Ok(v) = primary {
@@ -332,18 +408,23 @@ where
     decode_msgpack(&decompressed)
 }
 
-fn decode_block_format<F>(
+fn decode_block_format<F, E>(
     data: &[u8],
     mut resolve_remote: Option<&mut F>,
+    mut on_block_error: Option<&mut E>,
 ) -> Result<Value, String>
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
+    E: FnMut(&str, u8),
 {
     let mut offset = MAGIC_RISU_SAVE_HEADER.len();
     let mut blocks = Vec::<DecodedBlock>::new();
 
     while offset < data.len() {
         if offset + 3 > data.len() {
+            if let Some(cb) = on_block_error.as_deref_mut() {
+                cb("", 255);
+            }
             break;
         }
         let block_type = data[offset];
@@ -352,6 +433,9 @@ where
         let name_len = data[offset] as usize;
         offset += 1;
         if offset + name_len + 4 > data.len() {
+            if let Some(cb) = on_block_error.as_deref_mut() {
+                cb("", block_type);
+            }
             break;
         }
         let name = String::from_utf8_lossy(&data[offset..offset + name_len]).to_string();
@@ -364,6 +448,9 @@ where
         ]) as usize;
         offset += 4;
         if offset + length > data.len() {
+            if let Some(cb) = on_block_error.as_deref_mut() {
+                cb(&name, block_type);
+            }
             break;
         }
         let block_data = &data[offset..offset + length];
@@ -372,7 +459,12 @@ where
         let plain = if compression {
             match gunzip_bytes(block_data) {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&name, block_type);
+                    }
+                    continue;
+                }
             }
         } else {
             block_data.to_vec()
@@ -398,10 +490,18 @@ where
 
         match RisuSaveType::from_u8(block_type) {
             Some(RisuSaveType::Root) => {
-                let root_val: Value = serde_json::from_str(&content).map_err(|_| {
-                    "Failed to decode root block, cannot proceed with decoding RisuSave data"
-                        .to_string()
-                })?;
+                let root_val: Value = match serde_json::from_str(&content) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if let Some(cb) = on_block_error.as_deref_mut() {
+                            cb(&block_name, block_type);
+                        }
+                        return Err(
+                            "Failed to decode root block, cannot proceed with decoding RisuSave data"
+                                .to_string(),
+                        );
+                    }
+                };
                 if let Some(root_map) = root_val.as_object() {
                     for (k, v) in root_map {
                         if k.starts_with("__") {
@@ -418,47 +518,81 @@ where
                 }
             }
             Some(RisuSaveType::CharacterWithChat) | Some(RisuSaveType::CharacterWithoutChat) => {
-                if let Ok(ch) = serde_json::from_str::<Value>(&content) {
-                    let chars = db
-                        .entry("characters".to_string())
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if !chars.is_array() {
-                        *chars = Value::Array(Vec::new());
+                match serde_json::from_str::<Value>(&content) {
+                    Ok(ch) => {
+                        let chars = db
+                            .entry("characters".to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if !chars.is_array() {
+                            *chars = Value::Array(Vec::new());
+                        }
+                        if let Some(arr) = chars.as_array_mut() {
+                            arr.push(ch);
+                        }
                     }
-                    if let Some(arr) = chars.as_array_mut() {
-                        arr.push(ch);
+                    Err(_) => {
+                        if let Some(cb) = on_block_error.as_deref_mut() {
+                            cb(&block_name, block_type);
+                        }
                     }
                 }
             }
-            Some(RisuSaveType::BotPreset) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&content) {
+            Some(RisuSaveType::BotPreset) => match serde_json::from_str::<Value>(&content) {
+                Ok(v) => {
                     db.insert("botPresets".to_string(), v);
                 }
-            }
-            Some(RisuSaveType::Modules) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&content) {
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
+                }
+            },
+            Some(RisuSaveType::Modules) => match serde_json::from_str::<Value>(&content) {
+                Ok(v) => {
                     db.insert("modules".to_string(), v);
                 }
-            }
-            Some(RisuSaveType::Plugins) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&content) {
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
+                }
+            },
+            Some(RisuSaveType::Plugins) => match serde_json::from_str::<Value>(&content) {
+                Ok(v) => {
                     db.insert("plugins".to_string(), v);
                 }
-            }
-            Some(RisuSaveType::Loadouts) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&content) {
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
+                }
+            },
+            Some(RisuSaveType::Loadouts) => match serde_json::from_str::<Value>(&content) {
+                Ok(v) => {
                     db.insert("loadouts".to_string(), v);
                 }
-            }
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
+                }
+            },
             Some(RisuSaveType::PluginStorage) => {
                 if !content.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&content) {
-                        db.insert("pluginCustomStorage".to_string(), v);
+                    match serde_json::from_str::<Value>(&content) {
+                        Ok(v) => {
+                            db.insert("pluginCustomStorage".to_string(), v);
+                        }
+                        Err(_) => {
+                            if let Some(cb) = on_block_error.as_deref_mut() {
+                                cb(&block_name, block_type);
+                            }
+                        }
                     }
                 }
             }
-            Some(RisuSaveType::RootComponent) => {
-                if let Ok(comp) = serde_json::from_str::<Value>(&content) {
+            Some(RisuSaveType::RootComponent) => match serde_json::from_str::<Value>(&content) {
+                Ok(comp) => {
                     if let Some(key) = comp.get("key").and_then(|v| v.as_str()) {
                         if key != "__proto__" && key != "constructor" && key != "prototype" {
                             if let Some(data_val) = comp.get("data") {
@@ -467,12 +601,20 @@ where
                         }
                     }
                 }
-            }
+                Err(_) => {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
+                }
+            },
             Some(RisuSaveType::Remote) => {
                 let Some(resolver) = resolve_remote.as_deref_mut() else {
                     continue;
                 };
                 let Ok(remote_info) = serde_json::from_str::<Value>(&content) else {
+                    if let Some(cb) = on_block_error.as_deref_mut() {
+                        cb(&block_name, block_type);
+                    }
                     continue;
                 };
                 let Some(name) = remote_info.get("name").and_then(|v| v.as_str()) else {

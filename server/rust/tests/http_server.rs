@@ -80,11 +80,18 @@ impl RunningServer {
         let stdout_thread = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut lines = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..32 {
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => lines.push(line),
+                    Ok(_) => {
+                        let done = line.contains("[Server] http://")
+                            || line.contains("[Server] https://");
+                        lines.push(line);
+                        if done {
+                            break;
+                        }
+                    }
                 }
             }
             let _ = tx.send(lines);
@@ -114,10 +121,10 @@ impl RunningServer {
         }
 
         let prefix = "listening on http://";
-        let trimmed = lines[0].trim();
-        let addr_str = trimmed
-            .strip_prefix(prefix)
-            .unwrap_or_else(|| panic!("unexpected startup line: {trimmed:?}"));
+        let addr_str = lines
+            .iter()
+            .find_map(|l| l.trim().strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("missing listen address line; got: {lines:?}"));
         let addr: SocketAddr = addr_str
             .parse()
             .unwrap_or_else(|e| panic!("invalid listen addr {addr_str:?}: {e}"));

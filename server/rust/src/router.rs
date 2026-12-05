@@ -44,6 +44,10 @@ use crate::model_jobs::{
     get_model_jobs, get_pending_sends, post_claim_pending_send, post_model_job_claim,
     post_model_jobs, post_pending_sends,
 };
+use crate::ops_routes::{
+    get_public_stats, get_supporters, get_tunnel_status, get_update_check, post_self_update,
+    post_termux_notify, post_tunnel_start, post_tunnel_stop,
+};
 use crate::proxy::{hub_proxy_handler, reverse_proxy_handler};
 use crate::proxy_stream::{
     delete_proxy_stream_job, get_proxy_stream_job_ws, post_proxy_stream_jobs,
@@ -51,6 +55,10 @@ use crate::proxy_stream::{
 use crate::request_logs::{
     delete_request_logs, get_request_log_by_id, get_request_logs, get_request_logs_stats,
     get_request_logs_usage, post_request_logs,
+};
+use crate::risu_account::{
+    get_risu_account_config, get_risu_account_status, post_risu_account_apply,
+    post_risu_account_cancel, post_risu_account_download, post_risu_account_prepare,
 };
 use crate::save_folder_migrate::{
     post_save_folder_cleanup_execute, post_save_folder_cleanup_scan, post_save_folder_execute,
@@ -264,6 +272,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/model-preset/google-service-account/token",
             post(post_google_service_account_token),
         )
+        // RisuAI account import routes (6 routes)
+        .route("/api/risu-account/config", get(get_risu_account_config))
+        .route("/api/risu-account/status", get(get_risu_account_status))
+        .route("/api/risu-account/prepare", post(post_risu_account_prepare))
+        .route("/api/risu-account/download", post(post_risu_account_download))
+        .route("/api/risu-account/cancel", post(post_risu_account_cancel))
+        .route("/api/risu-account/apply", post(post_risu_account_apply))
+        // Ops / utility / update / tunnel / Termux routes (8 routes)
+        .route("/api/termux-notify", post(post_termux_notify))
+        .route("/api/public-stats", get(get_public_stats))
+        .route("/api/supporters", get(get_supporters))
+        .route("/api/update-check", get(get_update_check))
+        .route("/api/self-update", post(post_self_update))
+        .route("/api/tunnel/status", get(get_tunnel_status))
+        .route("/api/tunnel/start", post(post_tunnel_start))
+        .route("/api/tunnel/stop", post(post_tunnel_stop))
         // Proxy stream jobs + WebSocket upgrade
         .route("/proxy-stream-jobs", post(post_proxy_stream_jobs))
         .route("/proxy-stream-jobs/{jobId}", delete(delete_proxy_stream_job))
