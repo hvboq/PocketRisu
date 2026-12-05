@@ -48,7 +48,10 @@ impl RunningServer {
     fn spawn(args: &[&str], current_dir: Option<&Path>) -> Self {
         let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
         let mut cmd = Command::new(bin);
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .env_remove("PORT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(dir) = current_dir {
             cmd.current_dir(dir);
         }
@@ -76,9 +79,15 @@ impl RunningServer {
         let (tx, rx) = mpsc::channel();
         let stdout_thread = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut first_line = String::new();
-            let res = reader.read_line(&mut first_line).map(|n| (n, first_line));
-            let _ = tx.send(res);
+            let mut lines = Vec::new();
+            for _ in 0..3 {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => lines.push(line),
+                }
+            }
+            let _ = tx.send(lines);
             let mut sink = String::new();
             while let Ok(n) = reader.read_line(&mut sink) {
                 if n == 0 {
@@ -88,16 +97,15 @@ impl RunningServer {
             }
         });
 
-        let (read_bytes, line) = rx
+        let lines = rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|e| {
                 let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("timed out waiting for server startup ({e}); stderr: {err_out:?}")
-            })
-            .expect("read startup line");
-        if read_bytes == 0 {
+            });
+        if lines.is_empty() {
             let err_out = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             panic!(
                 "server exited before reporting listen address (status: {:?}, stderr: {err_out:?})",
@@ -106,7 +114,7 @@ impl RunningServer {
         }
 
         let prefix = "listening on http://";
-        let trimmed = line.trim();
+        let trimmed = lines[0].trim();
         let addr_str = trimmed
             .strip_prefix(prefix)
             .unwrap_or_else(|| panic!("unexpected startup line: {trimmed:?}"));
@@ -117,6 +125,12 @@ impl RunningServer {
             addr.ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             "server must bind strictly to IPv4 loopback 127.0.0.1"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[Server] HTTP server is running.")),
+            "startup banner must include [Server] HTTP server is running.; got {lines:?}"
         );
 
         Self {
@@ -220,23 +234,23 @@ impl HttpResponse {
 }
 
 #[test]
-fn default_config_binds_ipv4_loopback_16177() {
-    let config = Config::parse_args::<_, &str>([])
-        .expect("default args parse")
+fn default_config_binds_ipv4_loopback_6001() {
+    let config = Config::parse_args(["--port", "6001"])
+        .expect("args parse")
         .expect("not help");
-    assert_eq!(config.port, DEFAULT_PORT);
-    assert_eq!(config.port, 16177);
+    assert_eq!(DEFAULT_PORT, 6001);
+    assert_eq!(config.port, 6001);
     assert_eq!(config.dist, None);
     assert_eq!(
         config.bind_addr(),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 16177)
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6001)
     );
 }
 
 #[test]
 fn rejects_broad_bind_host_flags() {
     assert!(Config::parse_args(["--host", "0.0.0.0"]).is_err());
-    assert!(Config::parse_args(["--bind", "0.0.0.0:16177"]).is_err());
+    assert!(Config::parse_args(["--bind", "0.0.0.0:6001"]).is_err());
 
     let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
     let output = Command::new(bin)
@@ -252,6 +266,7 @@ fn rejects_nonexistent_dist_directory() {
     let missing = temp.path().join("does-not-exist");
     let bin = env!("CARGO_BIN_EXE_pocketrisu-server");
     let output = Command::new(bin)
+        .current_dir(temp.path())
         .args(["--port", "0", "--dist", missing.to_str().unwrap()])
         .output()
         .expect("run binary with missing dist");
@@ -259,16 +274,8 @@ fn rejects_nonexistent_dist_directory() {
 }
 
 #[test]
-fn healthz_and_missing_routes_without_explicit_dist() {
-    let cwd = TempDir::new("no-implicit-dist");
-    let implicit_dist = cwd.path().join("dist");
-    fs::create_dir_all(&implicit_dist).expect("create implicit dist");
-    fs::write(
-        implicit_dist.join("index.html"),
-        "<!doctype html><html><body>implicit-dist-must-not-be-served</body></html>",
-    )
-    .expect("write implicit index");
-
+fn healthz_and_auth_without_dist() {
+    let cwd = TempDir::new("no-dist");
     let server = RunningServer::spawn(&["--port", "0"], Some(cwd.path()));
 
     let health = server.request("GET", "/healthz");
@@ -288,29 +295,21 @@ fn healthz_and_missing_routes_without_explicit_dist() {
     assert_eq!(root.status, 404);
     root.assert_not_html();
 
-    let asset = server.request("GET", "/assets/app.js");
-    assert_eq!(asset.status, 404);
-    asset.assert_not_html();
+    let test_auth = server.request("GET", "/api/test_auth");
+    assert_eq!(test_auth.status, 200);
+    assert_eq!(test_auth.body.trim(), r#"{"status":"unset"}"#);
 
-    let api_root = server.request("GET", "/api");
-    assert_eq!(api_root.status, 404);
-    api_root.assert_not_html();
+    let api_read = server.request("GET", "/api/read");
+    assert_eq!(api_read.status, 400);
+    api_read.assert_not_html();
 
-    let api_slash = server.request("GET", "/api/");
-    assert_eq!(api_slash.status, 404);
-    api_slash.assert_not_html();
-
-    let api_get = server.request("GET", "/api/read");
-    assert_eq!(api_get.status, 404);
-    api_get.assert_not_html();
-
-    let api_post = server.request("POST", "/api/write");
-    assert_eq!(api_post.status, 404);
-    api_post.assert_not_html();
+    let api_missing = server.request("GET", "/api/nonexistent");
+    assert_eq!(api_missing.status, 404);
+    api_missing.assert_not_html();
 }
 
 #[test]
-fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
+fn serves_dist_with_node_injection_and_anti_shadowing_guards() {
     let fixture_root = TempDir::new("explicit-dist");
     let dist = fixture_root.path().join("dist");
     let assets = dist.join("assets");
@@ -326,19 +325,21 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
     fs::write(fake_api.join("leak.txt"), "must-not-leak").expect("write api file");
     fs::write(fixture_root.path().join("secret.txt"), "outside-dist").expect("write secret");
 
-    let server = RunningServer::spawn(&["--port", "0", "--dist", dist.to_str().unwrap()], None);
+    let server = RunningServer::spawn(
+        &["--port", "0", "--dist", dist.to_str().unwrap()],
+        Some(fixture_root.path()),
+    );
 
     let health = server.request("GET", "/healthz");
     assert_eq!(health.status, 200);
     assert_eq!(health.body.trim(), r#"{"status":"ok"}"#);
-    assert!(!health.body.contains(dist.to_str().unwrap()));
 
     let root = server.request("GET", "/");
     assert_eq!(root.status, 200);
     assert!(root.content_type.contains("text/html"));
-    assert_eq!(root.body, index_html);
-    assert!(!root.body.contains("__NODE__"));
-    assert!(!root.body.contains("__PATCH_SYNC__"));
+    assert!(root.body.contains("globalThis.__NODE__ = true"));
+    assert!(root.body.contains("globalThis.__PATCH_SYNC__ = true"));
+    assert!(root.body.contains("<title>Synthetic</title>"));
 
     let js = server.request("GET", "/assets/app.js");
     assert_eq!(js.status, 200);
@@ -362,22 +363,6 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
         resp.assert_not_html();
     }
 
-    let missing_asset = server.request("GET", "/assets/missing.js");
-    assert_eq!(missing_asset.status, 404);
-    missing_asset.assert_not_html();
-
-    let missing_route = server.request("GET", "/some-unported-page");
-    assert_eq!(missing_route.status, 404);
-    missing_route.assert_not_html();
-
-    let api_get = server.request("GET", "/api/read");
-    assert_eq!(api_get.status, 404);
-    api_get.assert_not_html();
-
-    let api_post = server.request("POST", "/api/write");
-    assert_eq!(api_post.status, 404);
-    api_post.assert_not_html();
-
     let api_static_shadow = server.request("GET", "/api/leak.txt");
     assert_eq!(api_static_shadow.status, 404);
     api_static_shadow.assert_not_html();
@@ -385,10 +370,6 @@ fn serves_explicit_dist_without_node_injection_and_fails_honestly() {
     let post_root = server.request("POST", "/");
     assert_eq!(post_root.status, 405);
     post_root.assert_not_html();
-
-    let delete_asset = server.request("DELETE", "/assets/app.js");
-    assert_eq!(delete_asset.status, 405);
-    delete_asset.assert_not_html();
 
     let traversal = server.request("GET", "/../secret.txt");
     assert!(

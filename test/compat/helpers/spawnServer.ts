@@ -62,16 +62,27 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
   if (opts.seedSave) await opts.seedSave(path.join(tempDir, 'save'))
 
   const port = await getFreePort()
+  const serverBin = process.env.POCKETRISU_SERVER_BIN?.trim()
 
-  const child: ChildProcess = spawn(
-    process.execPath,
-    [SERVER_SCRIPT],
-    {
-      cwd: tempDir,
-      env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  )
+  const child: ChildProcess = serverBin
+    ? spawn(
+        serverBin,
+        [],
+        {
+          cwd: tempDir,
+          env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+    : spawn(
+        process.execPath,
+        [SERVER_SCRIPT],
+        {
+          cwd: tempDir,
+          env: { ...process.env, PORT: String(port), NODE_ENV: 'test', ...opts.env },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
 
   // Collect stderr for diagnostics on failure
   let stderrBuf = ''

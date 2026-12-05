@@ -1,7 +1,9 @@
 use std::io::Write;
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use pocketrisu_server::{build_router, usage, validate_dist_dir, Config};
+use pocketrisu_server::{build_router, resolve_dist_dir, usage, AppState, Config};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -18,10 +20,29 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = config.dist.as_deref().map_or(Ok(()), validate_dist_dir) {
-        eprintln!("error: {err}");
-        return ExitCode::FAILURE;
-    }
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("error: failed to get current working directory: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let dist_dir = match resolve_dist_dir(config.dist.as_deref(), &cwd) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let state = match AppState::init(cwd, dist_dir, config.port) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to initialize backend state: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let listener = match TcpListener::bind(config.bind_addr()).await {
         Ok(listener) => listener,
@@ -40,12 +61,22 @@ async fn main() -> ExitCode {
     };
 
     println!("listening on http://{local_addr}");
+    println!("[Server] HTTP server is running.");
+    println!("[Server] http://localhost:{}/", local_addr.port());
     let _ = std::io::stdout().flush();
 
-    let app = build_router(config.dist.as_deref());
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    let app = build_router(Arc::clone(&state));
+    let shutdown_state = Arc::clone(&state);
+
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_state.shutdown_flush().await;
+    })
+    .await
     {
         eprintln!("error: server failed: {err}");
         return ExitCode::FAILURE;

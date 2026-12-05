@@ -1,0 +1,1609 @@
+use std::fs;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Map, Value};
+
+use crate::archive_guards::{
+    find_archive_conflicts, find_unmerged_archived_chats, restore_archived_chats_for_disk,
+};
+use crate::asset_manifests::find_asset_manifest_loss_owners;
+use crate::auth::{check_active_session, check_auth, header_str};
+use crate::chat_store::{
+    clear_persist_failure, compute_buffer_etag, compute_database_etag_from_object,
+    current_persist_warning, db_hex_key, flush_pending_db, forget_listed_chat_posts,
+    hydrate_database_for_disk, init_chat_store_with_cache, invalidate_db_cache,
+    load_db_cache_if_missing, record_persist_failure, schedule_database_persist,
+    schedule_generic_key_persist, strip_database_for_client, SAVE_INTERVAL_MS,
+};
+use crate::db::{is_hex_str, KvDb, DB_BLOB_KEY};
+use crate::hash::{calculate_hash_hex, HashDiagnostics};
+use crate::http_utils::{
+    normalize_file_path_header, read_body_bytes, read_json_body, JSON_TEXT_LIMIT_BYTES,
+    RAW_BINARY_LIMIT_BYTES,
+};
+use crate::inlays::{
+    decode_data_uri, delete_inlay_file, get_inlay_sidecar_path, get_inlay_thumb_path,
+    inlay_source_version, list_inlay_file_ids, normalize_inlay_ext, read_inlay_asset_payload,
+    read_inlay_file, read_inlay_info_payload, read_inlay_sidecar, resolve_asset_payload,
+    resolve_inlay_file_path, safe_asset_mime, write_inlay_file, write_inlay_sidecar,
+    ALLOWED_ASSET_KEY_PREFIXES, THUMB_IMAGE_EXTS,
+};
+use crate::patch::{
+    apply_patch, find_chat_internal_field_ops, find_stub_flag_loss_chats,
+    partition_plugin_storage_ops,
+};
+use crate::plugin_storage;
+use crate::risu_save::{decode_risu_save, encode_risu_save_legacy, normalize_json};
+use crate::snapshots::{create_backup_and_rotate, delete_snapshot, is_snapshot_key};
+use crate::state::AppState;
+
+fn decode_hex_key(hex_str: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invaild Path" })),
+        )
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub async fn get_read(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let Some(file_path) = normalize_file_path_header(&headers).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "File path required" })),
+        )
+            .into_response();
+    };
+    if !is_hex_str(&file_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invaild Path" })),
+        )
+            .into_response();
+    }
+
+    let key = match decode_hex_key(&file_path) {
+        Ok(k) => k,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+
+    if key == DB_BLOB_KEY {
+        if let Err(e) = flush_pending_db(&state, "read").await {
+            eprintln!("[Read] Flush failed before read: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to flush database: {e}") })),
+            )
+                .into_response();
+        }
+        let has_cache = state
+            .cache
+            .lock()
+            .expect("cache lock")
+            .db_cache
+            .contains_key(&file_path);
+        if !has_cache {
+            let _q = state.storage_queue.lock().await;
+            if let Err(e) = load_db_cache_if_missing(&state, true).await {
+                eprintln!("[Read] Failed to load database cache: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Failed to load database: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+        let cached_opt = state
+            .cache
+            .lock()
+            .expect("cache lock")
+            .db_cache
+            .get(&file_path)
+            .cloned();
+        let Some(cached_db) = cached_opt else {
+            return (StatusCode::OK, Body::empty()).into_response();
+        };
+        let encoded = match encode_risu_save_legacy(&cached_db, false) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[Read] Failed to encode database cache: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Failed to encode database: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let etag = compute_buffer_etag(&encoded);
+        state.cache.lock().expect("cache lock").db_etag = Some(etag.clone());
+        if header_str(&headers, "if-none-match") == Some(etag.as_str()) {
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+        let mut resp_headers = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            resp_headers.insert(HeaderName::from_static("x-db-etag"), hv);
+        }
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        return (StatusCode::OK, resp_headers, Body::from(encoded)).into_response();
+    }
+
+    let value_res: Result<Option<Vec<u8>>, String> = {
+        let db = state.db.lock().expect("db lock");
+        if let Some(id) = key.strip_prefix("inlay/") {
+            match read_inlay_asset_payload(&db, &state.inlay_dir, id) {
+                Ok(Some(v)) => Ok(Some(v)),
+                Ok(None) => db.kv_get(&key),
+                Err(e) => Err(e),
+            }
+        } else if let Some(id) = key.strip_prefix("inlay_info/") {
+            read_inlay_info_payload(&db, &state.inlay_dir, id)
+        } else {
+            db.kv_get(&key)
+        }
+    };
+
+    match value_res {
+        Ok(None) => (StatusCode::OK, Body::empty()).into_response(),
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Body::from(bytes),
+        )
+            .into_response(),
+        Err(e) => {
+            eprintln!("[Read] Failed to read stored data: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn post_write(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let ct = header_str(&headers, "content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let max_limit = if ct == "application/octet-stream" {
+        RAW_BINARY_LIMIT_BYTES
+    } else {
+        JSON_TEXT_LIMIT_BYTES
+    };
+    let raw_bytes = match read_body_bytes(&headers, body, max_limit).await {
+        Ok(b) => b,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let write_guard = match check_active_session(&state, &headers, true, false) {
+        Ok(g) => g,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
+
+    let Some(file_path) = normalize_file_path_header(&headers).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "File path required" })),
+        )
+            .into_response();
+    };
+    if !is_hex_str(&file_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invaild Path" })),
+        )
+            .into_response();
+    }
+
+    let key = match decode_hex_key(&file_path) {
+        Ok(k) => k,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+    let if_match = header_str(&headers, "x-if-match").map(|s| s.to_string());
+
+    let state_task = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        let _guard = write_guard;
+        let _q = state_task.storage_queue.lock().await;
+        execute_post_write(&state_task, &file_path, &key, raw_bytes, if_match).await
+    });
+
+    match handle.await {
+        Ok(resp) => resp,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Write task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn execute_post_write(
+    state: &Arc<AppState>,
+    file_path: &str,
+    key: &str,
+    file_content: Vec<u8>,
+    if_match: Option<String>,
+) -> Response {
+    if key == DB_BLOB_KEY {
+        if let Some(ref im) = if_match {
+            let needs_etag = state.cache.lock().expect("cache lock").db_etag.is_none();
+            if needs_etag && load_db_cache_if_missing(state, false).await.unwrap_or(false) {
+                let etag_opt = state
+                    .cache
+                    .lock()
+                    .expect("cache lock")
+                    .db_cache
+                    .get(&db_hex_key())
+                    .and_then(|v| compute_database_etag_from_object(v).ok());
+                if let Some(e) = etag_opt {
+                    state.cache.lock().expect("cache lock").db_etag = Some(e);
+                }
+            }
+            let current_etag = state.cache.lock().expect("cache lock").db_etag.clone();
+            if let Some(ref cur) = current_etag {
+                if im != cur {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "ETag mismatch - concurrent modification detected",
+                            "currentEtag": cur
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    if let Some(id) = key.strip_prefix("inlay/") {
+        let parsed: Value = match serde_json::from_slice(&file_content) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("image");
+        let ext = normalize_inlay_ext(parsed.get("ext").and_then(|v| v.as_str()));
+        let buf = if kind == "signature" {
+            parsed
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        } else {
+            let uri = parsed.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            match decode_data_uri(uri) {
+                Ok((b, _)) => b,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e })),
+                    )
+                        .into_response()
+                }
+            }
+        };
+        let info = json!({
+            "ext": ext,
+            "name": parsed.get("name").and_then(|v| v.as_str()).unwrap_or(id),
+            "type": kind,
+            "height": parsed.get("height").and_then(|v| v.as_f64()),
+            "width": parsed.get("width").and_then(|v| v.as_f64()),
+        });
+        if let Err(e) = write_inlay_file(&state.inlay_dir, id, &ext, &buf, Some(&info)) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        let db = state.db.lock().expect("db lock");
+        let _ = db.kv_del(key);
+        let _ = db.kv_del(&format!("inlay_thumb/{id}"));
+        let _ = db.kv_del(&format!("inlay_info/{id}"));
+        return (StatusCode::OK, Json(json!({ "success": true }))).into_response();
+    }
+
+    if let Some(id) = key.strip_prefix("inlay_info/") {
+        let parsed: Value = match serde_json::from_slice(&file_content) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        if let Err(e) = write_inlay_sidecar(&state.inlay_dir, id, &parsed) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        let _ = state.db.lock().expect("db lock").kv_del(key);
+        return (StatusCode::OK, Json(json!({ "success": true }))).into_response();
+    }
+
+    if key == DB_BLOB_KEY {
+        let incoming_db = match decode_risu_save(&file_content) {
+            Ok(v) => normalize_json(&v),
+            Err(e) => {
+                eprintln!("[Write] Failed to decode incoming database.bin: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Database merge failed" })),
+                )
+                    .into_response();
+            }
+        };
+
+        let _ = load_db_cache_if_missing(state, false).await;
+        if let Err(e) = crate::chat_store::ensure_chat_store(state) {
+            eprintln!("[Write] Failed to ensure chat store: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Database merge failed" })),
+            )
+                .into_response();
+        }
+
+        let (prev_cache, store_clone, current_etag) = {
+            let cache = state.cache.lock().expect("cache lock");
+            (
+                cache.db_cache.get(&db_hex_key()).cloned(),
+                cache.full_chat_store.clone(),
+                cache.db_etag.clone(),
+            )
+        };
+
+        {
+            let db = state.db.lock().expect("db lock");
+            match find_archive_conflicts(
+                &db,
+                prev_cache.as_ref(),
+                &incoming_db,
+                None,
+                store_clone.as_ref(),
+            ) {
+                Ok(Some(conflict)) => {
+                    eprintln!("[Write] Rejected: {conflict}");
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": format!("Write rejected: {conflict}"),
+                            "code": "ARCHIVE_GUARD_REJECTED",
+                            "currentEtag": current_etag,
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {}
+            }
+        }
+
+        let mut full_db = match hydrate_database_for_disk(state, &incoming_db, store_clone.as_ref())
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[Write] Failed to hydrate database: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Database merge failed" })),
+                )
+                    .into_response();
+            }
+        };
+
+        let has_unmerged = {
+            let db = state.db.lock().expect("db lock");
+            !find_unmerged_archived_chats(&db, &full_db).is_empty()
+        };
+        if has_unmerged {
+            let db = state.db.lock().expect("db lock");
+            let mut cache = state.cache.lock().expect("cache lock");
+            match restore_archived_chats_for_disk(
+                &db,
+                &full_db,
+                "/api/write",
+                &mut cache.reported_unresolved_archive_chats,
+            ) {
+                Ok(restored) => full_db = restored,
+                Err(e) => {
+                    let msg = format!(
+                        "write aborted: a deactivated character's archive row is unreadable — {e}"
+                    );
+                    drop(cache);
+                    drop(db);
+                    record_persist_failure(state, &msg, None, "/api/write:archive-unreadable");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "Write aborted: archive row unreadable" })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        let losses = find_stub_flag_loss_chats(&full_db);
+        if !losses.is_empty() {
+            let sample: Vec<String> = losses
+                .iter()
+                .take(3)
+                .map(|l| {
+                    format!(
+                        "{}/{}",
+                        l.cha_id.as_deref().unwrap_or("?"),
+                        l.chat_id
+                            .clone()
+                            .unwrap_or_else(|| l.chat_index.to_string())
+                    )
+                })
+                .collect();
+            let msg = format!(
+                "write aborted: {} chat(s) lost _stub flag without upgrade — sample=[{}]",
+                losses.len(),
+                sample.join(", ")
+            );
+            record_persist_failure(state, &msg, None, "/api/write:stub-flag-loss");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Write aborted: chat data integrity check failed" })),
+            )
+                .into_response();
+        }
+
+        if let Some(ref prev) = prev_cache {
+            let manifest_losses = find_asset_manifest_loss_owners(prev, &incoming_db);
+            if !manifest_losses.is_empty() {
+                let sample: Vec<String> = manifest_losses
+                    .iter()
+                    .take(3)
+                    .map(|l| format!("{}:{}", l.kind, l.owner_id))
+                    .collect();
+                let msg = format!(
+                    "write aborted: {} owner(s) would lose their asset manifest — sample=[{}]",
+                    manifest_losses.len(),
+                    sample.join(", ")
+                );
+                record_persist_failure(state, &msg, None, "/api/write:asset-manifest-loss");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Write aborted: asset manifest integrity check failed" })),
+                )
+                    .into_response();
+            }
+        }
+
+        {
+            let mut db = state.db.lock().expect("db lock");
+            let mut cache = state.cache.lock().expect("cache lock");
+            let mut bt = cache.last_backup_time;
+            let mut st = cache.last_snapshot_stamp;
+            let rk = cache.restoring_snapshot_key.clone();
+            let pk = cache.pre_import_snapshot_key.clone();
+
+            match plugin_storage::migrate_from_db(
+                &mut db,
+                &full_db,
+                false,
+                Some(|tx_db: &mut KvDb| {
+                    let _ = create_backup_and_rotate(
+                        tx_db,
+                        true,
+                        &mut bt,
+                        &mut st,
+                        rk.as_deref(),
+                        pk.as_deref(),
+                    )?;
+                    Ok(())
+                }),
+            ) {
+                Ok(mig) if mig.migrated => {
+                    if let Some(root) = full_db.as_object_mut() {
+                        root.insert("pluginCustomStorage".to_string(), Value::Object(Map::new()));
+                    }
+                    println!(
+                        "[PluginStorage] Split {} key(s) from a full database.bin write into kv",
+                        mig.keys
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    cache.last_backup_time = bt;
+                    cache.last_snapshot_stamp = st;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Database merge failed: {e}") })),
+                    )
+                        .into_response();
+                }
+            }
+            cache.last_backup_time = bt;
+            cache.last_snapshot_stamp = st;
+        }
+
+        let merged_content = match encode_risu_save_legacy(&full_db, false) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database merge failed: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        {
+            let mut cache = state.cache.lock().expect("cache lock");
+            init_chat_store_with_cache(&mut cache, &mut full_db);
+        }
+        if let Err(e) = state
+            .db
+            .lock()
+            .expect("db lock")
+            .kv_set(key, &merged_content)
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Database merge failed: {e}") })),
+            )
+                .into_response();
+        }
+
+        let persisted_view = match strip_database_for_client(state, &full_db, true) {
+            Ok(v) => normalize_json(&v),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Database strip failed: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let persisted_etag = match compute_database_etag_from_object(&persisted_view) {
+            Ok(e) => e,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("ETag encode failed: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        let (server_hash, diag) = {
+            let mut cache = state.cache.lock().expect("cache lock");
+            cache.patch_hash_cache.build(&persisted_view);
+            let diag = cache.patch_hash_cache.diagnostics(&persisted_view);
+            let h = format!("{:x}", cache.patch_hash_cache.hash(&persisted_view));
+            cache.db_cache.insert(db_hex_key(), persisted_view);
+            cache.save_timer_gens.remove(&db_hex_key());
+            cache.db_etag = Some(persisted_etag.clone());
+            (h, diag)
+        };
+        clear_persist_failure(state);
+
+        // Rotate backup on /api/write without swallowing errors.
+        {
+            let mut db = state.db.lock().expect("db lock");
+            let mut cache = state.cache.lock().expect("cache lock");
+            let mut bt = cache.last_backup_time;
+            let mut st = cache.last_snapshot_stamp;
+            let rk = cache.restoring_snapshot_key.clone();
+            let pk = cache.pre_import_snapshot_key.clone();
+            let rot_res = create_backup_and_rotate(
+                &mut db,
+                false,
+                &mut bt,
+                &mut st,
+                rk.as_deref(),
+                pk.as_deref(),
+            );
+            cache.last_backup_time = bt;
+            cache.last_snapshot_stamp = st;
+            if let Err(e) = rot_res {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response();
+            }
+        }
+
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "etag": persisted_etag,
+                "serverHash": server_hash,
+                "keyHashes": diag.key_hashes,
+                "characterHashes": diag.character_hashes,
+                "duplicateCharIds": diag.duplicate_char_ids,
+            })),
+        )
+            .into_response();
+    }
+
+    // Generic key write
+    if let Err(e) = state
+        .db
+        .lock()
+        .expect("db lock")
+        .kv_set(key, &file_content)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response();
+    }
+    {
+        let mut cache = state.cache.lock().expect("cache lock");
+        cache.save_timer_gens.remove(file_path);
+        cache.db_cache.remove(file_path);
+    }
+    (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+}
+
+pub async fn get_remove(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let write_guard = match check_active_session(&state, &headers, true, false) {
+        Ok(g) => g,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
+    let Some(file_path) = normalize_file_path_header(&headers).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "File path required" })),
+        )
+            .into_response();
+    };
+    if !is_hex_str(&file_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invaild Path" })),
+        )
+            .into_response();
+    }
+    let key = match decode_hex_key(&file_path) {
+        Ok(k) => k,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+
+    let state_task = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        let _guard = write_guard;
+        let _q = state_task.storage_queue.lock().await;
+        if key.starts_with("assets/") || key.starts_with("remotes/") {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "asset removal must go through server-side cleanup" })),
+            )
+                .into_response();
+        }
+        if key == DB_BLOB_KEY {
+            invalidate_db_cache(&state_task);
+        } else {
+            let mut cache = state_task.cache.lock().expect("cache lock");
+            cache.save_timer_gens.remove(&file_path);
+            cache.db_cache.remove(&file_path);
+        }
+        if let Some(id) = key.strip_prefix("inlay/") {
+            delete_inlay_file(&state_task.inlay_dir, id);
+            let db = state_task.db.lock().expect("db lock");
+            let _ = db.kv_del(&key);
+            let _ = db.kv_del(&format!("inlay_thumb/{id}"));
+            let _ = db.kv_del(&format!("inlay_info/{id}"));
+            return (StatusCode::OK, Json(json!({ "success": true }))).into_response();
+        }
+        if let Some(id) = key.strip_prefix("inlay_info/") {
+            if let Ok(sp) = get_inlay_sidecar_path(&state_task.inlay_dir, id) {
+                let _ = fs::remove_file(sp);
+            }
+        }
+        if is_snapshot_key(&key) {
+            let mut db = state_task.db.lock().expect("db lock");
+            return match delete_snapshot(&mut db, &key) {
+                Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response(),
+            };
+        }
+        match state_task.db.lock().expect("db lock").kv_del(&key) {
+            Ok(()) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response(),
+        }
+    });
+
+    match handle.await {
+        Ok(resp) => resp,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let key_prefix = header_str(&headers, "key-prefix").unwrap_or("");
+    let res: Result<Vec<String>, String> = if key_prefix == "inlay/" {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for id in list_inlay_file_ids(&state.inlay_dir) {
+            let k = format!("inlay/{id}");
+            if seen.insert(k.clone()) {
+                out.push(k);
+            }
+        }
+        let kv_keys = state.db.lock().expect("db lock").kv_list(Some("inlay/"));
+        match kv_keys {
+            Ok(list) => {
+                for k in list {
+                    if seen.insert(k.clone()) {
+                        out.push(k);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let p = if key_prefix.is_empty() {
+            None
+        } else {
+            Some(key_prefix)
+        };
+        state.db.lock().expect("db lock").kv_list(p)
+    };
+
+    match res {
+        Ok(content) => (
+            StatusCode::OK,
+            Json(json!({ "success": true, "content": content })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn post_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body_json = match read_json_body(&headers, body).await {
+        Ok(v) => v,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+
+    if !state.enable_patch_sync {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Patch sync is not enabled" })),
+        )
+            .into_response();
+    }
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let write_guard = match check_active_session(&state, &headers, true, false) {
+        Ok(g) => g,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
+
+    let file_path = normalize_file_path_header(&headers).unwrap_or_default();
+    let patch_arr = body_json
+        .get("patch")
+        .and_then(|v| v.as_array())
+        .cloned();
+    let expected_hash = body_json
+        .get("expectedHash")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if file_path.is_empty() || patch_arr.is_none() || expected_hash.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "File path, patch, and expected hash required" })),
+        )
+            .into_response();
+    }
+    if !is_hex_str(&file_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invaild Path" })),
+        )
+            .into_response();
+    }
+    let decoded_key = match decode_hex_key(&file_path) {
+        Ok(k) => k,
+        Err((c, e)) => return (c, e).into_response(),
+    };
+
+    let patch = patch_arr.unwrap();
+    let expected_hash = expected_hash.unwrap();
+    let started = Instant::now();
+
+    let state_task = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        let _guard = write_guard;
+        let _q = state_task.storage_queue.lock().await;
+        let queue_ms = started.elapsed().as_millis() as u64;
+        execute_post_patch(
+            &state_task,
+            &file_path,
+            &decoded_key,
+            patch,
+            &expected_hash,
+            started,
+            queue_ms,
+        )
+        .await
+    });
+
+    match handle.await {
+        Ok(resp) => resp,
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Patch task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn execute_post_patch(
+    state: &Arc<AppState>,
+    file_path: &str,
+    decoded_key: &str,
+    mut patch: Vec<Value>,
+    expected_hash: &str,
+    started: Instant,
+    queue_ms: u64,
+) -> Response {
+    let mut stage_at = Instant::now();
+    let mut lap = || -> u64 {
+        let now = Instant::now();
+        let ms = now.duration_since(stage_at).as_millis() as u64;
+        stage_at = now;
+        ms
+    };
+
+    let is_main_db = decoded_key == DB_BLOB_KEY;
+
+    let has_cached = state
+        .cache
+        .lock()
+        .expect("cache lock")
+        .db_cache
+        .contains_key(file_path);
+    if !has_cached {
+        if is_main_db {
+            match load_db_cache_if_missing(state, false).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    state
+                        .cache
+                        .lock()
+                        .expect("cache lock")
+                        .db_cache
+                        .insert(file_path.to_string(), json!({}));
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Patch load failed: {e}") })),
+                    )
+                        .into_response();
+                }
+            }
+        } else {
+            let raw_opt = match state.db.lock().expect("db lock").kv_get(decoded_key) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Patch load failed: {e}") })),
+                    )
+                        .into_response();
+                }
+            };
+            let decoded = match raw_opt {
+                Some(raw) => match decode_risu_save(&raw) {
+                    Ok(v) => normalize_json(&v),
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": format!("Patch decode failed: {e}") })),
+                        )
+                            .into_response();
+                    }
+                },
+                None => json!({}),
+            };
+            state
+                .cache
+                .lock()
+                .expect("cache lock")
+                .db_cache
+                .insert(file_path.to_string(), decoded);
+        }
+    }
+
+    if is_main_db {
+        let violations = find_chat_internal_field_ops(&patch);
+        if !violations.is_empty() {
+            let current_etag = refresh_cached_db_etag(state, file_path);
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Patch rejected: chat-internal field ops not allowed for lazy-loaded chats",
+                    "code": "CHAT_GUARD_REJECTED",
+                    "chatGuardRejected": true,
+                    "currentEtag": current_etag,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut plugin_kv_ops = Vec::new();
+    if is_main_db {
+        let partition = partition_plugin_storage_ops(&patch);
+        if !partition.rejected.is_empty() {
+            let current_etag = refresh_cached_db_etag(state, file_path);
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Patch rejected: unsupported op on pluginCustomStorage",
+                    "code": "PLUGIN_STORAGE_OPS_REJECTED",
+                    "currentEtag": current_etag,
+                })),
+            )
+                .into_response();
+        }
+        plugin_kv_ops = partition.kv_ops;
+        patch = partition.rest;
+    }
+
+    lap();
+    let (server_hash, prev_doc) = {
+        let mut cache = state.cache.lock().expect("cache lock");
+        let doc = cache.db_cache.get(file_path).cloned().unwrap_or(json!({}));
+        let h = if is_main_db {
+            format!("{:x}", cache.patch_hash_cache.hash(&doc))
+        } else {
+            calculate_hash_hex(&doc)
+        };
+        (h, doc)
+    };
+    let hash_ms = lap();
+
+    if expected_hash != server_hash {
+        let mut current_etag = None;
+        let mut diag: Option<HashDiagnostics> = None;
+        if is_main_db {
+            current_etag = refresh_cached_db_etag(state, file_path);
+            let mut cache = state.cache.lock().expect("cache lock");
+            diag = Some(cache.patch_hash_cache.diagnostics(&prev_doc));
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Hash mismatch - data out of sync",
+                "code": "HASH_MISMATCH",
+                "currentEtag": current_etag,
+                "serverHash": server_hash,
+                "keyHashes": diag.as_ref().map(|d| &d.key_hashes),
+                "characterHashes": diag.as_ref().map(|d| &d.character_hashes),
+                "duplicateCharIds": diag.as_ref().map(|d| &d.duplicate_char_ids),
+            })),
+        )
+            .into_response();
+    }
+
+    if patch.is_empty() {
+        if let Err(e) = apply_plugin_kv_ops(state, &plugin_kv_ops) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Patch application failed: {e}") })),
+            )
+                .into_response();
+        }
+        let etag = if !plugin_kv_ops.is_empty() && is_main_db {
+            refresh_cached_db_etag(state, file_path)
+        } else if is_main_db {
+            state.cache.lock().expect("cache lock").db_etag.clone()
+        } else {
+            None
+        };
+        let mut resp = Map::new();
+        resp.insert("success".to_string(), Value::Bool(true));
+        resp.insert(
+            "appliedOperations".to_string(),
+            Value::Number((plugin_kv_ops.len() as u64).into()),
+        );
+        if let Some(et) = etag {
+            resp.insert("etag".to_string(), Value::String(et));
+        }
+        if let Some(w) = current_persist_warning(state) {
+            resp.insert(
+                "persistWarning".to_string(),
+                serde_json::to_value(w).unwrap_or(Value::Null),
+            );
+        }
+        return (StatusCode::OK, Json(Value::Object(resp))).into_response();
+    }
+
+    let (next, applied_len) = match apply_patch(&prev_doc, &patch) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[Patch] Error applying patch to {decoded_key}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Patch application failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let valid_root = if is_main_db {
+        next.is_object()
+    } else {
+        next.is_object() || next.is_array()
+    };
+    if !valid_root {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Patch must leave the document as an object" })),
+        )
+            .into_response();
+    }
+
+    if is_main_db {
+        let manifest_losses = find_asset_manifest_loss_owners(&prev_doc, &next);
+        if !manifest_losses.is_empty() {
+            let current_etag = refresh_cached_db_etag(state, file_path);
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Patch rejected: owner would lose its asset manifest without an inline asset list",
+                    "code": "ASSET_MANIFEST_GUARD_REJECTED",
+                    "assetManifestGuardRejected": true,
+                    "currentEtag": current_etag,
+                })),
+            )
+                .into_response();
+        }
+
+        let store_clone = state.cache.lock().expect("cache lock").full_chat_store.clone();
+        let conflict = {
+            let db = state.db.lock().expect("db lock");
+            find_archive_conflicts(
+                &db,
+                Some(&prev_doc),
+                &next,
+                Some(&patch),
+                store_clone.as_ref(),
+            )
+        };
+        match conflict {
+            Ok(Some(msg)) => {
+                let current_etag = refresh_cached_db_etag(state, file_path);
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!("Patch rejected: {msg}"),
+                        "code": "ARCHIVE_GUARD_REJECTED",
+                        "currentEtag": current_etag,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Patch application failed: {e}") })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+        }
+    }
+
+    {
+        let mut cache = state.cache.lock().expect("cache lock");
+        if is_main_db {
+            cache.patch_hash_cache.update(&next, &patch);
+            forget_listed_chat_posts(&mut cache, &next);
+        }
+        cache.db_cache.insert(file_path.to_string(), next);
+    }
+
+    if let Err(e) = apply_plugin_kv_ops(state, &plugin_kv_ops) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Patch application failed: {e}") })),
+        )
+            .into_response();
+    }
+
+    if is_main_db {
+        schedule_database_persist(state, "patch".to_string(), SAVE_INTERVAL_MS);
+    } else {
+        schedule_generic_key_persist(
+            state,
+            file_path.to_string(),
+            decoded_key.to_string(),
+            SAVE_INTERVAL_MS,
+        );
+    }
+
+    let apply_ms = lap();
+    let etag = if is_main_db {
+        refresh_cached_db_etag(state, file_path)
+    } else {
+        None
+    };
+    let etag_ms = lap();
+    let total_ms = started.elapsed().as_millis() as u64;
+    let last_persist_ms = state.cache.lock().expect("cache lock").last_db_persist_ms;
+
+    let mut timings = json!({
+        "queueMs": queue_ms,
+        "hashMs": hash_ms,
+        "applyMs": apply_ms,
+        "etagMs": etag_ms,
+        "totalMs": total_ms,
+    });
+    if let Some(lp) = last_persist_ms {
+        timings["lastPersistMs"] = Value::Number(lp.into());
+    }
+
+    let mut resp = Map::new();
+    resp.insert("success".to_string(), Value::Bool(true));
+    resp.insert(
+        "appliedOperations".to_string(),
+        Value::Number(((applied_len + plugin_kv_ops.len()) as u64).into()),
+    );
+    if let Some(et) = etag {
+        resp.insert("etag".to_string(), Value::String(et));
+    }
+    resp.insert("timings".to_string(), timings);
+    if let Some(w) = current_persist_warning(state) {
+        resp.insert(
+            "persistWarning".to_string(),
+            serde_json::to_value(w).unwrap_or(Value::Null),
+        );
+    }
+
+    (StatusCode::OK, Json(Value::Object(resp))).into_response()
+}
+
+fn refresh_cached_db_etag(state: &AppState, file_path: &str) -> Option<String> {
+    let doc_opt = state
+        .cache
+        .lock()
+        .expect("cache lock")
+        .db_cache
+        .get(file_path)
+        .cloned();
+    let doc = doc_opt?;
+    let encoded = encode_risu_save_legacy(&doc, false).ok()?;
+    let etag = compute_buffer_etag(&encoded);
+    state.cache.lock().expect("cache lock").db_etag = Some(etag.clone());
+    Some(etag)
+}
+
+fn apply_plugin_kv_ops(
+    state: &AppState,
+    ops: &[crate::patch::PluginKvOp],
+) -> Result<(), String> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let db = state.db.lock().expect("db lock");
+    for kv_op in ops {
+        let res = if kv_op.op == "remove" {
+            plugin_storage::remove(&db, &kv_op.key)
+        } else {
+            let val = kv_op.value.as_ref().unwrap_or(&Value::Null);
+            plugin_storage::set(&db, &kv_op.key, val)
+        };
+        if let Err(e) = res {
+            drop(db);
+            eprintln!("[Patch] Plugin-storage op failed after DB patch: {e}");
+            record_persist_failure(state, &e, None, "patch:plugin-storage");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+pub async fn post_db_flush(State(state): State<Arc<AppState>>) -> Response {
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
+    let _q = state.storage_queue.lock().await;
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
+    if let Err(e) = flush_pending_db(&state, "flush").await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response();
+    }
+    let etag = state.cache.lock().expect("cache lock").db_etag.clone();
+    (
+        StatusCode::OK,
+        Json(json!({ "success": true, "etag": etag })),
+    )
+        .into_response()
+}
+
+pub async fn get_asset_by_hex_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(hex_key): AxumPath<String>,
+) -> Response {
+    if !is_hex_str(&hex_key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Body::empty(),
+        )
+            .into_response();
+    }
+    let key = match decode_hex_key(&hex_key) {
+        Ok(k) => k,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Body::empty(),
+            )
+                .into_response();
+        }
+    };
+    if !ALLOWED_ASSET_KEY_PREFIXES
+        .iter()
+        .any(|p| key.starts_with(p))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "Forbidden asset key" })),
+        )
+            .into_response();
+    }
+
+    if let Some(id) = key.strip_prefix("inlay/") {
+        if let Some(file) = read_inlay_file(&state.inlay_dir, id) {
+            let etag = format!("\"{}\"", file.mtime_ms);
+            if header_str(&headers, "if-none-match") == Some(etag.as_str()) {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    Body::empty(),
+                )
+                    .into_response();
+            }
+            let mime = safe_asset_mime(file.mime);
+            let mut rh = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&mime) {
+                rh.insert(header::CONTENT_TYPE, hv);
+            }
+            rh.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            );
+            rh.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            rh.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                rh.insert(header::ETAG, hv);
+            }
+            return (StatusCode::OK, rh, Body::from(file.buffer)).into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            Body::empty(),
+        )
+            .into_response();
+    }
+
+    if let Some(id) = key.strip_prefix("inlay_thumb/") {
+        let Some(sidecar) = read_inlay_sidecar(&state.inlay_dir, id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if sidecar.kind != "image" || !THUMB_IMAGE_EXTS.contains(&sidecar.ext.as_str()) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(file_path) = resolve_inlay_file_path(&state.inlay_dir, id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CACHE_CONTROL, "no-store")],
+                Body::empty(),
+            )
+                .into_response();
+        };
+        let Ok(meta) = fs::metadata(&file_path) else {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CACHE_CONTROL, "no-store")],
+                Body::empty(),
+            )
+                .into_response();
+        };
+        let etag = format!("\"thumb-{}\"", crate::inlays::mtime_ms(&meta));
+        if header_str(&headers, "if-none-match") == Some(etag.as_str()) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Body::empty(),
+            )
+                .into_response();
+        }
+        // Phase 3 adds pure-Rust WebP thumbnail synthesis; serve pre-cached thumbnail if present.
+        if let Ok(thumb_path) =
+            get_inlay_thumb_path(&state.inlay_dir, id, &inlay_source_version(&meta))
+        {
+            if let Ok(thumb_bytes) = fs::read(&thumb_path) {
+                let mut rh = HeaderMap::new();
+                rh.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+                rh.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                );
+                rh.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                rh.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'none'; sandbox"),
+                );
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    rh.insert(header::ETAG, hv);
+                }
+                return (StatusCode::OK, rh, Body::from(thumb_bytes)).into_response();
+            }
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            Body::empty(),
+        )
+            .into_response();
+    }
+
+    let (updated_at, data_opt) = {
+        let db = state.db.lock().expect("db lock");
+        let upd = match db.kv_get_updated_at(&key) {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Body::empty(),
+                )
+                    .into_response();
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let etag_check = format!("\"{upd}\"");
+        if header_str(&headers, "if-none-match") == Some(etag_check.as_str()) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Body::empty(),
+            )
+                .into_response();
+        }
+        let d = match db.kv_get(&key) {
+            Ok(d) => d,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        (upd, d)
+    };
+
+    let Some(raw_data) = data_opt else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            Body::empty(),
+        )
+            .into_response();
+    };
+    let etag = format!("\"{updated_at}\"");
+    let (binary, ct) = resolve_asset_payload(&key, &raw_data);
+    let safe_ct = safe_asset_mime(&ct);
+    let mut rh = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&safe_ct) {
+        rh.insert(header::CONTENT_TYPE, hv);
+    }
+    rh.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    rh.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    rh.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        rh.insert(header::ETAG, hv);
+    }
+    (StatusCode::OK, rh, Body::from(binary)).into_response()
+}
+
+pub async fn get_plugin_storage_index(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let res = {
+        let db = state.db.lock().expect("db lock");
+        let entries = plugin_storage::list(&db);
+        let migrated = plugin_storage::is_migrated(&db);
+        entries.and_then(|e| migrated.map(|m| (e, m)))
+    };
+    match res {
+        Ok((entries, migrated)) => (
+            StatusCode::OK,
+            Json(json!({ "entries": entries, "migrated": migrated })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_plugin_storage_all(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let entries = {
+        let db = state.db.lock().expect("db lock");
+        plugin_storage::entries_raw(&db)
+    };
+    let rows = match entries {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut out = String::new();
+    for entry in rows {
+        if let Ok(line) = serde_json::to_string(&[entry.key, entry.text]) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        Body::from(out),
+    )
+        .into_response();
+    resp.extensions_mut().insert(crate::router::CompressNdjson);
+    resp
+}
