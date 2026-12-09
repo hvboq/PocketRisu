@@ -2,6 +2,7 @@ use crate::config::ENV_BACKEND_CA_CERT;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio_tungstenite::Connector;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -51,22 +52,70 @@ struct HealthzPayload {
     status: Option<String>,
 }
 
-pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> {
+pub(crate) struct BackendCa {
+    pub(crate) certificate: reqwest::Certificate,
+    pub(crate) websocket_connector: Connector,
+}
+
+pub(crate) fn load_backend_ca(path: &Path) -> Result<BackendCa, String> {
     let pem = std::fs::read(path).map_err(|err| {
         format!(
             "Failed to read custom CA certificate '{}': {err}",
             path.display()
         )
     })?;
-    reqwest::Certificate::from_pem(&pem).map_err(|err| {
+    let parse_error = |err: String| {
         format!(
             "Failed to parse PEM CA certificate '{}': {err}",
             path.display()
         )
+    };
+    let certificate =
+        reqwest::Certificate::from_pem(&pem).map_err(|err| parse_error(err.to_string()))?;
+    let websocket_connector = build_websocket_connector(&pem).map_err(parse_error)?;
+    Ok(BackendCa {
+        certificate,
+        websocket_connector,
     })
 }
 
-pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
+#[cfg(windows)]
+fn build_websocket_connector(pem: &[u8]) -> Result<Connector, String> {
+    let cert = native_tls::Certificate::from_pem(pem).map_err(|err| err.to_string())?;
+    let mut builder = native_tls::TlsConnector::builder();
+    builder.add_root_certificate(cert);
+    builder
+        .build()
+        .map(Connector::NativeTls)
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(not(windows))]
+fn build_websocket_connector(pem: &[u8]) -> Result<Connector, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        roots
+            .add(cert.map_err(|err| err.to_string())?)
+            .map_err(|err| err.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("no certificates found in PEM".into());
+    }
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Connector::Rustls(std::sync::Arc::new(config)))
+}
+
+pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> {
+    load_backend_ca(path).map(|ca| ca.certificate)
+}
+
+pub(crate) fn load_backend_ca_from_env() -> Result<Option<BackendCa>, String> {
     let Ok(raw) = std::env::var(ENV_BACKEND_CA_CERT) else {
         return Ok(None);
     };
@@ -74,7 +123,11 @@ pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, St
     if trimmed.is_empty() {
         return Ok(None);
     }
-    load_custom_ca_cert(Path::new(trimmed)).map(Some)
+    load_backend_ca(Path::new(trimmed)).map(Some)
+}
+
+pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
+    load_backend_ca_from_env().map(|ca| ca.map(|ca| ca.certificate))
 }
 
 pub fn build_probe_client_with_ca(

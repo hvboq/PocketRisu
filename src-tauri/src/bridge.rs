@@ -5,7 +5,7 @@ use crate::config::{
     STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
 use crate::probe::{
-    build_probe_client_with_ca, load_custom_ca_cert_from_env, probe_backend, ProbeOutcome,
+    build_probe_client_with_ca, load_backend_ca_from_env, probe_backend, BackendCa, ProbeOutcome,
 };
 use crate::setup_page::render_setup_page;
 use axum::body::Body;
@@ -82,6 +82,7 @@ struct SharedBridgeCore {
     asset_source: AssetSource,
     proxy_client: reqwest::Client,
     probe_client: reqwest::Client,
+    backend_ws_connector: Option<tokio_tungstenite::Connector>,
     desktop_token: String,
     app_version: String,
     addr_file: Option<PathBuf>,
@@ -222,6 +223,13 @@ async fn bind_control_listener(
 }
 
 pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String> {
+    start_bridge_with_ca(options, load_backend_ca_from_env()?).await
+}
+
+async fn start_bridge_with_ca(
+    options: BridgeOptions,
+    custom_ca: Option<BackendCa>,
+) -> Result<BridgeHandle, String> {
     let resolved = resolve_backend_config(
         &options.config_dir,
         options.env_backend_url.as_deref(),
@@ -237,7 +245,10 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let (control_tcp, control_addr, control_origin) =
         bind_control_listener(fixed_port, &reserved_for_control).await?;
 
-    let ca_cert = load_custom_ca_cert_from_env()?;
+    let (ca_cert, backend_ws_connector) = match custom_ca {
+        Some(ca) => (Some(ca.certificate), Some(ca.websocket_connector)),
+        None => (None, None),
+    };
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .no_gzip()
@@ -264,6 +275,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         asset_source: options.asset_source,
         proxy_client,
         probe_client,
+        backend_ws_connector,
         desktop_token: desktop_token.clone(),
         app_version: options.app_version,
         addr_file: options.addr_file,
@@ -1305,9 +1317,14 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         }
     }
 
+    let connector = if cookie_prefix.is_some() {
+        state.core.backend_ws_connector.clone()
+    } else {
+        None
+    };
     let connect_res = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio_tungstenite::connect_async(upstream_req),
+        tokio_tungstenite::connect_async_tls_with_config(upstream_req, None, false, connector),
     )
     .await;
     let (upstream_stream, upstream_resp) = match connect_res {
@@ -1877,6 +1894,128 @@ fn build_static_asset_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn custom_ca_enables_https_and_wss_without_disabling_tls_verification() {
+        use hyper::server::conn::http1;
+        use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+
+        const CERT: &[u8] = include_bytes!("../tests/fixtures/backend-cert.pem");
+        const KEY: &[u8] = include_bytes!("../tests/fixtures/backend-key.pem");
+        #[cfg(windows)]
+        let acceptor = {
+            let identity = native_tls::Identity::from_pkcs8(CERT, KEY).unwrap();
+            tokio_native_tls::TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap())
+        };
+        #[cfg(not(windows))]
+        let acceptor = {
+            use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+            let certs = vec![CertificateDer::from_pem_slice(CERT).unwrap()];
+            let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            tokio_rustls::TlsAcceptor::from(Arc::new(config))
+        };
+
+        let backend: Router = Router::new()
+            .route(
+                "/api/test_auth",
+                get(|| async { Json(serde_json::json!({ "status": "unset" })) }),
+            )
+            .route(
+                "/proxy-stream-jobs/test/ws",
+                get(|ws: WebSocketUpgrade| async {
+                    ws.on_upgrade(|mut upstream| async move {
+                        if let Some(Ok(message)) = upstream.recv().await {
+                            upstream.send(message).await.unwrap();
+                        }
+                    })
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_url = format!("https://{}", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let service = TowerToHyperService::new(backend.clone());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(stream).await {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let options = |profile| BridgeOptions {
+            fixed_port: None,
+            config_dir: temp.path().join(profile),
+            env_backend_url: Some(backend_url.clone()),
+            asset_source: AssetSource::Directory(temp.path().to_path_buf()),
+            app_version: "test".into(),
+            addr_file: None,
+        };
+        let ws_url = |bridge: &BridgeHandle| format!("ws://{}/proxy-stream-jobs/test/ws", bridge.addr);
+        let bridge = start_bridge_with_ca(options("default-roots"), None)
+            .await
+            .unwrap();
+        let failure = tokio_tungstenite::connect_async(ws_url(&bridge))
+            .await
+            .unwrap_err();
+        let TungsteniteError::Http(response) = failure else {
+            panic!("expected the bridge to reject the upstream TLS connection: {failure}");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        drop(bridge);
+
+        let ca_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/backend-ca.pem");
+        let ca = crate::probe::load_backend_ca(&ca_path).unwrap();
+        let bridge = start_bridge_with_ca(options("custom-ca"), Some(ca))
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        let probe: serde_json::Value = client
+            .get(format!("{}/__desktop/api/status", bridge.control_base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(probe["probe"]["kind"], "compatible");
+        let proxied: serde_json::Value = client
+            .get(format!("{}/api/test_auth", bridge.base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(proxied["status"], "unset");
+
+        let (mut websocket, _) = tokio_tungstenite::connect_async(ws_url(&bridge))
+            .await
+            .unwrap();
+        let message = TungsteniteMessage::Text("custom-root".into());
+        websocket.send(message.clone()).await.unwrap();
+        let echo = tokio::time::timeout(Duration::from_secs(5), websocket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo, message);
+        mock.abort();
+    }
 
     #[test]
     fn backend_path_matching_is_segment_aware() {
