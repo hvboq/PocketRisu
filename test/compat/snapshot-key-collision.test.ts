@@ -48,7 +48,7 @@ describe('pre-import snapshot', () => {
     expect(chars.characters).toHaveLength(1)
   })
 
-  test('a server whose clock went back still keeps its new pre-import snapshot', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('a server whose clock went back still keeps its new pre-import snapshot', async () => {
     // First run: a snapshot of a one-character library, at the real time.
     const first = await spawnServer()
     servers.push(first)

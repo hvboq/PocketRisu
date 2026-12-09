@@ -1,3 +1,6 @@
+import { acquireCharacterMaintenance, releaseCharacterMaintenance, notifyDatabaseRebased } from './process/generationState'
+import { forgetCharacter } from './status/replyActivity'
+import { forgetCharacterConflicts } from './status/chatSyncConflict'
 /**
  * Character archive — shown to users as "deactivate / activate".
  *
@@ -71,8 +74,9 @@ function bulletList(names: string[], max = 5): string {
  * Returns true when the character was deactivated.
  */
 export async function archiveCharacter(index: number, arg: { skipConfirm?: boolean; trash?: boolean; trashedAt?: number; silent?: boolean } = {}): Promise<boolean> {
-    const char = DBState.db.characters[index]
+    let char = DBState.db.characters[index]
     if (!char?.chaId) return false
+    const chaId = char.chaId
     const name = char.name || 'Unnamed'
     // skipConfirm: bulk callers (character manager) confirm once for the whole set.
     // trash: the trash is "deactivated + trashedAt marker" — same server row,
@@ -82,6 +86,12 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
     // acceptLostChats: chats whose body the server no longer has (lost before
     // this build) are stored as the empty chats they already show as. The
     // trash accepts that outright; a deactivation asks first.
+    char = DBState.db.characters.find(c => c?.chaId === chaId)
+    if (!char) return false
+    if (!acquireCharacterMaintenance(char.chaId, char.chats.map(c => c.id))) {
+        if (!arg.silent) alertError('This character is busy.')
+        return false
+    }
     const run = async (acceptLostChats: boolean) => {
         // A chat without an id is never uploaded by the save path; give it
         // one so its body reaches the server with the save below.
@@ -108,6 +118,8 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
         db.nodeOnlyArchivedCharacters.push(stub)
         const selectedIndex = get(selectedCharID)
         db.characters.splice(idx, 1)
+        forgetCharacter(char.chaId)
+        forgetCharacterConflicts(char.chaId)
         checkCharOrder()
         requiresFullEncoderReload.state = true
         // Keep whatever else was selected (bulk actions and the boot-time
@@ -115,6 +127,7 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
         // character itself loses the selection. Indices after `idx` shift by one.
         if (selectedIndex === idx || selectedIndex < 0) deselectCharacter()
         else if (selectedIndex > idx) selectedCharID.set(selectedIndex - 1)
+        notifyDatabaseRebased()
         // Until this save lands the server still sees the character active.
         // The overlay stays up meanwhile; activation also waits for it.
         if (arg.silent) {
@@ -140,6 +153,8 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
         if (!(error instanceof CharacterArchiveError && error.code === 'ARCHIVE_CHATS_UNAVAILABLE')) return fail(error)
         if (!await alertConfirm(language.deactivateCharacterLostChats(name, error.chats.length, bulletList(error.chats)))) return false
         return await attempt(true).catch(fail)
+    } finally {
+        releaseCharacterMaintenance(char.chaId)
     }
 }
 
@@ -189,6 +204,11 @@ function applyArchived(successes: { chaId: string; stub: any }[], trash: boolean
         const idx = db.characters.findIndex((c) => c?.chaId === selectedChaId)
         if (idx !== get(selectedCharID)) selectedCharID.set(idx)
     }
+    for (const id of moved) {
+        forgetCharacter(id)
+        forgetCharacterConflicts(id)
+    }
+    notifyDatabaseRebased()
     return moved.size
 }
 
@@ -203,6 +223,7 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
     if (bulkArchiveRunning) throw new Error(language.bulkArchiveBusy)
     bulkArchiveRunning = true
     const outcome: BulkArchiveOutcome = { done: 0, failed: [], lost: [], stopped: false }
+    const reserved: string[] = []
     const trash = !!arg.trash
     const progress = (done: number, total: number) =>
         loadingOverlayStore.set({ active: true, text: language.bulkArchiveProgress(done, total, trash), onCancel: null })
@@ -212,6 +233,11 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
         for (const chaId of new Set(chaIds)) {
             const char = DBState.db.characters.find((c) => c?.chaId === chaId)
             if (!char) continue
+            if (!acquireCharacterMaintenance(chaId, char.chats.map(c => c.id))) {
+                outcome.failed.push({ chaId, name: char.name, reason: 'Character is busy.' })
+                continue
+            }
+            reserved.push(chaId)
             names.set(chaId, char.name || 'Unnamed')
             targets.push(chaId)
             // Same as a single deactivation: a chat without an id is never
@@ -252,6 +278,7 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
         return outcome
     } finally {
         loadingOverlayStore.set({ active: false, text: '', onCancel: null })
+        for (const id of reserved) releaseCharacterMaintenance(id)
         bulkArchiveRunning = false
     }
 }

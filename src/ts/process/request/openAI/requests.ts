@@ -4,9 +4,12 @@ import { getDatabase } from "src/ts/storage/database.svelte"
 import { LLMFlags, LLMFormat } from "src/ts/model/modellist"
 import { strongBan, tokenizeNum } from "src/ts/tokenizer"
 import { getFreeOpenRouterModels } from "src/ts/model/openrouter"
-import { fetchNative, globalFetch, textifyReadableStream } from "src/ts/globalApi.svelte"
+import { fetchNative, globalFetch, textifyReadableStream, type FetchNativeArgs } from "src/ts/globalApi.svelte"
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork"
+import { ProxyJobRequestError } from "src/ts/network/proxyJobWs"
 import { simplifySchema } from "src/ts/util"
+import { isNoRetryJobError } from '../jobFetch'
+import { CLASSIC_OPENAI_JOB_ADAPTER, createClassicOpenAiStream } from './classicOpenAiStream'
 
 interface LocalNetworkRequestOptions {
     networkRoute?: 'auto' | 'local_network'
@@ -23,6 +26,47 @@ function getLocalNetworkRequestOptions(url: string, force: boolean = false): Loc
     }
 }
 
+function classicLocalModelJob(
+    arg: RequestDataArgumentExtended,
+    db: ReturnType<typeof getDatabase>,
+    timeoutMs: number | undefined,
+): FetchNativeArgs['localModelJob'] {
+    const ownerCharId = arg.currentChar?.chaId
+    const { chatId: generationId, realChatId, deferClaim, generationInfo, saveChatBeforeClassicJob } = arg
+    if (!db.nodeOnlyServerSideRequests || !saveChatBeforeClassicJob || arg.mode !== 'model'
+        || arg.aiModel !== 'reverse_proxy' || arg.modelInfo.format !== LLMFormat.OpenAICompatible
+        || !ownerCharId || !generationId || !realChatId || !deferClaim
+        || arg.multiGen || arg.tools?.length || arg.extractJson || arg.escape || arg.imageResponse
+        || db.reverseProxyOobaMode || db.removeIncompleteResponse
+        || arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)) return
+
+    return (body) => {
+        // Body interceptors can change the request after the initial eligibility check.
+        let request
+        try {
+            request = JSON.parse(body)
+        } catch {
+            return
+        }
+        if (request?.stream !== true || (request.n !== undefined && request.n !== 1)
+            || request.tools?.length || request.functions?.length || request.tool_choice || request.function_call
+            || (request.response_format && request.response_format.type !== 'text')) return
+
+        return {
+            realChatId, ownerCharId, generationId, deferClaim, timeoutMs,
+            saveChatBeforeStart: saveChatBeforeClassicJob,
+            jobKind: 'main',
+            adapterKind: CLASSIC_OPENAI_JOB_ADAPTER,
+            model: typeof request.model === 'string' ? request.model : undefined,
+            modelLabel: generationInfo?.model,
+            inputTokens: generationInfo?.inputTokens,
+            outputTokens: generationInfo?.outputTokens,
+            maxContext: generationInfo?.maxContext,
+            streaming: true,
+        }
+    }
+}
+
 import { extractJSON, getOpenAIJSONSchema } from "../../templates/jsonSchema"
 import { applyChatTemplate } from "../../templates/chatTemplate"
 import { supportsInlayImage } from "../../files/inlays"
@@ -36,7 +80,7 @@ import type { Contents, OpenAIChatExtra, OpenAIChatFull, ResponseInputItem, Resp
 export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     let formatedChat:OpenAIChatExtra[] = []
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
 
     const processToolCalls = async (text:string, originalMessage:any) => {
@@ -287,7 +331,7 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
                 safe_prompt: false,
                 max_tokens: arg.maxTokens,
             }, ['temperature', 'presence_penalty', 'frequency_penalty', 'top_p'], {}, arg.mode, {
-                modelId: arg.modelInfo.id
+                settings: db, modelId: arg.modelInfo.id
             } ),
             headers: {
                 "Authorization": "Bearer " + (arg.key ?? db.mistralKey),
@@ -437,7 +481,7 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
 
         if(db.useInstructPrompt){
             delete body.messages
-            const prompt = applyChatTemplate(formated)
+            const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: arg.currentChar, chat: arg.currentChat })
             body.prompt = prompt
         }
     }
@@ -448,7 +492,7 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
         {},
         arg.mode,
         {
-            modelId: arg.modelInfo.id
+            settings: db, modelId: arg.modelInfo.id
         }
     )
 
@@ -550,7 +594,7 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
         body.n = db.genTime
     }
     if(aiModel === 'reverse_proxy' || aiModel.startsWith('xcustom:::')){
-        body = applyAdditionalParameters(body, headers, getAdditionalParameters(aiModel))
+        body = applyAdditionalParameters(body, headers, getAdditionalParameters(aiModel, db))
     }
 
     if(arg.useStreaming){
@@ -566,40 +610,58 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
                 })
             }
         }
-        const da = await fetchNative(replacerURL, {
-            body: JSON.stringify(body),
-            method: "POST",
-            headers: headers,
-            signal: arg.abortSignal,
-            chatId: arg.chatId,
-            interceptor: 'openai_streaming',
-            logCategory: 'llm',
-            logSource: arg.logSource ?? toLogSource(arg.mode),
-            logModel: arg.modelInfo?.id,
-            ...getLocalNetworkRequestOptions(replacerURL, arg.forceLocalNetwork),
-        })
+        const network = getLocalNetworkRequestOptions(replacerURL, arg.forceLocalNetwork)
+        let jobTransport = false
+        let da: Response
+        try {
+            da = await fetchNative(replacerURL, {
+                body: JSON.stringify(body),
+                method: "POST",
+                headers: headers,
+                signal: arg.abortSignal,
+                chatId: arg.chatId,
+                interceptor: 'openai_streaming',
+                logCategory: 'llm',
+                logSource: arg.logSource ?? toLogSource(arg.mode),
+                logModel: arg.modelInfo?.id,
+                ...network,
+                localModelJob: network.networkRoute === 'local_network'
+                    ? classicLocalModelJob(arg, db, network.requestTimeoutMs)
+                    : undefined,
+                onLogRoute: (route) => { jobTransport = route === 'job' },
+            })
+        } catch (error) {
+            if (error instanceof ProxyJobRequestError || isNoRetryJobError(error)) {
+                return { type: 'fail', noRetry: true, result: String(error) }
+            }
+            throw error
+        }
 
         if(da.status !== 200){
             return {
                 type: "fail",
+                noRetry: jobTransport,
                 result: await textifyReadableStream(da.body)
             }
         }
 
-        if (!da.headers.get('Content-Type').includes('text/event-stream')){
+        if (!da.headers.get('Content-Type')?.includes('text/event-stream')){
             return {
                 type: "fail",
+                noRetry: jobTransport,
                 result: await textifyReadableStream(da.body)
             }
         }
 
-        const transtream = getTranStream(arg)
+        // A recoverable text job must never start a second request due to an
+        // unsolicited tool call in the provider stream.
+        const transtream = jobTransport ? createClassicOpenAiStream({ textOnly: true }) : getTranStream(arg)
 
-        da.body.pipeTo(transtream.writable)
+        void da.body.pipeTo(transtream.writable).catch(() => {})
 
         return {
             type: 'streaming',
-            result: wrapToolStream(transtream.readable, body, headers, replacerURL, arg)
+            result: jobTransport ? transtream.readable : wrapToolStream(transtream.readable, body, headers, replacerURL, arg)
         }
     }
 
@@ -624,7 +686,7 @@ export async function requestOpenAI(arg:RequestDataArgumentExtended):Promise<req
 
 async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<string,string>, arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const res = await globalFetch(replacerURL, {
         logCategory: 'llm',
         logSource: arg.logSource ?? toLogSource(arg.mode),
@@ -733,7 +795,7 @@ async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<str
                             }
                             else{
                                 const parsed = functionArgs
-                                const x = (await callTool(tool.name, parsed)).filter(m => m.type === 'text')
+                                const x = (await callTool(tool.name, parsed, { char: arg.currentChar, chat: arg.currentChat })).filter(m => m.type === 'text')
                                 if(x.length > 0){
                                     messages.push({
                                         role: 'tool',
@@ -856,7 +918,7 @@ async function requestHTTPOpenAI(replacerURL:string,body:any, headers:Record<str
 
 export async function requestOpenAILegacyInstruct(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const maxTokens = arg.maxTokens
     const temperature = arg.temperature
     const prompt = formated.filter(m => m.content?.trim()).map(m => {
@@ -928,7 +990,7 @@ export async function requestOpenAILegacyInstruct(arg:RequestDataArgumentExtende
 export async function requestOpenAIResponseAPI(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
 
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
     const maxTokens = arg.maxTokens
 
@@ -1002,7 +1064,7 @@ export async function requestOpenAIResponseAPI(arg:RequestDataArgumentExtended):
         tools: [],
         store: false
     }, ['temperature', 'top_p'], {}, arg.mode, {
-        modelId: arg.modelInfo.id
+        settings: db, modelId: arg.modelInfo.id
     })
 
     let requestURL = arg.customURL ?? "https://api.openai.com/v1/responses"
@@ -1118,159 +1180,14 @@ export async function requestOpenAIResponseAPI(arg:RequestDataArgumentExtended):
     }
 }
 
-function getTranStream(arg:RequestDataArgumentExtended):TransformStream<Uint8Array, StreamResponseChunk> {
-    let dataUint:Uint8Array|Buffer = new Uint8Array([])
-    let reasoningContent = ""
-    const db = getDatabase()
-
-    const appendStreamingFragment = (current:string, incoming?:string) => {
-        if(!incoming){
-            return current
-        }
-        if(incoming.length > current.length && incoming.startsWith(current)){
-            return incoming
-        }
-        return current + incoming
-    }
-
-    return new TransformStream<Uint8Array, StreamResponseChunk>({
-        transform(chunk, control) {
-            const combined = new Uint8Array(dataUint.length + chunk.length);
-            combined.set(dataUint, 0);
-            combined.set(chunk, dataUint.length);
-            dataUint = Buffer.from(combined);
-            let JSONreaded:{[key:string]:string} = {}
-            reasoningContent = ""
-                        try {
-                const datas = dataUint.toString().split('\n')
-                let readed:{[key:string]:string} = {}
-                for(const data of datas){
-                    if(data.startsWith("data: ")){
-                        try {
-                            const rawChunk = data.replace("data: ", "")
-                            if(rawChunk === "[DONE]"){
-                                if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                                        reasoningContent = p1
-                                        return ""
-                                    })
-                
-                                    if(reasoningContent){
-                                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
-                                    }
-                                }                
-                                if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
-                                    for(const key in readed){
-                                        const extracted = extractJSON(readed[key], arg.extractJson)
-                                        JSONreaded[key] = extracted
-                                    }
-                                    console.log(JSONreaded)
-                                    control.enqueue(JSONreaded)
-                                }
-                                else if(reasoningContent){
-                                    control.enqueue({
-                                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
-                                    })
-                                }
-                                else{
-                                    control.enqueue(readed)
-                                }
-                                return
-                            }
-                            const choices = JSON.parse(rawChunk).choices
-                            for(const choice of choices){
-                                const chunk = choice.delta.content ?? choice.text
-                                if(chunk){
-                                    if(arg.multiGen){
-                                        const ind = choice.index.toString()
-                                        if(!readed[ind]){
-                                            readed[ind] = ""
-                                        }
-                                        readed[ind] = appendStreamingFragment(readed[ind], chunk)
-                                    }
-                                    else{
-                                        if(!readed["0"]){
-                                            readed["0"] = ""
-                                        }
-                                        readed["0"] = appendStreamingFragment(readed["0"], chunk)
-                                    }
-                                }
-                                // Check for tool calls in the delta
-                                if(choice?.delta?.tool_calls){
-                                    if(!readed["__tool_calls"]){
-                                        readed["__tool_calls"] = JSON.stringify({})
-                                    }
-                                    const toolCallsData = JSON.parse(readed["__tool_calls"])
-                                    
-                                    for(const toolCall of choice.delta.tool_calls) {
-                                        const index = toolCall.index ?? 0
-                                        const toolCallId = toolCall.id
-                                        
-                                        // Initialize tool call data if not exists
-                                        if(!toolCallsData[index]) {
-                                            toolCallsData[index] = {
-                                                id: toolCallId || null,
-                                                type: 'function',
-                                                function: {
-                                                    name: null,
-                                                    arguments: ''
-                                                }
-                                            }
-                                        }
-                                        
-                                        // Update tool call data incrementally
-                                        if(toolCall.id) {
-                                            toolCallsData[index].id = toolCall.id
-                                        }
-                                        if(toolCall.function?.name) {
-                                            toolCallsData[index].function.name = toolCall.function.name
-                                        }
-                                        if(toolCall.function?.arguments) {
-                                            toolCallsData[index].function.arguments = appendStreamingFragment(toolCallsData[index].function.arguments, toolCall.function.arguments)
-                                        }
-                                    }
-                                    
-                                    readed["__tool_calls"] = JSON.stringify(toolCallsData)
-                                }
-                                const reasoningDelta = choice?.delta?.reasoning_content ?? choice?.delta?.reasoning
-                                if(reasoningDelta){
-                                    reasoningContent = appendStreamingFragment(reasoningContent, reasoningDelta)
-                                }
-                            }
-                        } catch (error) {}
-                    }
-                }
-                
-                if(arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput)){
-                    readed["0"] = readed["0"].replace(/(.*)\<\/think\>/gms, (m, p1) => {
-                        reasoningContent = p1
-                        return ""
-                    })
-
-                    if(reasoningContent){
-                        reasoningContent = reasoningContent.replace(/\<think\>/gm, '')
-                    }
-                }
-                if(arg.extractJson && (db.jsonSchemaEnabled || arg.schema)){
-                    for(const key in readed){
-                        const extracted = extractJSON(readed[key], arg.extractJson)
-                        JSONreaded[key] = extracted
-                    }
-                    console.log(JSONreaded)
-                    control.enqueue(JSONreaded)
-                }
-                else if(reasoningContent){
-                    control.enqueue({
-                        "0": `<Thoughts>\n${reasoningContent}\n</Thoughts>\n${readed["0"]}`
-                    })
-                }
-                else{
-                    control.enqueue(readed)
-                }
-            } catch (error) {
-                
-            }
-        }        
+function getTranStream(arg: RequestDataArgumentExtended): TransformStream<Uint8Array, StreamResponseChunk> {
+    const db = arg.settings ?? getDatabase()
+    return createClassicOpenAiStream({
+        multiGen: arg.multiGen,
+        deepSeekThinkingOutput: arg.modelInfo.flags.includes(LLMFlags.deepSeekThinkingOutput),
+        extract: arg.extractJson && (db.jsonSchemaEnabled || arg.schema)
+            ? (text) => extractJSON(text, arg.extractJson)
+            : undefined,
     })
 }
 
@@ -1284,7 +1201,7 @@ function wrapToolStream(
     return new ReadableStream<StreamResponseChunk>({
         async start(controller) {
 
-            const db = getDatabase()
+            const db = arg.settings ?? getDatabase()
             let reader = stream.getReader()
             let prefix = ''
             let lastValue
@@ -1333,7 +1250,7 @@ function wrapToolStream(
                                     }
                                     else{
                                         const parsed = functionArgs
-                                        const x = (await callTool(tool.name, parsed)).filter(m => m.type === 'text')
+                                        const x = (await callTool(tool.name, parsed, { char: arg.currentChar, chat: arg.currentChat })).filter(m => m.type === 'text')
                                         if(x.length > 0){
                                             messages.push({
                                                 role: 'tool',

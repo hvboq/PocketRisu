@@ -1,10 +1,11 @@
+import type { ChatTarget } from './sendTarget'
 import { writeInlayImage } from "./files/inlays";
 import type { character } from "../storage/database.svelte";
 import { generateAIImage } from "./stableDiff";
 
 const imggenRegex = [/<ImgGen="(.+?)">/gi, /{{ImgGen="(.+?)"}}/gi] as const
 
-export function runInlayScreen(char:character, data:string):{text:string, promise?:Promise<string>} {
+export function runInlayScreen(char:character, data:string, owner?: ChatTarget):{text:string, promise?:Promise<string>} {
     if(char.inlayViewScreen){      
         if(char.viewScreen === 'emotion'){
             return {text: data.replace(/<Emotion="(.+?)">/gi, '{{emotion::$1}}')}
@@ -25,7 +26,7 @@ export function runInlayScreen(char:character, data:string):{text:string, promis
                                 }
                                 const imgHTML = new Image()
                                 imgHTML.src = v
-                                const inlay = await writeInlayImage(imgHTML)
+                                const inlay = await writeInlayImage(imgHTML, { owner })
                                 return `{{inlay::${inlay}}}`
                             })())
                             return match

@@ -18,7 +18,7 @@ use crate::archive_guards::{
 };
 use crate::auth::{check_active_session, check_auth};
 use crate::backup::{estimate_server_backup_size, is_valid_backup_filename};
-use crate::chat_store::{db_hex_key, ensure_chat_store, flush_pending_db, load_db_cache_if_missing};
+use crate::chat_store::{db_hex_key, ensure_chat_store_for_read, flush_pending_db, load_db_cache_if_missing};
 use crate::chunk_store::now_ms;
 use crate::db::{KvEntrySize, DB_BLOB_KEY};
 use crate::disk_space::{disk_free_stat, same_filesystem};
@@ -570,7 +570,7 @@ pub async fn get_db_stats_characters(
     if let Err((code, err)) = check_auth(&state, &headers) {
         return (code, err).into_response();
     }
-    if let Err(e) = ensure_chat_store(&state) {
+    if let Err(e) = ensure_chat_store_for_read(&state).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -692,7 +692,7 @@ pub async fn get_db_stats_characters(
             let mut chat_bytes = 0usize;
             if let Some(char_chats) = full_chat_store.as_ref().and_then(|s| s.get(cha_id)) {
                 for chat in char_chats.values() {
-                    if let Ok(s) = serde_json::to_string(chat) {
+                    if let Ok(s) = serde_json::to_string(&chat.value) {
                         chat_bytes += s.len();
                     }
                 }
@@ -801,7 +801,7 @@ pub async fn get_db_stats_characters(
         orphan = json!({ "count": cnt, "totalSize": sz, "available": true });
     }
 
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let characters: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
 
     (
@@ -909,7 +909,7 @@ pub async fn get_db_stats_modules(
             ));
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let modules: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
     let etag = state.cache.lock().expect("cache lock").db_etag.clone();
     (StatusCode::OK, Json(json!({ "modules": modules, "etag": etag }))).into_response()
@@ -926,10 +926,24 @@ pub async fn post_assets_purge_orphans(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         match compute_asset_sweep(&state_task, true, 0, false, "PurgeOrphans").await {
             Ok(sweep) => (
                 StatusCode::OK,
@@ -970,6 +984,13 @@ pub async fn post_assets_auto_sweep(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let raw = match crate::http_utils::read_body_bytes(
         &headers,
         body,
@@ -1000,6 +1021,13 @@ pub async fn post_assets_auto_sweep(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         match compute_asset_sweep(
             &state_task,
             include_assets,
@@ -1065,6 +1093,13 @@ pub async fn post_db_optimize(State(state): State<Arc<AppState>>, headers: Heade
     let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "optimize").await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1121,12 +1156,26 @@ pub async fn post_db_wal_checkpoint(
     if let Err((code, err)) = check_active_session(&state, &headers, false, false) {
         return (code, err).into_response();
     }
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let wal_path = state.save_dir.join("risuai.db-wal");
     let pre_wal_size = file_size_or_zero(&wal_path);
 
     let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "wal-checkpoint").await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

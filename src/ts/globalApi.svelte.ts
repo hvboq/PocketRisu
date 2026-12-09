@@ -14,17 +14,22 @@ import { hasher } from "./parser/parser.svelte";
 import { characterURLImport, hubURL } from "./characterCards";
 import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from "./storage/defaultPrompts";
 import { decodeRisuSave, encodeRisuSaveLegacy, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type RisuSavePatcherSnapshot, type toSaveType } from "./storage/risuSave";
-import { isHydrating, saveChatToServer, ensureChatHydrated, chatToStub, classifyChat, convertStubsToPlaceholders } from "./storage/chatStorage";
+import { isHydrating, isChatAutosaveSuspended, saveChatToServer, ensureChatHydrated, chatToStub, classifyChat, convertStubsToPlaceholders } from "./storage/chatStorage";
+import { getSyncedChatBodyDigest, getSyncedChatBodyDigestsSnapshot, recordSyncedChatBody, resetSyncedChatBodyDigests } from "./storage/chatBodyDigest";
+import { isChatDeltaConflictError, type ChatDeltaConflictError } from "./storage/chatDeltaSync";
+import { chatSyncConflicts } from "./status/chatSyncConflict";
 import { AutoStorage } from "./storage/autoStorage";
 import {
     ConflictError,
     isRequestTimeout,
+    saveResponseDeadlineMs,
     type PersistWarning,
     type AssetManifestDescriptor,
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
-import { isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
+import { isNodeServer, isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
+import type { JobFetchOptions } from "./process/request/jobFetch";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
 import { language } from "src/lang";
@@ -32,24 +37,32 @@ import { startObserveDom } from "./observer.svelte";
 import { updateGuisize } from "./gui/guisize";
 import { deepTouch } from "./gui/deepTouch.svelte";
 import { pruneHiddenCharacterIds } from "./characterOrder";
-import { updateLorebooks, deselectCharacter } from "./characters";
+import { updateLorebooks, deselectCharacter, changeChar } from "./characters";
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from "./storage/rebaseMerge";
-import { generationStates, chatGenKey, notifyDatabaseRebased, abortGeneration } from "./process/generationState";
+import { doingChat, generationStates, chatGenKey, notifyDatabaseRebased, abortGeneration } from "./process/generationState";
 
 /** A save the server will keep refusing in this state (or one that keeps
  *  conflicting after repeated rebases). Not transient: retrying re-downloads
  *  the whole DB for the same answer, so triggerSave surfaces it at once
  *  instead of feeding it to the generic retry/backoff path. */
 export class SaveRejectedError extends Error {
-    constructor(message: string) {
+    readonly conflict?: ChatDeltaConflictError
+    readonly suppressAlert?: boolean
+
+    constructor(
+        message: string,
+        options?: { conflict?: ChatDeltaConflictError; suppressAlert?: boolean },
+    ) {
         super(message)
         this.name = 'SaveRejectedError'
+        this.conflict = options?.conflict
+        this.suppressAlert = options?.suppressAlert
     }
 }
 import { initMobileGesture } from "./hotkey";
 import { moduleUpdate } from "./process/modules";
 import { isLocalNetworkUrl } from "./network/localNetwork";
-import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
+import { fetchProxyJobWs } from "./network/proxyJobWs";
 import {
     createRequestLogScope, recordRequestLog, fetchRequestLogs,
     extractLegacyUsage,
@@ -405,8 +418,11 @@ export async function loadAsset(id: string) {
 
 let lastSave = ''
 export let saving = $state({
-    state: false
+    state: false,
+    writeFailed: false,
+    diskFlushFailed: false,
 })
+let diskFlushSequence = 0
 
 /**
  * Saves the current state of the database.
@@ -422,7 +438,10 @@ export let requiresFullEncoderReload = $state({
 let requestImmediateSaveImpl: ((options?: {
     forceFullWrite?: boolean
 }) => Promise<void> | void) = () => {}
-let flushSavesImpl: () => Promise<boolean> = async () => false
+type ChatSaveTarget = { chaId: string; chatId: string }
+let flushSavesImpl: (confirmDisk?: () => Promise<boolean>, deferredChat?: ChatSaveTarget) => Promise<boolean> = async () => false
+let refreshDatabaseFromServerImpl: () => Promise<boolean> = async () => false
+let saveDbReadyPromise: Promise<void> | null = null
 let trackCharacterForSaveImpl: (chaId: string) => void = () => {}
 let trackChatForSaveImpl: (chaId: string, chatId: string) => void = () => {}
 let patchSyncBaseline: Database | null = null
@@ -436,6 +455,7 @@ let lastShownPersistWarningTs = 0
 function showPersistWarningOnce(warning: PersistWarning) {
     if (warning.timestamp <= lastShownPersistWarningTs) return
     lastShownPersistWarningTs = warning.timestamp
+    saving.diskFlushFailed = true
 
     // Stub-flag-loss is the chat-data corruption guard firing at the disk
     // boundary — this means the persist was REFUSED, not that the save was
@@ -535,12 +555,40 @@ export function requestImmediateSave(options?: {
     return requestImmediateSaveImpl(options)
 }
 
-/**
- * Resolves true once every change made before the call has reached the
- * server; false when saving keeps failing (the changes stay queued).
- */
-export function flushSaves(): Promise<boolean> {
-    return flushSavesImpl()
+async function flushServerDbKeepalive(): Promise<boolean> {
+    try {
+        const response = await fetch('/api/db/flush', {
+            method: 'POST',
+            keepalive: true,
+            credentials: 'same-origin',
+            signal: AbortSignal.timeout(saveResponseDeadlineMs(0)),
+        })
+        return response.ok && (await response.json())?.success === true
+    } catch {
+        return false
+    }
+}
+
+async function confirmDiskFlush(): Promise<boolean> {
+    const sequence = ++diskFlushSequence
+    const persisted = await flushServerDbKeepalive()
+    if (sequence === diskFlushSequence) {
+        saving.diskFlushFailed = !persisted
+        if (!persisted) notifyError(language.errors.persistFailureTitle, { source: 'persist-failure' })
+    }
+    return persisted
+}
+
+/** Wait for queued saves and optionally confirm the server wrote them to disk. */
+export function flushSaves(options?: { persistOnDisk?: boolean; deferredChat?: ChatSaveTarget }): Promise<boolean> {
+    return flushSavesImpl(options?.persistOnDisk ? confirmDiskFlush : undefined, options?.deferredChat)
+}
+
+export async function refreshDatabaseFromServer(): Promise<boolean> {
+    if (saveDbReadyPromise) {
+        await saveDbReadyPromise.catch(() => {})
+    }
+    return refreshDatabaseFromServerImpl()
 }
 
 /** Include this character in the next save even if nothing tracked it. */
@@ -562,7 +610,13 @@ export function setPatchSyncBaseline(data: Database | null) {
 }
 
 export async function saveDb() {
+    let resolveSaveDbReady!: () => void
+    saveDbReadyPromise = new Promise<void>((resolve) => {
+        resolveSaveDbReady = resolve
+    })
     let changed = false
+    let saveTimeout: ReturnType<typeof setTimeout> | null = null;
+    let saveDebounceFirstAt = 0;
     let gotChannel = false
     const sessionID = v4()
     let saveInFlight: Promise<void> | null = null
@@ -584,6 +638,13 @@ export async function saveDb() {
                 new Set((character.chats ?? []).map(chat => chat?.id).filter(Boolean)),
             ])
     )
+    resetSyncedChatBodyDigests()
+    for (const character of getDatabase()?.characters ?? []) {
+        if (!character?.chaId) continue
+        for (const chat of character.chats ?? []) {
+            if (chat?.id) recordSyncedChatBody(character.chaId, chat.id, chat)
+        }
+    }
     let channel: BroadcastChannel
     if (window.BroadcastChannel) {
         channel = new BroadcastChannel('risu-db')
@@ -621,6 +682,7 @@ export async function saveDb() {
             if (saveInFlight) await saveInFlight.catch(() => {})
             if (editSeq <= savedEditSeq) {
                 if (kind === 'return') {
+                    if (get(doingChat)) return
                     // A reload the user did not ask for never claims. Its
                     // mark lets the next page notice a repeat; without
                     // storage a repeat would go unnoticed, so ask right away.
@@ -759,7 +821,7 @@ export async function saveDb() {
             // Holding the lock ends a run of stale returns. 'fresh' does not:
             // the other device may simply not have saved again yet.
             if (state === 'active') returnReloadAt = 0
-            if (state !== 'stale' || gotChannel) return
+            if (state !== 'stale' || gotChannel || get(doingChat)) return
             gotChannel = true
             await resolveSessionHandoff(Date.now() - returnReloadAt < RETURN_RELOAD_REPEAT_MS ? 'tab' : 'return')
         })().catch(() => { /* status check failed — do nothing, write path 423 still guards */ })
@@ -802,6 +864,29 @@ export async function saveDb() {
     // The last attempt ended because a request got no answer in time; the
     // link is then probably down (see flushSavesImpl).
     let lastAttemptTimedOut = false
+    // The last attempt ended with a deterministic SaveRejectedError (such as a
+    // chat sync conflict); flushSavesImpl stops immediately rather than looping.
+    let lastAttemptRejected = false
+    const MAX_CONCURRENT_CHAT_SAVES = 4
+    const CONFLICT_TOAST_COOLDOWN_MS = 30_000
+    const conflictToastLastAt = new Map<string, number>()
+
+    function notifyChatSyncConflictOnce(db: Database, err: ChatDeltaConflictError): void {
+        const key = `${err.chaId}\0${err.chatId}`
+        const now = Date.now()
+        const prev = conflictToastLastAt.get(key) ?? 0
+        if (now - prev < CONFLICT_TOAST_COOLDOWN_MS) return
+        conflictToastLastAt.set(key, now)
+
+        const char = db.characters?.find((c) => c?.chaId === err.chaId)
+        const chat = char?.chats?.find((c) => c?.id === err.chatId)
+        const charName = char?.name || err.chaId || 'Character'
+        const chatName = chat?.name || err.chatId || 'Chat'
+        const template =
+            (language?.requestStatus as Record<string, string> | undefined)?.conflictToast
+            || 'Sync conflict in {character} · {chat}. Open Conversation Activity to recover without losing edits.'
+        notifyError(template.replace('{character}', charName).replace('{chat}', chatName))
+    }
     if (supportsPatchSync) {
         await patcher.init(patchSyncBaseline ?? getDatabase())
         activeSavePatcher = patcher
@@ -824,24 +909,12 @@ export async function saveDb() {
     function takeTrackedChanges() {
         const toSave = safeStructuredClone(changeTracker)
         changeTracker.character = changeTracker.character.length === 0 ? [] : [changeTracker.character[0]]
-        changeTracker.chat = changeTracker.chat.length === 0 ? [] : [changeTracker.chat[0]]
+        changeTracker.chat = []
         changeTracker.root = false
         changeTracker.botPreset = false
         changeTracker.modules = false
         changeTracker.plugins = false
         return toSave
-    }
-
-    async function flushServerDbKeepalive() {
-        try {
-            fetch('/api/db/flush', {
-                method: 'POST',
-                keepalive: true,
-                credentials: 'same-origin'
-            }).catch(() => {})
-        } catch {
-            // ignore best-effort flush failures
-        }
     }
 
     $effect.root(() => {
@@ -854,9 +927,10 @@ export async function saveDb() {
         let didInitPluginsEffect = false
         let didInitGeneralEffect = false
         let trackedActiveChatKey = ''
+        let streamingTrackedKey = ''
 
         const debounceTime = 500; // 500 milliseconds
-        let saveTimeout: ReturnType<typeof setTimeout> | null = null;
+        const maxDebounceWait = 3000;
 
         selectedCharID.subscribe((v) => {
             selIdState = v
@@ -864,21 +938,61 @@ export async function saveDb() {
 
         function saveTimeoutExecute() {
             editSeq++
-            if (saveTimeout) {
-                clearTimeout(saveTimeout);
+            const now = Date.now()
+            if (saveDebounceFirstAt === 0) {
+                saveDebounceFirstAt = now
             }
+            const elapsed = now - saveDebounceFirstAt
+            if (elapsed >= maxDebounceWait) {
+                if (saveTimeout) {
+                    clearTimeout(saveTimeout)
+                    saveTimeout = null
+                }
+                saveDebounceFirstAt = 0
+                changed = true
+                return
+            }
+            if (saveTimeout) {
+                clearTimeout(saveTimeout)
+            }
+            const delay = Math.min(debounceTime, maxDebounceWait - elapsed)
             saveTimeout = setTimeout(() => {
-                changed = true;
-            }, debounceTime);
+                saveTimeout = null
+                saveDebounceFirstAt = 0
+                changed = true
+            }, delay)
         }
 
         // Start a best-effort save immediately when the page is hidden/unloaded.
         function flushImmediate() {
             if (saveTimeout) {
-                clearTimeout(saveTimeout);
-                saveTimeout = null;
+                clearTimeout(saveTimeout)
+                saveTimeout = null
             }
-            changed = true;
+            saveDebounceFirstAt = 0
+            // While streaming, activeChat skips deepTouch after the first chunk;
+            // re-enqueue it here in case another save drained changeTracker.chat
+            // mid-stream before pagehide/visibilitychange fired.
+            const activeChar = DBState?.db?.characters?.[selIdState]
+            const activeChat = activeChar?.chats?.[activeChar?.chatPage]
+            const activeChaId = activeChar?.chaId ?? ''
+            const activeChatId = activeChat?.id ?? ''
+            if (
+                activeChaId
+                && activeChatId
+                && activeChat?.isStreaming
+                && !activeChat._placeholder
+                && !isHydrating(activeChaId, activeChatId)
+            ) {
+                if (
+                    changeTracker.chat[0]?.[0] !== activeChaId
+                    || changeTracker.chat[0]?.[1] !== activeChatId
+                ) {
+                    changeTracker.chat.unshift([activeChaId, activeChatId])
+                }
+                editSeq++
+            }
+            changed = true
             void triggerSave({
                 skipBroadcast: true,
             })
@@ -993,17 +1107,42 @@ export async function saveDb() {
         $effect(() => {
             const activeChar = DBState?.db?.characters?.[selIdState]
             const activeChat = activeChar?.chats?.[activeChar?.chatPage]
-            if (activeChat) {
-                deepTouch(activeChat)
-            }
-
             const activeChaId = activeChar?.chaId ?? ''
             const activeChatId = activeChat?.id ?? ''
             const activeKey = activeChaId && activeChatId ? `${activeChaId}|${activeChatId}` : ''
 
             if (!activeKey) {
                 trackedActiveChatKey = ''
+                streamingTrackedKey = ''
                 return
+            }
+
+            // While streaming, avoid walking all messages on every chunk flush.
+            // Subscribe only to `activeChat.isStreaming` so once streaming ends
+            // (or aborts/releases), this effect re-runs, re-attaches full deepTouch,
+            // and schedules the authoritative save.
+            if (activeChat?.isStreaming) {
+                trackedActiveChatKey = activeKey
+                if (
+                    !activeChat._placeholder
+                    && !isHydrating(activeChaId, activeChatId)
+                    && streamingTrackedKey !== activeKey
+                ) {
+                    streamingTrackedKey = activeKey
+                    if (
+                        changeTracker.chat[0]?.[0] !== activeChaId
+                        || changeTracker.chat[0]?.[1] !== activeChatId
+                    ) {
+                        changeTracker.chat.unshift([activeChaId, activeChatId])
+                    }
+                    editSeq++
+                }
+                return
+            }
+            streamingTrackedKey = ''
+
+            if (activeChat) {
+                deepTouch(activeChat)
             }
 
             // Selecting a different chat establishes a new baseline; only later edits are dirty.
@@ -1012,7 +1151,7 @@ export async function saveDb() {
                 return
             }
 
-            if (isHydrating(activeChaId, activeChatId)) {
+            if (activeChat?._placeholder || isHydrating(activeChaId, activeChatId)) {
                 return
             }
 
@@ -1182,82 +1321,30 @@ export async function saveDb() {
         return false
     }
 
-    async function rebaseTrackedLocalChangesOnLatestServerDb(
-        conflictEtag: string | null, db: Database, toSave: toSaveType, syncedArchivedIds: ReadonlySet<string>,
-        syncedBaselineDb: Database | null,
+    async function applyRebasedDatabase(
+        db: Database,
+        latestDb: Database,
+        merged: { mergedDb: Database; skippedArchivedCharIds: string[] },
+        localNames: ReadonlyMap<string, string>,
     ) {
-        const etagBeforeRebase = forageStorage.getDbEtag()
-        forageStorage.setDbEtag(conflictEtag ?? null)
-        const localNames = new Map<string, string>(
-            (Array.isArray(db.characters) ? db.characters : [])
-                .filter((char) => char?.chaId)
-                .map((char) => [char.chaId, char.name || char.chaId] as [string, string]),
-        )
-        let latestDb: Database
-        // Merges the live DB and tracker as they are at the call. Changes
-        // still waiting in the tracker (queued after this save took its
-        // batch) are kept too: queued characters whole, queued chats on
-        // their own.
-        const mergeLatest = () => {
-            const generating = generatingCharacters(db)
-            toSave = withTrackedCharacters(toSave, [...generating.keys(), ...changeTracker.character])
-            const merged = mergeServerDbWithTrackedLocalChanges(
-                latestDb, db, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
-                changeTracker.chat,
-            )
-            return { ...merged, generatingSkippedKeys: merged.skippedArchivedCharIds.flatMap((chaId) => generating.get(chaId) ?? []) }
-        }
-        let merged: ReturnType<typeof mergeLatest>
-        // Until the swap below, a failure (the read, the decode, a deferred
-        // generation) leaves the revision this client held: the retry's patch
-        // then 409s with the server's etag and rebases again. Keeping the
-        // conflict etag would make that look like this client's own revision,
-        // and the full-write fallback would pass x-if-match over the other
-        // device's data (#114). triggerSave restores the patcher.
-        try {
-            const latestData = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
-            // Nothing to merge onto: going on would leave the conflict etag
-            // adopted without the server's data, as above.
-            if (!latestData || latestData.length === 0) {
-                throw new Error('Rebase failed: the server returned no database')
-            }
-            latestDb = await decodeRisuSave(latestData) as Database
-            merged = mergeLatest()
-            // A character deactivated elsewhere while a generation streams into
-            // it has no slot in the merged DB. The send pipeline addresses its
-            // target by index into DBState.db, so end those generations first
-            // and only then swap the database: every write they still make
-            // lands in the old object, which is discarded whole.
-            while (merged.generatingSkippedKeys.length > 0) {
-                console.warn('[Save] Aborting generations for characters deactivated elsewhere before rebase:', merged.skippedArchivedCharIds)
-                if (!await abortGenerationsAndWait(merged.generatingSkippedKeys, 5000)) {
-                    // Swapping now would let the still-running send write
-                    // through its stale indices into the new database. Give
-                    // up on this attempt instead: the changes are requeued by
-                    // triggerSave's error path and the next attempt rebases
-                    // again once the generation has ended (the etag and the
-                    // patcher are restored as for any failure here).
-                    requeueTrackedChanges(toSave)
-                    throw new Error('Rebase deferred: a generation for a character deactivated elsewhere has not ended yet')
-                }
-                // Edits made while waiting (a trigger result, a chat switch)
-                // are in the live DB and tracker but not in that merge. Merge
-                // again; nothing awaits between the last merge and the swap.
-                merged = mergeLatest()
-            }
-        } catch (error) {
-            forageStorage.setDbEtag(etagBeforeRebase)
-            throw error
-        }
         const { mergedDb, skippedArchivedCharIds } = merged
         const selectedChaId = getCurrentCharacter()?.chaId
+        const streaming = []
+        for (const [chatId, owner] of get(generationStates)) {
+            if (owner.kind !== 'live') continue
+            const char = db.characters.find(c => c?.chaId === owner.charId)
+            const chat = char?.chats.find(c => c.id === chatId)
+            if (chat?.isStreaming) streaming.push({ chaId: char.chaId, chatId, mode: chat.activeStreamingDisplayOptimizationMode })
+        }
         setDatabase(mergedDb)
-        // The server's data is in place: the attempt is settled, and the
-        // patcher is re-seeded from it below.
+        for (const { chaId, chatId, mode } of streaming) {
+            const chat = getDatabase().characters.find(c => c?.chaId === chaId)?.chats.find(c => c.id === chatId)
+            if (chat && !chat._placeholder) {
+                chat.isStreaming = true
+                chat.activeStreamingDisplayOptimizationMode = mode
+            }
+        }
         unconfirmedAttempt = null
-        // selectedCharID is an index into db.characters; the merged array
-        // follows the server's order and may have gained or lost entries,
-        // so re-point it at the same character (or clear it if gone).
         if (selectedChaId && !skippedArchivedCharIds.includes(selectedChaId)) {
             const idx = (mergedDb.characters ?? []).findIndex((char) => char?.chaId === selectedChaId)
             if (idx === -1) {
@@ -1266,12 +1353,8 @@ export async function saveDb() {
                 selectedCharID.set(idx)
             }
         }
-        // A send streaming into the old database object addresses it by
-        // captured indices; let it re-resolve them against the new one.
         notifyDatabaseRebased()
         if (skippedArchivedCharIds.length > 0) {
-            // Deactivated on another device while this one still held
-            // edits for them; the edits were dropped (see rebaseMerge).
             const names = skippedArchivedCharIds.map((chaId) => localNames.get(chaId) ?? chaId).join(', ')
             console.warn('[Save] Dropped local edits to characters deactivated elsewhere:', skippedArchivedCharIds)
             addLog({
@@ -1287,13 +1370,84 @@ export async function saveDb() {
         }
 
         if (supportsPatchSync) {
-            // Seed from the server's view, not the merged result: the
-            // retry then sends the overlaid local changes as a patch
-            // instead of an empty patch that 409s into a full write.
             patcher = new RisuSavePatcher()
             await patcher.init(latestDb)
             activeSavePatcher = patcher
         }
+    }
+
+    async function resolveRebaseGenerations(
+        db: Database,
+        buildMerge: () => { mergedDb: Database; skippedArchivedCharIds: string[]; generatingSkippedKeys: string[] },
+        onTimeout?: () => void,
+    ) {
+        let merged = buildMerge()
+        while (merged.generatingSkippedKeys.length > 0) {
+            console.warn('[Save] Aborting generations for characters deactivated elsewhere before rebase:', merged.skippedArchivedCharIds)
+            if (!await abortGenerationsAndWait(merged.generatingSkippedKeys, 5000)) {
+                onTimeout?.()
+                throw new Error('Rebase deferred: a generation for a character deactivated elsewhere has not ended yet')
+            }
+            merged = buildMerge()
+        }
+        return merged
+    }
+
+    async function rebaseTrackedLocalChangesOnLatestServerDb(
+        conflictEtag: string | null, db: Database, toSave: toSaveType, syncedArchivedIds: ReadonlySet<string>,
+        syncedBaselineDb: Database | null,
+    ) {
+        const etagBeforeRebase = forageStorage.getDbEtag()
+        forageStorage.setDbEtag(conflictEtag ?? null)
+        const localNames = new Map<string, string>(
+            (Array.isArray(db.characters) ? db.characters : [])
+                .filter((char) => char?.chaId)
+                .map((char) => [char.chaId, char.name || char.chaId] as [string, string]),
+        )
+        let latestDb: Database
+        const mergeLatest = () => {
+            const generating = generatingCharacters(db)
+            toSave = withTrackedCharacters(toSave, [...generating.keys(), ...changeTracker.character])
+            const pendingSeen = new Set<string>()
+            const pendingChats: [string, string][] = []
+            const addPendingChat = (chaId?: string, chatId?: string) => {
+                if (!chaId || !chatId) return
+                const key = `${chaId}\0${chatId}`
+                if (pendingSeen.has(key)) return
+                pendingSeen.add(key)
+                pendingChats.push([chaId, chatId])
+            }
+            for (const [chaId, chatId] of toSave.chat) addPendingChat(chaId, chatId)
+            for (const [chaId, chatId] of changeTracker.chat) addPendingChat(chaId, chatId)
+            for (const [chatId, owner] of get(generationStates)) {
+                if (owner.kind === 'live') addPendingChat(owner.charId, chatId)
+            }
+            for (const conflict of get(chatSyncConflicts).values()) {
+                addPendingChat(conflict.chaId, conflict.chatId)
+            }
+            const canMergeByBaseline = Boolean(syncedBaselineDb)
+                && !hasAmbiguousCharacterIds(db.characters)
+                && !hasAmbiguousCharacterIds(latestDb.characters)
+                && !hasAmbiguousCharacterIds(syncedBaselineDb?.characters)
+            const merged = mergeServerDbWithTrackedLocalChanges(
+                latestDb, db, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
+                pendingChats, canMergeByBaseline, false, getSyncedChatBodyDigestsSnapshot(),
+            )
+            return { ...merged, generatingSkippedKeys: merged.skippedArchivedCharIds.flatMap((chaId) => generating.get(chaId) ?? []) }
+        }
+        let merged: ReturnType<typeof mergeLatest>
+        try {
+            const latestData = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
+            if (!latestData || latestData.length === 0) {
+                throw new Error('Rebase failed: the server returned no database')
+            }
+            latestDb = await decodeRisuSave(latestData) as Database
+            merged = await resolveRebaseGenerations(db, mergeLatest, () => requeueTrackedChanges(toSave))
+        } catch (error) {
+            forageStorage.setDbEtag(etagBeforeRebase)
+            throw error
+        }
+        await applyRebasedDatabase(db, latestDb, merged, localNames)
         requeueTrackedChanges(toSave)
         changed = true
     }
@@ -1304,6 +1458,7 @@ export async function saveDb() {
         options?: {
             forceFullWrite?: boolean
             skipBroadcast?: boolean
+            deferredChat?: ChatSaveTarget
         }
     ): Promise<'saved' | 'retry' | 'noop'> {
         if (gotChannel) {
@@ -1329,8 +1484,10 @@ export async function saveDb() {
             stageAt = now
             return ms
         }
-        const failedChats: { chaId: string, chatId: string, message: string }[] = []
+        const chatsToSave: { chaId: string; chatIndex: number; chatId: string; chat: any }[] = []
+        const deferred = options?.deferredChat
         for (const [chaId, chatId] of collectChatsToPersist(db, toSave)) {
+            if (deferred?.chaId === chaId && deferred.chatId === chatId) continue
             const char = db.characters.find(c => c.chaId === chaId)
             if (!char) continue
             const chatIndex = char.chats.findIndex(c => c.id === chatId)
@@ -1338,20 +1495,59 @@ export async function saveDb() {
             const chat = char.chats[chatIndex]
             // Skip placeholders — they have no real data to save
             if (!chat || chat._placeholder) continue
-            try {
-                await saveChatToServer(chaId, chatIndex, chatId, chat)
-            } catch (e) {
-                console.error(`[Save] Failed to save chat ${chaId}/${chatId}:`, e)
-                // No answer: the link is probably down, and every other chat
-                // would wait out its own deadline. They stay queued with the
-                // rest of this attempt.
-                if (isRequestTimeout(e)) throw e
-                failedChats.push({ chaId, chatId, message: errorMessage(e) })
-            }
+            chatsToSave.push({ chaId, chatIndex, chatId, chat })
+        }
+        const failedChats: { chaId: string, chatId: string, message: string }[] = []
+        const conflictErrors: ChatDeltaConflictError[] = []
+        let timeoutError: unknown = null
+        let abortRemaining = false
+        let nextChatIdx = 0
+        const workerCount = Math.min(MAX_CONCURRENT_CHAT_SAVES, chatsToSave.length)
+        const workers: Promise<void>[] = []
+        for (let w = 0; w < workerCount; w++) {
+            workers.push((async () => {
+                while (!abortRemaining) {
+                    const idx = nextChatIdx++
+                    if (idx >= chatsToSave.length) break
+                    const { chaId, chatIndex, chatId, chat } = chatsToSave[idx]
+                    if (isChatAutosaveSuspended(chaId, chatId)) continue
+                    try {
+                        await saveChatToServer(chaId, chatIndex, chatId, chat, {
+                            skipIfDigestMatches: getSyncedChatBodyDigest(chaId, chatId),
+                        })
+                    } catch (e) {
+                        console.error(`[Save] Failed to save chat ${chaId}/${chatId}:`, e)
+                        // No answer: the link is probably down, and every other chat
+                        // would wait out its own deadline. They stay queued with the
+                        // rest of this attempt.
+                        if (isRequestTimeout(e)) {
+                            abortRemaining = true
+                            if (!timeoutError) timeoutError = e
+                            return
+                        }
+                        if (isChatDeltaConflictError(e)) {
+                            conflictErrors.push(e)
+                            notifyChatSyncConflictOnce(db, e)
+                            continue
+                        }
+                        failedChats.push({ chaId, chatId, message: errorMessage(e) })
+                    }
+                }
+            })())
+        }
+        await Promise.all(workers)
+        if (timeoutError) {
+            throw timeoutError
         }
         if (failedChats.length > 0) {
             throw new Error(
                 `Failed to save ${failedChats.length} chat${failedChats.length === 1 ? '' : 's'}: ${failedChats[0].message}`
+            )
+        }
+        if (conflictErrors.length > 0) {
+            throw new SaveRejectedError(
+                `Sync conflict in ${conflictErrors.length} chat${conflictErrors.length === 1 ? '' : 's'}: ${conflictErrors[0].message}`,
+                { conflict: conflictErrors[0], suppressAlert: true },
             )
         }
         timing.chatsMs = lap()
@@ -1702,6 +1898,7 @@ export async function saveDb() {
     async function triggerSave(options?: {
         forceFullWrite?: boolean
         skipBroadcast?: boolean
+        deferredChat?: ChatSaveTarget
     }) {
         if (saveInFlight) {
             return saveInFlight
@@ -1712,11 +1909,18 @@ export async function saveDb() {
             return
         }
 
+        if (saveTimeout) {
+            clearTimeout(saveTimeout)
+            saveTimeout = null
+        }
+        saveDebounceFirstAt = 0
+        changed = false
         const toSave = takeTrackedChanges()
+        const editSeqAtStart = editSeq
         if (!hasTrackedChanges(toSave) && !options?.forceFullWrite) {
+            savedEditSeq = Math.max(savedEditSeq, editSeqAtStart)
             return
         }
-        const editSeqAtStart = editSeq
 
         const seq = ++saveSeq
         saveInFlight = (async () => {
@@ -1730,11 +1934,20 @@ export async function saveDb() {
             try {
                 const result = await persistTrackedChanges(toSave, timing, options)
                 lastAttemptTimedOut = false
+                lastAttemptRejected = false
                 if (result === 'saved') recordSample(timing.fullWriteReason ? 'full' : 'patch')
                 else if (result === 'retry') recordSample('retry')
                 if (result === 'saved') {
                     lastSavedSeq = seq
-                    savedEditSeq = Math.max(savedEditSeq, editSeqAtStart)
+                    const deferred = options?.deferredChat
+                    if (deferred) {
+                        if (!changeTracker.chat.some(([chaId, chatId]) => chaId === deferred.chaId && chatId === deferred.chatId)) {
+                            changeTracker.chat.push([deferred.chaId, deferred.chatId])
+                        }
+                    } else {
+                        saving.writeFailed = false
+                        savedEditSeq = Math.max(savedEditSeq, editSeqAtStart)
+                    }
                     savetrys = 0
                     consecutiveRetries = 0
                     // Holding the lock ends a run of stale returns, as in the
@@ -1758,12 +1971,14 @@ export async function saveDb() {
                     changed = true
                 }
             } catch (error) {
+                saving.writeFailed = true
                 recordSample('error')
                 if (unconfirmedAttempt) {
                     unconfirmedAttempt.patcher.restore(unconfirmedAttempt.snapshot)
                     unconfirmedAttempt = null
                 }
                 lastAttemptTimedOut = isRequestTimeout(error)
+                lastAttemptRejected = error instanceof SaveRejectedError
                 requeueTrackedChanges(toSave)
                 if (error instanceof SaveRejectedError) {
                     // Deterministic rejection: the generic backoff below would
@@ -1771,7 +1986,7 @@ export async function saveDb() {
                     // downloads before this alert used to appear). Surface it
                     // now; the changes stay queued for the next edit.
                     console.error(error)
-                    alertError(error)
+                    if (!error.suppressAlert) alertError(error)
                     savetrys = 0
                     return
                 }
@@ -1805,33 +2020,194 @@ export async function saveDb() {
         })
     }
 
-    // A save attempt started after the caller's changes, and it succeeded.
+    // Drain tracked edits before confirming their save.
     // triggerSave alone cannot promise that: it hands back a save already in
     // flight (which may predate the changes) and swallows failures.
     // An attempt that got no answer in time ends the wait at once: the link
     // is probably down, and every further attempt would wait out its own
     // deadlines (minutes for a full write). The changes stay queued, and the
     // callers report the save as failed.
-    flushSavesImpl = async () => {
+    flushSavesImpl = async (confirmDisk, deferredChat) => {
         await tick()
         for (let attempt = 0; attempt < 6; attempt++) {
             if (saveInFlight) {
                 await saveInFlight
-                if (lastAttemptTimedOut) return false
+                if (lastAttemptTimedOut || (lastAttemptRejected && !deferredChat)) return false
                 continue
             }
             if (gotChannel) return false // this tab no longer saves
             const before = saveSeq
-            await triggerSave()
-            if (saveSeq === before) return true // nothing was tracked
-            if (lastSavedSeq === saveSeq) return true
-            if (lastAttemptTimedOut) return false
+            const editSeqAtStart = editSeq
+            await triggerSave({ deferredChat })
+            if (saveSeq !== before && (lastAttemptTimedOut || lastAttemptRejected)) return false
+            if (saveSeq !== before && lastSavedSeq !== saveSeq) continue
+            await tick()
+            if (gotChannel) return false
+            if (saveInFlight || editSeq > (deferredChat ? editSeqAtStart : savedEditSeq)) continue
+            if (!confirmDisk) return true
+
+            const confirmedEditSeq = editSeq
+            if (!await confirmDisk()) return false
+            await tick()
+            if (gotChannel) return false
+            if (editSeq === confirmedEditSeq) return true
         }
         return false
     }
 
+    refreshDatabaseFromServerImpl = async () => {
+        await tick()
+        let flushRounds = 0
+        while (true) {
+            while (saveInFlight) {
+                await saveInFlight.catch(() => {})
+            }
+            if (gotChannel) return false
+            const hasPending = editSeq > savedEditSeq || changed || changeTracker.root || changeTracker.botPreset || changeTracker.modules || changeTracker.plugins
+            if (supportsPatchSync || !hasPending) break
+            if (++flushRounds > 6) return false
+            const flushed = await flushSavesImpl()
+            if (!flushed || gotChannel) return false
+        }
+        if (gotChannel) return false
+        let refreshed = false
+        const editSeqBefore = editSeq
+        const refreshTask = (async () => {
+            const initialDb = getDatabase()
+            if (!initialDb?.characters) return
+            const etagBefore = forageStorage.getDbEtag()
+            forageStorage.setDbEtag(null)
+            try {
+                const latestData = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
+                if (!latestData || latestData.length === 0) {
+                    forageStorage.setDbEtag(etagBefore)
+                    return
+                }
+                const latestDb = await decodeRisuSave(latestData) as Database
+                await tick()
+                const liveDb = getDatabase()
+                if (!liveDb?.characters) {
+                    forageStorage.setDbEtag(etagBefore)
+                    return
+                }
+                if (!supportsPatchSync && (editSeq !== editSeqBefore || changed || changeTracker.root || changeTracker.botPreset || changeTracker.modules || changeTracker.plugins)) {
+                    forageStorage.setDbEtag(etagBefore)
+                    return
+                }
+                const localNames = new Map<string, string>(
+                    (Array.isArray(liveDb.characters) ? liveDb.characters : [])
+                        .filter((char) => char?.chaId)
+                        .map((char) => [char.chaId, char.name || char.chaId] as [string, string]),
+                )
+                const localArchivedIds = new Set<string>(
+                    (Array.isArray((liveDb as any).nodeOnlyArchivedCharacters) ? (liveDb as any).nodeOnlyArchivedCharacters : [])
+                        .map((s: any) => (typeof s?.chaId === 'string' && s.chaId ? s.chaId : null))
+                        .filter((id: string | null): id is string => id !== null),
+                )
+                const syncedArchivedIds = supportsPatchSync ? patcher.baselineArchivedCharacterIds() : localArchivedIds
+                const syncedBaselineDb = supportsPatchSync ? patcher.snapshot().baselineDb : null
+                const dirtyToSave: toSaveType = supportsPatchSync
+                    ? {
+                        character: [],
+                        chat: [],
+                        root: changeTracker.root,
+                        botPreset: changeTracker.botPreset,
+                        modules: changeTracker.modules,
+                        plugins: changeTracker.plugins,
+                        pluginCustomStorage: false,
+                    }
+                    : {
+                        character: [],
+                        chat: [],
+                        root: false,
+                        botPreset: false,
+                        modules: false,
+                        plugins: false,
+                        pluginCustomStorage: false,
+                    }
+                const dirtyBeforeMerge = supportsPatchSync && (
+                    editSeq > savedEditSeq
+                    || editSeq !== editSeqBefore
+                    || changed
+                    || changeTracker.botPreset
+                    || changeTracker.modules
+                    || changeTracker.plugins
+                    || changeTracker.root
+                )
+                const collectPendingChats = (): [string, string][] => {
+                    const seen = new Set<string>()
+                    const pending: [string, string][] = []
+                    const addChat = (chaId?: string, chatId?: string) => {
+                        if (!chaId || !chatId) return
+                        const key = `${chaId}\0${chatId}`
+                        if (seen.has(key)) return
+                        seen.add(key)
+                        pending.push([chaId, chatId])
+                    }
+                    for (const [chatId, owner] of get(generationStates)) {
+                        if (owner.kind === 'live') addChat(owner.charId, chatId)
+                    }
+                    if (supportsPatchSync && (editSeq > savedEditSeq || editSeq !== editSeqBefore || changed)) {
+                        for (const [chaId, chatId] of changeTracker.chat) {
+                            addChat(chaId, chatId)
+                        }
+                    }
+                    return pending
+                }
+                const mergeLatest = () => {
+                    const currentDb = getDatabase()
+                    if (!supportsPatchSync && (editSeq !== editSeqBefore || changed || changeTracker.root || changeTracker.botPreset || changeTracker.modules || changeTracker.plugins)) {
+                        throw new Error('Refresh aborted by concurrent edit')
+                    }
+                    const generating = generatingCharacters(currentDb)
+                    const res = mergeServerDbWithTrackedLocalChanges(
+                        latestDb,
+                        currentDb,
+                        dirtyToSave,
+                        safeStructuredClone,
+                        convertStubsToPlaceholders,
+                        syncedArchivedIds,
+                        syncedBaselineDb,
+                        normalizeJSON,
+                        collectPendingChats(),
+                        supportsPatchSync,
+                        !supportsPatchSync,
+                        getSyncedChatBodyDigestsSnapshot(),
+                    )
+                    return { ...res, generatingSkippedKeys: res.skippedArchivedCharIds.flatMap((chaId) => generating.get(chaId) ?? []) }
+                }
+                const merged = await resolveRebaseGenerations(liveDb, mergeLatest)
+                if (!supportsPatchSync && (editSeq !== editSeqBefore || changed || changeTracker.root || changeTracker.botPreset || changeTracker.modules || changeTracker.plugins)) {
+                    forageStorage.setDbEtag(etagBefore)
+                    return
+                }
+                await applyRebasedDatabase(liveDb, latestDb, merged, localNames)
+                if (supportsPatchSync && (dirtyBeforeMerge || changeTracker.botPreset || changeTracker.modules || changeTracker.plugins || changeTracker.root)) {
+                    changed = true
+                }
+                refreshed = true
+            } catch (error) {
+                forageStorage.setDbEtag(etagBefore)
+                if (error instanceof Error && error.message === 'Refresh aborted by concurrent edit') {
+                    return
+                }
+                console.warn('[Save] Failed to refresh database from server:', error)
+            }
+        })()
+        saveInFlight = refreshTask
+        try {
+            await refreshTask
+        } finally {
+            if (saveInFlight === refreshTask) saveInFlight = null
+        }
+        return refreshed
+    }
+    resolveSaveDbReady()
+
     trackCharacterForSaveImpl = (chaId) => {
-        if (chaId && !changeTracker.character.includes(chaId)) changeTracker.character.push(chaId)
+        if (!chaId) return
+        editSeq++
+        if (!changeTracker.character.includes(chaId)) changeTracker.character.push(chaId)
     }
     trackChatForSaveImpl = (chaId, chatId) => {
         if (!chaId || !chatId) return
@@ -2576,6 +2952,12 @@ export class LocalWriter {
         }
         await this.writer.close()
     }
+
+    async abort(): Promise<void> {
+        this.fallbackBuf = null
+        this.fallbackFilename = ''
+        await this.writer?.abort()
+    }
 }
 
 /**
@@ -2789,6 +3171,10 @@ export interface FetchNativeArgs {
     interceptor?: string
     requestTimeoutMs?: number
     networkRoute?: 'auto' | 'local_network'
+    /** Select a durable transport from the final, intercepted local request body. */
+    localModelJob?: (body: string) => (Omit<JobFetchOptions, 'fallbackFetch'> & {
+        saveChatBeforeStart: () => Promise<boolean>
+    }) | undefined
     /** Request-log classification; see GlobalFetchArgs for the same fields. */
     logCategory?: RequestLogCategory
     logSource?: RequestLogSource
@@ -2908,27 +3294,49 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
             })
         }
 
-        // Local network streaming: try WebSocket proxy job, fallback to /proxy2
+        // Use /proxy2 only when the WebSocket route is unavailable or cannot carry the body.
         const useProxyJobWs = useLocalNetworkRoute
             && arg.interceptor === 'openai_streaming'
             && arg.method === 'POST'
         if (useProxyJobWs) {
-            try {
-                const res = await fetchViaProxyJobWs(url, {
+            const proxyFetch = async () => {
+                hooks?.onRoute?.('proxy')
+                const response = await fetchProxyJobWs(url, await forageStorage.createAuth(), {
                     method: arg.method,
                     headers,
                     body: realBody,
                     signal: requestSignal,
                     requestTimeoutMs: arg.requestTimeoutMs,
                 })
-                hooks?.onRoute?.('proxy')
-                return res
-            } catch (wsErr) {
-                console.warn('[ProxyJobWS] fallback to /proxy2 due to error:', wsErr)
+                if (response) return response
+                return await fetchViaProxy2(url, headers, realBody, {
+                    ...arg,
+                    signal: requestSignal,
+                })
             }
+            if (arg.localModelJob && isNodeServer && realBody) {
+                const body = new TextDecoder().decode(realBody)
+                const job = arg.localModelJob(body)
+                if (job) {
+                    hooks?.onRoute?.('job')
+                    const { saveChatBeforeStart, ...options } = job
+                    arg.signal?.throwIfAborted()
+                    const saved = await saveChatBeforeStart()
+                    arg.signal?.throwIfAborted()
+                    if (!saved) return new Response(language.errors.persistFailureTitle, { status: 503 })
+                    const { makeJobFetch } = await import('./process/request/jobFetch')
+                    return await makeJobFetch({ ...options, fallbackFetch: proxyFetch })(url, {
+                        method: 'POST',
+                        headers,
+                        body,
+                        signal: arg.signal,
+                    })
+                }
+            }
+            return await proxyFetch()
         }
 
-        // Local network non-streaming or WS fallback: go through /proxy2 directly
+        // Other local network requests go through /proxy2 directly.
         if (useLocalNetworkRoute) {
             hooks?.onRoute?.('proxy')
             return await fetchViaProxy2(url, headers, realBody, {
@@ -2963,8 +3371,6 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
     }
 }
 
-const defaultProxyJobHeartbeatSec = 15
-
 export async function fetchViaProxy2(
     url: string,
     headers: Record<string, string>,
@@ -2997,141 +3403,6 @@ export async function fetchViaProxy2(
     return new Response(r.body, {
         headers: r.headers,
         status: r.status
-    })
-}
-
-async function fetchViaProxyJobWs(url: string, arg: {
-    method: string,
-    headers: Record<string, string>,
-    body?: Uint8Array,
-    signal?: AbortSignal,
-    requestTimeoutMs?: number,
-}): Promise<Response> {
-    const auth = await forageStorage.createAuth()
-    const bodyBase64 = arg.body ? Buffer.from(arg.body).toString('base64') : ''
-
-    const jobRes = await fetch('/proxy-stream-jobs', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'risu-auth': auth,
-        },
-        body: JSON.stringify({
-            url,
-            method: arg.method,
-            headers: arg.headers,
-            bodyBase64,
-            timeoutMs: arg.requestTimeoutMs,
-            heartbeatSec: defaultProxyJobHeartbeatSec,
-        }),
-        signal: arg.signal,
-    })
-
-    if (!jobRes.ok) {
-        throw new Error(`Failed to create proxy stream job: ${jobRes.status} ${await jobRes.text()}`)
-    }
-
-    const { jobId } = await jobRes.json() as { jobId: string }
-    const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${wsProtocol}//${location.host}/proxy-stream-jobs/${encodeURIComponent(jobId)}/ws?risu-auth=${encodeURIComponent(auth)}`
-
-    return new Promise<Response>((resolve, reject) => {
-        const ws = new WebSocket(wsUrl)
-        let resolved = false
-        let responseStatus = 200
-        let responseHeaders: Record<string, string> = {}
-        let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
-
-        const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-                streamController = controller
-            },
-            cancel() {
-                ws.close()
-                fetch(`/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
-                    method: 'DELETE',
-                    headers: { 'risu-auth': auth },
-                }).catch(() => {})
-            }
-        })
-
-        const abortHandler = () => {
-            ws.close()
-            fetch(`/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
-                method: 'DELETE',
-                headers: { 'risu-auth': auth },
-            }).catch(() => {})
-            if (!resolved) {
-                resolved = true
-                reject(new DOMException('Aborted', 'AbortError'))
-            }
-        }
-
-        if (arg.signal) {
-            if (arg.signal.aborted) {
-                abortHandler()
-                return
-            }
-            arg.signal.addEventListener('abort', abortHandler, { once: true })
-        }
-
-        ws.onmessage = (ev) => {
-            const event = parseProxyJobWsEvent(typeof ev.data === 'string' ? ev.data : '')
-            if (!event) return
-
-            switch (event.type) {
-                case 'job_accepted':
-                case 'ping':
-                    break
-                case 'upstream_headers':
-                    responseStatus = event.status
-                    responseHeaders = event.headers
-                    if (!resolved) {
-                        resolved = true
-                        resolve(new Response(stream, {
-                            status: responseStatus,
-                            headers: responseHeaders,
-                        }))
-                    }
-                    break
-                case 'chunk': {
-                    const bytes = decodeProxyJobWsChunk(event.dataBase64)
-                    streamController?.enqueue(bytes)
-                    break
-                }
-                case 'error': {
-                    const msg = formatProxyStreamErrorMessage(event.status, event.message)
-                    if (!resolved) {
-                        resolved = true
-                        resolve(new Response(msg, {
-                            status: event.status ?? 502,
-                            headers: { 'content-type': 'text/plain' },
-                        }))
-                    }
-                    streamController?.close()
-                    break
-                }
-                case 'done':
-                    streamController?.close()
-                    break
-            }
-        }
-
-        ws.onerror = () => {
-            if (!resolved) {
-                resolved = true
-                reject(new Error('WebSocket connection failed'))
-            }
-        }
-
-        ws.onclose = () => {
-            arg.signal?.removeEventListener('abort', abortHandler)
-            try { streamController?.close() } catch { /* already closed */ }
-            if (!resolved) {
-                resolved = true
-                reject(new Error('WebSocket closed before response'))
-            }
-        }
     })
 }
 
@@ -3565,47 +3836,12 @@ export function foldChatToMessage(targetMessageIdOrIndex: string | number) {
 }
 
 export function changeChatTo(IdOrIndex: string | number) {
-    let index = -1
-    if (typeof IdOrIndex === 'number') {
-        index = IdOrIndex
-    }
-
-    if (typeof IdOrIndex === 'string') {
-        const currentCharacter = getCurrentCharacter()
-        index = currentCharacter.chats.findIndex((v) => {
-            return v.id === IdOrIndex
-        })
-    }
-
-    if(index === -1){
-        return
-    }
-
-    chatDeselected.set(false)
-    const char = DBState.db.characters[selIdState.selId]
-    char.chatPage = index
-    const newChat = char.chats[index]
-    if(newChat){
-        if(newChat._placeholder){
-            const capturedIndex = index
-            let cancelled = false
-            const releaseOverlay = claimLoadingOverlay(language.loading ?? '', () => {
-                cancelled = true
-                chatDeselected.set(true)
-                releaseOverlay()
-            })
-            void ensureChatHydrated(char.chats, capturedIndex, char.chaId).then((hydrated) => {
-                if(cancelled) return
-                if(hydrated && char.chatPage === capturedIndex) loadTogglesFromChat(hydrated)
-            }).catch((e) => {
-                console.error('[changeChatTo] hydration failed:', e)
-            }).finally(() => {
-                if(!cancelled) releaseOverlay()
-            })
-        } else {
-            loadTogglesFromChat(newChat)
-        }
-    }
+    const index = get(selectedCharID)
+    const char = getDatabase().characters[index]
+    const chat = typeof IdOrIndex === 'number' ? char?.chats[IdOrIndex] : char?.chats.find(c => c.id === IdOrIndex)
+    if (!chat) return
+    chat.id ??= v4()
+    void changeChar(index, { chatId: chat.id })
     ReloadGUIPointer.set(Math.random())
 }
 

@@ -1,3 +1,4 @@
+import { v4 } from 'uuid'
 import { derived, get, writable, type Readable } from "svelte/store"
 
 // Per-chat generation state, keyed by the REAL chat id (chat.id) — not the
@@ -14,7 +15,12 @@ import { derived, get, writable, type Readable } from "svelte/store"
 // Non-persistent, memory only: never touches db/localStorage/.bin.
 
 export interface GenState {
+    runId?: string
+    stopRequestedAt?: number
+    stopFailedAt?: number
     generationId: string
+    charId?: string
+    stage?: number
     // 'live' = a send running in this client (feeds the global doingChat
     // compat store). 'background' = a server-side job reattached by
     // jobRecovery: it holds the per-chat send guard but must NOT flip the
@@ -35,6 +41,14 @@ export const chatProcessStage = writable(0)
 
 export const isAnyGenerating: Readable<boolean> = derived(generationStates, (m) => m.size > 0)
 
+export const generatingCharIds: Readable<Set<string>> = derived(generationStates, (m) => {
+    const ids = new Set<string>()
+    for (const entry of m.values()) {
+        if (entry.charId) ids.add(entry.charId)
+    }
+    return ids
+})
+
 // Abort controllers registered by the UI before sendChat creates the map entry
 // (the screen creates the controller, then sendChat registers the generation).
 // Entries are copied — not moved — into the generation and survive the
@@ -44,6 +58,12 @@ export const isAnyGenerating: Readable<boolean> = derived(generationStates, (m) 
 // generation cannot adopt a stale controller. Overwritten by the next
 // registerAbort for the chat.
 const pendingAborts = new Map<string, AbortController>()
+export function getSendAbortController(chatKey: string, signal?: AbortSignal) {
+    const registered = pendingAborts.get(chatKey)
+    return registered && registered.signal === signal ? registered : new AbortController()
+}
+
+const ownedRuns = new Map<string, { generationId: string, release: () => void }>()
 
 // Legacy chats can lack chat.id; those share one fallback key so the guard and
 // cleanup still pair up (same single-generation behavior as before).
@@ -70,20 +90,74 @@ export function isChatGenerating(chatKey: string): boolean {
     return get(generationStates).has(chatKey)
 }
 
-export function startGeneration(chatKey: string, generationId: string, kind: 'live' | 'background' = 'live'): void {
+export function startGeneration(chatKey: string, generationId: string, kind: 'live' | 'background' = 'live', charId?: string, runId = generationId, release?: () => void): void {
+    if (release) ownedRuns.set(chatKey, { generationId, release })
     const abortController = pendingAborts.get(chatKey)
     generationStates.update((m) => {
         const next = new Map(m)
-        next.set(chatKey, { generationId, kind, abortController, startedAt: Date.now() })
+        next.set(chatKey, { generationId, runId, charId, stage: 0, kind, abortController, startedAt: Date.now() })
         return next
     })
     syncDoingChat()
 }
 
-// Thin wrapper over the global compat store (the per-key stage field had no
-// consumers; last writer wins, same as the previous global-only behavior).
-export function setGenerationStage(_chatKey: string, stage: number): void {
-    chatProcessStage.set(stage)
+export function getGenerationStage(chatKey: string, map: Map<string, GenState> = get(generationStates)): number {
+    return map.get(chatKey)?.stage ?? 0
+}
+
+export function getCharacterGeneration(
+    charId: string | undefined,
+    map: Map<string, GenState> = get(generationStates),
+    fallbackChatKeys?: readonly string[],
+): [string, GenState] | undefined {
+    const fallbackSet = fallbackChatKeys && fallbackChatKeys.length > 0 ? new Set(fallbackChatKeys) : null
+    for (const [key, entry] of map) {
+        if (charId && entry.charId) {
+            if (entry.charId === charId) {
+                return [key, entry]
+            }
+            continue
+        }
+        if (fallbackSet && key !== 'nochat' && fallbackSet.has(key)) {
+            return [key, entry]
+        }
+    }
+    return undefined
+}
+
+export function isCharacterGenerating(charId: string | undefined, fallbackChatKeys?: readonly string[]): boolean {
+    return !!getCharacterGeneration(charId, get(generationStates), fallbackChatKeys)
+}
+
+let activeChatKeyResolver: (() => string | undefined) | null = null
+
+export function registerActiveChatKeyResolver(fn: (() => string | undefined) | null): void {
+    activeChatKeyResolver = fn
+}
+
+export function setGenerationStage(chatKey: string, stage: number, generationId?: string): void {
+    const currentMap = get(generationStates)
+    if (generationId && currentMap.get(chatKey)?.generationId !== generationId) return
+    if (currentMap.size <= 1 || activeChatKeyResolver?.() === chatKey) {
+        chatProcessStage.set(stage)
+    }
+    generationStates.update((m) => {
+        const cur = m.get(chatKey)
+        if (!cur || (generationId && cur.generationId !== generationId) || cur.stage === stage) return m
+        const next = new Map(m)
+        next.set(chatKey, { ...cur, stage })
+        return next
+    })
+}
+
+export function markStopFailed(chatKey: string, generationId?: string): void {
+    generationStates.update((m) => {
+        const cur = m.get(chatKey)
+        if (!cur || (generationId && cur.generationId !== generationId)) return m
+        const next = new Map(m)
+        next.set(chatKey, { ...cur, stopFailedAt: Date.now() })
+        return next
+    })
 }
 
 // keepPendingAbort: the auto-continue/resend restart paths end and immediately
@@ -97,9 +171,16 @@ export function setGenerationStage(_chatKey: string, stage: number): void {
 // false when the entry belongs to someone else (nothing was touched).
 export function endGeneration(chatKey: string, opts?: { keepPendingAbort?: boolean, generationId?: string, controller?: AbortController }): boolean {
     const entry = get(generationStates).get(chatKey)
+    const run = ownedRuns.get(chatKey)
+    if (entry && run && !opts?.generationId && !opts?.controller) return false
+    if (!entry && opts?.generationId) return false
     if (entry && opts?.generationId && entry.generationId !== opts.generationId) return false
     if (entry && opts?.controller && entry.abortController && entry.abortController !== opts.controller) return false
     if (!entry && opts?.controller && pendingAborts.has(chatKey) && pendingAborts.get(chatKey) !== opts.controller) return false
+    if (run && run.generationId === entry?.generationId) {
+        ownedRuns.delete(chatKey)
+        run.release()
+    }
     if (!opts?.keepPendingAbort) {
         pendingAborts.delete(chatKey)
     }
@@ -126,18 +207,80 @@ export const STOP_GRACE_MS = 8000
 // Background entries are left alone: their job poll loop owns the release.
 // No inactivity timer on purpose: a long thinking response can stay silent
 // for minutes, so only an explicit Stop escalates.
-export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForceReleased?: (chatKey: string) => void } = {}): void {
-    const target = get(generationStates).get(chatKey)
-    abortGeneration(chatKey)
-    if (!target || target.kind !== 'live') return
-    setTimeout(() => {
-        const current = get(generationStates).get(chatKey)
-        if (!current || current.generationId !== target.generationId) return
-        if (endGeneration(chatKey, { generationId: target.generationId })) {
-            opts.onForceReleased?.(chatKey)
-        }
-    }, opts.graceMs ?? STOP_GRACE_MS)
+export interface StopRequest {
+    chatKey: string
+    runId?: string
+    generationId?: string
+    graceMs?: number
+    onForceReleased?: (chatKey: string) => void
 }
+
+export function requestStop({chatKey, runId, generationId, graceMs = STOP_GRACE_MS, onForceReleased}: StopRequest): 'requested' | 'alreadyStopping' | 'stale' | 'unavailable' {
+    const target = get(generationStates).get(chatKey)
+    if (!target) {
+        for (const token of preparing.values()) {
+            if (token.chatId !== chatKey) continue
+            if ((runId && token.runId !== runId) || (generationId && token.runId !== generationId)) return 'stale'
+            token.controller.abort()
+            releasePreparingSend(token)
+            return 'requested'
+        }
+        return 'unavailable'
+    }
+    if ((runId && (target.runId ?? target.generationId) !== runId) || (generationId && target.generationId !== generationId)) return 'stale'
+    if (target.stopRequestedAt !== undefined && target.stopFailedAt === undefined) return 'alreadyStopping'
+    if (!target.abortController && target.kind === 'background') return 'unavailable'
+    const isRetry = target.stopFailedAt !== undefined
+    const nextAc = isRetry && target.abortController?.signal.aborted
+        ? new AbortController()
+        : target.abortController
+    if (isRetry && nextAc && nextAc !== target.abortController && pendingAborts.get(chatKey) === target.abortController) {
+        pendingAborts.set(chatKey, nextAc)
+    }
+    const now = Date.now()
+    const stopRequestedAt = target.stopRequestedAt !== undefined && now <= target.stopRequestedAt
+        ? target.stopRequestedAt + 1
+        : now
+    generationStates.update(m => new Map(m).set(chatKey, {
+        ...target,
+        abortController: nextAc,
+        stopRequestedAt,
+        stopFailedAt: undefined,
+    }))
+    nextAc?.abort()
+    if (target.kind === 'live') setTimeout(() => {
+        const current = get(generationStates).get(chatKey)
+        if (current?.generationId !== target.generationId || current.runId !== target.runId) return
+        if (endGeneration(chatKey, { generationId: target.generationId })) onForceReleased?.(chatKey)
+    }, graceMs)
+    return 'requested'
+}
+
+export function stopGeneration(chatKey: string, opts: Omit<StopRequest, 'chatKey'> = {}): void {
+    if (requestStop({ chatKey, ...opts }) === 'unavailable' && !opts.runId && !opts.generationId) abortGeneration(chatKey)
+}
+
+export type PreparingSend = Readonly<{ chaId: string, chatId: string, runId: string, controller: AbortController }>
+const preparing = new Map<string, PreparingSend>()
+const maintenance = new Set<string>()
+export function getPreparingSend(chaId: string) { return preparing.get(chaId) }
+export function isCharacterPreparing(chaId: string) { return preparing.has(chaId) }
+export function isCharacterInMaintenance(chaId: string) { return maintenance.has(chaId) }
+export function beginPreparingSend(chaId: string, chatId: string, siblingChatIds: readonly string[] = [chatId]): PreparingSend | null {
+    if (!chaId || !chatId || preparing.has(chaId) || maintenance.has(chaId) || isCharacterGenerating(chaId, siblingChatIds)) return null
+    const token = Object.freeze({ chaId, chatId, runId: v4(), controller: new AbortController() })
+    preparing.set(chaId, token)
+    return token
+}
+export function releasePreparingSend(token: PreparingSend): void {
+    if (token && preparing.get(token.chaId) === token) preparing.delete(token.chaId)
+}
+export function acquireCharacterMaintenance(chaId: string, chatIds?: readonly string[]): boolean {
+    if (!chaId || maintenance.has(chaId) || preparing.has(chaId) || isCharacterGenerating(chaId, chatIds)) return false
+    maintenance.add(chaId)
+    return true
+}
+export function releaseCharacterMaintenance(chaId: string) { maintenance.delete(chaId) }
 
 // Blanket reset — replaces the old external `doingChat.set(false)` cleanup
 // writes (multisend / hotkey preview / DevTool / plugin apiV3) so the map and
@@ -146,6 +289,7 @@ export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForc
 // writes concern the live send pipeline and must not orphan a running job's
 // guard (its poll loop still needs to release it).
 export function endAllGenerations(): void {
+    for (const [key, run] of ownedRuns) endGeneration(key, { generationId: run.generationId })
     generationStates.update((m) => {
         const next = new Map<string, GenState>()
         for (const [key, entry] of m) {
@@ -187,7 +331,7 @@ export function registerAbort(chatKey: string, controller: AbortController): voi
     if (entry) {
         generationStates.update((m) => {
             const cur = m.get(chatKey)
-            if (!cur) return m
+            if (!cur || (cur.abortController && cur.abortController !== controller)) return m
             const next = new Map(m)
             next.set(chatKey, { ...cur, abortController: controller })
             return next

@@ -34,7 +34,7 @@ async function get(headers: Record<string, string> = {}) {
   const res = await client.fetch(URL_, { headers: { 'x-chat-id': CHAT, ...headers } })
   expect(res.status).toBe(200)
   const chat = await utils.decodeRisuSave(Buffer.from(await res.arrayBuffer())) as any
-  return { chat, delta: res.headers.get('x-chat-delta-base') }
+  return { chat, delta: res.headers.get('x-chat-delta-base'), headers: res.headers }
 }
 
 async function post(chat: any, headers: Record<string, string> = {}, gzip = false) {
@@ -92,14 +92,31 @@ describe('chat delta sync', () => {
   })
 
   test('a reroll delta replaces only the last message', async () => {
-    const { chat: full } = await get()
-    const next = { ...full, message: [...full.message.slice(0, 51), { role: 'char', data: '다시 뽑은 응답' }] }
-    const res = await post({ ...next, message: next.message.slice(51) }, base(next.message, 51))
+    const { chat: full, headers } = await get()
+    const prefixLength = full.message.length - 1
+    const prefix = base(full.message, prefixLength)
+    const serverBase = {
+      ...prefix,
+      'x-chat-base-total-count': headers.get('x-chat-server-count')!,
+      'x-chat-base-total-fp': headers.get('x-chat-server-fp')!,
+      'x-chat-base-meta-fp': headers.get('x-chat-server-meta-fp')!,
+    }
+    const replacement = { role: 'char', data: '다시 뽑은 응답' }
+    const delta = { ...full, message: [replacement] }
+
+    // A matching prefix alone cannot authorize replacing a versioned tail.
+    expect((await post(delta, prefix)).status).toBe(409)
+    expect((await get()).chat).toEqual(full)
+
+    const res = await post(delta, serverBase)
     expect(res.status).toBe(200)
     const { chat } = await get()
-    expect(chat.message).toHaveLength(52)
-    expect(chat.message.at(-1).data).toBe('다시 뽑은 응답')
-    expect(chat.message.slice(0, 51)).toEqual(full.message.slice(0, 51))
+    expect(chat.message).toEqual([...full.message.slice(0, prefixLength), replacement])
+
+    const stale = await post({ ...delta, message: [{ ...replacement, data: 'stale reroll' }] }, serverBase)
+    expect(stale.status).toBe(409)
+    expect((await stale.json()).code).toBe('CHAT_DELTA_BASE_MISMATCH')
+    expect((await get()).chat).toEqual(chat)
   })
 
   test('a delta POST whose prefix does not verify is refused with 409 and changes nothing', async () => {

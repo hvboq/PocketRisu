@@ -1,8 +1,10 @@
 import { language } from "src/lang"
 import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait, notifySuccess } from "../alert"
-import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
+import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type Chat, type character, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
 import { AppendableBuffer, downloadFile, forageStorage, loadAssetManifestItems, LocalWriter, readImage, saveAsset, VirtualWriter } from "../globalApi.svelte"
 import { checkPersonaBinded, selectSingleFile, sleep } from "../util"
+import { getActiveParserContext } from "../parser/chatVar.svelte"
+import type { simpleCharacterArgument } from "../parser/parser.svelte"
 import { v4 } from "uuid"
 import { convertExternalLorebook } from "./lorebook.svelte"
 import { compressImage } from '../media'
@@ -138,7 +140,7 @@ export async function exportModuleLegacy(module:RisuModule, arg:{
 
 export async function readModule(buf:Buffer, arg:{
     confirmLowLevelAccess?:boolean
-} = {}):Promise<RisuModule> {
+} = {}):Promise<RisuModule | undefined> {
     const confirmLowLevelAccess = arg.confirmLowLevelAccess ?? true
     let pos = 0
 
@@ -176,7 +178,7 @@ export async function readModule(buf:Buffer, arg:{
         module:RisuModule
     } = JSON.parse(Buffer.from(await decodeRPack(mainData)).toString())
 
-    if(main.type !== 'risuModule'){
+    if(main?.type !== 'risuModule' || !main.module || typeof main.module !== 'object' || Array.isArray(main.module)){
         console.error("Invalid module type")
         alertError(language.errors.noData)
         return
@@ -274,6 +276,20 @@ export async function readModule(buf:Buffer, arg:{
     return module
 }
 
+export async function importLegacyModule(data: Uint8Array): Promise<boolean> {
+    try {
+        const module = await readModule(Buffer.from(data.buffer, data.byteOffset, data.byteLength))
+        if (!module) return false
+        getDatabase().modules.push(module)
+        notifySuccess(language.successImport)
+        return true
+    } catch (error) {
+        console.error(error)
+        alertError(language.errors.noData)
+        return false
+    }
+}
+
 // A .charx read as a module: the card is parsed without adding a character
 // (returnCharacter only works with v3 charx), then converted.
 export async function importCharxAsModule(name:string, data:Uint8Array):Promise<boolean>{
@@ -309,15 +325,7 @@ export async function importModule(){
         return
     }
     if(f.name.endsWith('.risum')){
-        try {
-            const buf = Buffer.from(fileData)
-            const module = await readModule(buf)
-            db.modules.push(module)
-            notifySuccess(language.successImport)
-        } catch (error) {
-            console.error(error)
-            alertError(language.errors.noData)
-        }
+        await importLegacyModule(fileData)
         return
     }
     try {
@@ -400,9 +408,10 @@ export async function importModule(){
 
 function getModuleById(id:string){
     const db = getDatabase()
-    for(let i=0;i<db.modules.length;i++){
-        if(db.modules[i].id === id){
-            return db.modules[i]
+    const dbModules = Array.isArray(db?.modules) ? db.modules : []
+    for(let i=0;i<dbModules.length;i++){
+        if(dbModules[i].id === id){
+            return dbModules[i]
         }
     }
 
@@ -415,16 +424,16 @@ function getModuleById(id:string){
     return null
 }
 
-function getModuleByIds(ids:string[]){
+function getModuleByIds(ids:string[], embedded?: RisuModule){
     const db = getDatabase()
+    const dbModules = Array.isArray(db?.modules) ? db.modules : []
     const idSet = new Set(ids)
-    const modules = db.modules.filter(m =>
+    const modules = dbModules.filter(m =>
         idSet.has(m.id) || (m.namespace && idSet.has(m.namespace))
     )
     // The bound persona's embedded module lives on the persona, not in
     // db.modules; getModules() lists its id but it was never resolved here.
     if(idSet.has('$embedded')){
-        const embedded = getModuleById('$embedded')
         if(embedded){
             modules.push(embedded)
         }
@@ -445,14 +454,23 @@ function deduplicateModuleById(modules:RisuModule[]){
     return newModules
 }
 
+export interface ModuleLookupTarget {
+    char?: character | simpleCharacterArgument
+    chat?: Chat
+}
+
+let lastEmbedded: RisuModule | undefined
+let lastDbModules: RisuModule[] | undefined
 let lastModules = ''
 let lastModuleData:RisuModule[] = []
-export function getModules(){
-    const currentChat = getCurrentChat()
-    const character = getCurrentCharacter()
-    const persona = checkPersonaBinded()
+export function getModules(target?: ModuleLookupTarget){
+    const ctx = getActiveParserContext()
+    const currentChat = target?.chat ?? ctx?.chat ?? getCurrentChat()
+    const rawChar = target?.char ?? ctx?.char ?? getCurrentCharacter()
+    const character = rawChar && rawChar.type !== 'simple' ? rawChar as character : undefined
+    const persona = checkPersonaBinded(currentChat)
     const db = getDatabase()
-    let ids = db.enabledModules ?? []
+    let ids = db?.enabledModules ?? []
     if (currentChat){
         ids = ids.concat(currentChat.modules ?? [])
     }
@@ -462,19 +480,22 @@ export function getModules(){
     if(persona && persona.embeddedModule){
         ids = ids.concat([persona.embeddedModule?.id])
     }
-    if(db.moduleIntergration){
+    if(db?.moduleIntergration){
         const intList = db.moduleIntergration.split(',').map((s) => s.trim())
         ids = ids.concat(intList)
     }
     // Every persona's embedded module shares the id '$embedded', so the
     // persona itself has to be part of the cache key or switching personas
     // would keep serving the previous one's module.
-    const idsJoined = ids.join('-') + (persona?.embeddedModule ? `|persona:${persona.id ?? persona.name}` : '')
-    if(lastModules === idsJoined){
+    const dbModules = Array.isArray(db?.modules) ? db.modules : undefined
+    const idsJoined = JSON.stringify([ids, persona?.id ?? persona?.name])
+    if(lastModules === idsJoined && lastEmbedded === persona?.embeddedModule && lastDbModules === dbModules){
         return lastModuleData
     }
 
-    let modules:RisuModule[] = getModuleByIds(ids)
+    let modules:RisuModule[] = getModuleByIds(ids, persona?.embeddedModule)
+    lastEmbedded = persona?.embeddedModule
+    lastDbModules = dbModules
     lastModules = idsJoined
     lastModuleData = modules
     return modules
@@ -482,8 +503,8 @@ export function getModules(){
 }
 
 
-export function getModuleLorebooks() {
-    const modules = getModules()
+export function getModuleLorebooks(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
     let lorebooks: loreBook[] = []
     for (const module of modules) {
         if(!module){
@@ -496,8 +517,8 @@ export function getModuleLorebooks() {
     return lorebooks
 }
 
-export function getModuleAssets() {
-    const modules = getModules()
+export function getModuleAssets(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
     let assets: [string,string,string][] = []
     for (const module of modules) {
         if(!module){
@@ -511,8 +532,8 @@ export function getModuleAssets() {
 }
 
 
-export function getModuleTriggers() {
-    const modules = getModules()
+export function getModuleTriggers(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
     let triggers: triggerscript[] = []
     for (const module of modules) {
         if(!module){
@@ -532,8 +553,8 @@ export function getModuleTriggers() {
     return triggers
 }
 
-export function getModuleRegexScripts() {
-    const modules = getModules()
+export function getModuleRegexScripts(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
     let customscripts: customscript[] = []
     for (const module of modules) {
         if(!module){
@@ -546,8 +567,8 @@ export function getModuleRegexScripts() {
     return customscripts
 }
 
-export function getModuleToggles() {
-    const modules = getModules()
+export function getModuleToggles(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
     let costomModuleToggles: string = ''
     for (const module of modules) {
         if(!module){
@@ -560,8 +581,8 @@ export function getModuleToggles() {
     return costomModuleToggles
 }
 
-export function getModuleMcps() {
-    const modules = getModules()
+export function getModuleMcps(target?: ModuleLookupTarget) {
+    const modules = getModules(target)
 
     return modules.map((v) => v.mcp?.url).filter((v) => v)
 }
@@ -638,6 +659,8 @@ export function moduleUpdate(){
 }
 
 export function refreshModules(){
+    lastEmbedded = undefined
+    lastDbModules = undefined
     lastModules = ''
     lastModuleData = []
 }

@@ -10,6 +10,10 @@
     // The `req:` id namespace keeps these separate from confirm/error toasts
     // (notify*), so they never collide even on the same Toaster. See
     // .agent/notes/request-status-toast-infra.md §4-3.
+    import { derived, get } from 'svelte/store'
+    import { SizeStore, DBState } from 'src/ts/stores.svelte'
+    import { totalRunningChats } from 'src/ts/status/replyActivity'
+    import ConversationActivityButton from './ConversationActivityButton.svelte'
     import { onDestroy } from 'svelte'
     import { toast } from 'svelte-sonner'
     import { requestStatuses, isTerminalPhase, clearStatus } from 'src/ts/status/requestStatus'
@@ -27,10 +31,30 @@
         return `req:${id}`
     }
 
+    const paused = new Set<string>()
+    function pause(id: string, value: boolean) {
+        if (value) {
+            paused.add(id)
+            clearTimeout(dismissTimers.get(id))
+            dismissTimers.delete(id)
+        } else {
+            paused.delete(id)
+            const entry = get(requestStatuses).get(id)
+            if (entry && isTerminalPhase(entry.phase)) scheduleDismiss(id)
+        }
+    }
+
     function scheduleDismiss(id: string): void {
-        if (dismissTimers.has(id)) return
+        if (paused.has(id) || dismissTimers.has(id)) return
+        const terminal = get(requestStatuses).get(id)
         const t = setTimeout(() => {
             dismissTimers.delete(id)
+            const current = get(requestStatuses).get(id)
+            if (!current || !isTerminalPhase(current.phase) || paused.has(id)) return
+            if (current.startedAt !== terminal?.startedAt || current.endedAt !== terminal?.endedAt) {
+                scheduleDismiss(id)
+                return
+            }
             shown.delete(id)
             toast.dismiss(toastId(id))
             // Drop the store entry too so the map doesn't grow unbounded.
@@ -39,19 +63,31 @@
         dismissTimers.set(id, t)
     }
 
-    // Swipe-to-dismiss policy: sonner toasts are dismissible by default, so the
-    // user can swipe/click a status toast away. We do NOT re-show it — `shown`
-    // keeps the id, so subsequent store updates for the same request won't
-    // re-issue the toast (it stays closed until the request ends and its store
-    // entry is cleared). "Close = closed for good."
-    const unsub = requestStatuses.subscribe((map) => {
+    // Compact phone telemetry uses the same activity panel as the rail.
+    // Expiration still runs for terminal rows while their cards are collapsed.
+    let summaryShown = false
+    const compact = derived([SizeStore, totalRunningChats], ([size, running]) => size.w > 0 && size.w < 640 && running >= 2)
+    $effect(() => {
+        const map = $requestStatuses
+        const enabled = DBState.db?.showRequestStatus !== false
+        const summary = $compact && enabled && map.size > 0
+        if (summary !== summaryShown) {
+            summaryShown = summary
+            if (summary) toast.custom(ConversationActivityButton, { id: 'req:summary', duration: Infinity, componentProps: { summary: true } })
+            else toast.dismiss('req:summary')
+        }
         for (const [id, entry] of map) {
-            if (!shown.has(id)) {
+            if ((!enabled || summary) && shown.delete(id)) {
+                toast.dismiss(toastId(id))
+                paused.delete(id)
+            }
+            if (enabled && !summary && !shown.has(id)) {
                 shown.add(id)
                 toast.custom(RequestStatusToast, {
                     id: toastId(id),
-                    duration: Number.POSITIVE_INFINITY,
-                    componentProps: { id },
+                    duration: Infinity,
+                    componentProps: { id, pause },
+                    onDismiss: () => clearStatus(id),
                 })
             }
             if (isTerminalPhase(entry.phase)) {
@@ -67,7 +103,10 @@
         // Entries removed from the store while still shown (e.g. cleared early):
         // dismiss their toasts.
         for (const id of [...shown]) {
-            if (!map.has(id) && !dismissTimers.has(id)) {
+            if (!map.has(id)) {
+                paused.delete(id)
+                clearTimeout(dismissTimers.get(id))
+                dismissTimers.delete(id)
                 shown.delete(id)
                 toast.dismiss(toastId(id))
             }
@@ -75,7 +114,8 @@
     })
 
     onDestroy(() => {
-        unsub()
+        if (summaryShown) toast.dismiss('req:summary')
+        for (const id of shown) toast.dismiss(toastId(id))
         for (const t of dismissTimers.values()) clearTimeout(t)
         dismissTimers.clear()
     })

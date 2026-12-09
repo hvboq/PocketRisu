@@ -316,7 +316,9 @@ const SUMS_SQL: &str = "
     AVG(duration_ms) AS avgDurationMs
 ";
 
-fn read_sums(r: &Row<'_>, offset: usize) -> rusqlite::Result<(i64, i64, i64, i64, i64, i64, Option<i64>)> {
+type RequestSums = (i64, i64, i64, i64, i64, i64, Option<i64>);
+
+fn read_sums(r: &Row<'_>, offset: usize) -> rusqlite::Result<RequestSums> {
     let avg: Option<f64> = r.get(offset + 6)?;
     Ok((
         r.get(offset)?,
@@ -329,10 +331,7 @@ fn read_sums(r: &Row<'_>, offset: usize) -> rusqlite::Result<(i64, i64, i64, i64
     ))
 }
 
-fn sums_to_map(
-    target: &mut Map<String, Value>,
-    sums: (i64, i64, i64, i64, i64, i64, Option<i64>),
-) {
+fn sums_to_map(target: &mut Map<String, Value>, sums: RequestSums) {
     target.insert("requests".to_string(), json!(sums.0));
     target.insert("failed".to_string(), json!(sums.1));
     target.insert("inputTokens".to_string(), json!(sums.2));

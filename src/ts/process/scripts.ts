@@ -1,6 +1,7 @@
 import { get } from "svelte/store";
 import { CharEmotion, selectedCharID } from "../stores.svelte";
-import { type character, type customscript, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
+import { type Chat, type character, type customscript, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
+import { getActiveParserContext } from "../parser/chatVar.svelte";
 import { downloadFile, loadAssetManifestItems } from "../globalApi.svelte";
 import { alertConfirm, alertError, notifySuccess } from "../alert";
 import { language } from "src/lang";
@@ -12,6 +13,7 @@ import { HypaProcesser } from "./memory/hypamemory";
 import { runLuaEditTrigger } from "./scriptings";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { runTrigger } from "./triggers";
+import { hash64 } from "../storage/chatFingerprint";
 
 const dreg = /{{data}}/g
 const randomness = /\|\|\|/g
@@ -24,8 +26,15 @@ type pScript = {
     actions: string[]
 }
 
-export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}){
-    return (await processScriptFull(char, data, mode, -1, cbsConditions)).data
+export interface ScriptTarget {
+    messageId?: string
+    signal?: AbortSignal
+    chat?: Chat
+    toggleSnapshot?: Record<string, string>
+}
+
+export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}, target?:ScriptTarget){
+    return (await processScriptFull(char, data, mode, -1, cbsConditions, target)).data
 }
 
 export function exportRegex(s?:customscript[]){
@@ -75,16 +84,65 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
     return o
 }
 
+export const MAX_BEST_MATCH_CACHE = 256
 let bestMatchCache = new Map<string, string>()
 let processScriptCache = new Map<string, string>()
 
-function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
+export function buildBestMatchCacheKey(
+    charId: string | undefined,
+    chatId: string | undefined,
+    assetNames: readonly string[],
+    assetName: string,
+): string {
+    const assetNamesHash = hash64(`${assetNames.length}\0${assetNames.join('\0')}`)
+    return `${charId ?? ''}|${chatId ?? ''}|${assetNamesHash}|${assetName}`
+}
+
+export function getBestMatchCacheEntry(key: string): string | undefined {
+    const value = bestMatchCache.get(key)
+    if (value !== undefined) {
+        bestMatchCache.delete(key)
+        bestMatchCache.set(key, value)
+    }
+    return value
+}
+
+export function setBestMatchCacheEntry(key: string, value: string): void {
+    bestMatchCache.delete(key)
+    bestMatchCache.set(key, value)
+    while (bestMatchCache.size > MAX_BEST_MATCH_CACHE) {
+        const oldest = bestMatchCache.keys().next().value
+        if (oldest === undefined) break
+        bestMatchCache.delete(oldest)
+    }
+}
+
+export function getBestMatchCacheStats(): { size: number; maxKeyLength: number } {
+    let maxKeyLength = 0
+    for (const k of bestMatchCache.keys()) {
+        if (k.length > maxKeyLength) maxKeyLength = k.length
+    }
+    return { size: bestMatchCache.size, maxKeyLength }
+}
+
+export function resetBestMatchCache(): void {
+    bestMatchCache = new Map()
+}
+
+function generateScriptCacheKey(
+    scripts: customscript[],
+    data: string,
+    mode: ScriptMode,
+    chatID = -1,
+    cbsConditions: CbsConditions = {},
+    parseContext?: { chara?: character; chat?: Chat; toggleSnapshot?: Record<string, string> },
+) {
     let hash = data + '|||' + mode + '|||';
     for (const script of scripts) {
         if(script.type !== mode){
             continue
         }
-        hash += `${script.flag?.includes('<cbs>') ? risuChatParser(script.in, { chatID: chatID, cbsConditions }) : script.in}|||${script.out}${chatID}|||${script.flag ?? ''}|||${script.ableFlag ? 1 : 0}`;
+        hash += `${script.flag?.includes('<cbs>') ? risuChatParser(script.in, { chatID: chatID, cbsConditions, ...parseContext }) : script.in}|||${script.out}${chatID}|||${script.flag ?? ''}|||${script.ableFlag ? 1 : 0}`;
     }
     return hash;
 }
@@ -106,19 +164,31 @@ export function resetScriptCache(){
     processScriptCache = new Map()
 }
 
-export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
+export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}, target?:ScriptTarget){
     let db = getDatabase()
     let emoChanged = false
-    data = await runLuaEditTrigger(char, mode, data, { index:chatID })
+    const ctx = getActiveParserContext()
+    const targetChat = target?.chat ?? ctx?.chat
+    const messageId = target?.messageId ?? targetChat?.message?.[chatID]?.chatId
+    const toggleSnapshot = target?.toggleSnapshot ?? ctx?.toggleSnapshot
+    const resolvedChar = char.type !== 'simple'
+        ? (char as character)
+        : (char.chaId && char.chaId !== 'simple' ? db.characters.find((c) => c?.chaId === char.chaId) ?? null : null)
+    const parseTarget = {
+        chara: resolvedChar ?? undefined,
+        chat: targetChat,
+        toggleSnapshot,
+    }
+    data = await runLuaEditTrigger(char, mode, data, { index:chatID }, targetChat, toggleSnapshot, target?.signal)
 
     if(mode === 'editdisplay'){
-        const currentChar = getCurrentCharacter()
+        const currentChar = resolvedChar ?? getCurrentCharacter()
         if(currentChar){
             try{
                 const perf = performance.now()
                 const d = await runTrigger(currentChar, 'display', {
-                    chat: getCurrentChat(),
-                    displayMode: true,
+                    chat: targetChat ?? getCurrentChat(),
+                    displayMode: true, toggleSnapshot, signal: target?.signal,
                     displayData: data
                 })
     
@@ -140,22 +210,24 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
     }
 
-    const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
+    const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts({ char, chat: targetChat }))
     // Scripts below run the synchronous parser on their own output, so a list
     // token introduced by a script template needs its manifests loaded now.
     await hydrateAssetListsForCbs(char, [
         data,
         ...scripts.filter((script) => script.type === mode).flatMap((script) => [script.in, script.out]),
     ])
-    data = risuChatParser(data, { chatID: chatID, cbsConditions })
-    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
-    const cached = getScriptCache(hash)
+    if (target?.signal?.aborted) return { data, emoChanged }
+    data = risuChatParser(data, { chatID: chatID, cbsConditions, ...parseTarget })
+    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions, parseTarget)
+    const cacheable = !db.dynamicAssets && !scripts.some(s => s.type === mode && (s.out?.includes('{{') || s.out?.includes('@@') || s.in?.includes('{{') || s.flag?.includes('<')))
+    const cached = cacheable && getScriptCache(hash)
     if(cached){
         return {data: cached, emoChanged: false}
     }
     
     if(scripts.length === 0){
-        cacheScript(hash, data)
+        if (cacheable) cacheScript(hash, data)
         return {data, emoChanged}
     }
     function executeScript(pscript:pScript){
@@ -191,7 +263,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
 
             let input = script.in
             if(pscript.actions.includes('cbs')){
-                input = risuChatParser(input, { chatID: chatID, cbsConditions })
+                input = risuChatParser(input, { chatID: chatID, cbsConditions, ...parseTarget })
             }
 
             const reg = new RegExp(input, flag)
@@ -199,21 +271,11 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 if(reg.test(data)){
                     if(outScript.startsWith('@@emo ')){
                         const emoName = script.out.substring(6).trim()
-                        let charemotions = get(CharEmotion)
-                        let tempEmotion = charemotions[char.chaId]
-                        if(!tempEmotion){
-                            tempEmotion = []
-                        }
-                        if(tempEmotion.length > 4){
-                            tempEmotion.splice(0, 1)
-                        }
                         if(char.type !== 'simple'){
                             for(const emo of char.emotionImages){
                                 if(emo[0] === emoName){
                                     const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                                    tempEmotion.push(emos)
-                                    charemotions[char.chaId] = tempEmotion
-                                    CharEmotion.set(charemotions)
+                                    CharEmotion.update(m => ({ ...m, [char.chaId]: [...(m[char.chaId] ?? []).slice(-4), emos] }))
                                     emoChanged = true
                                     break
                                 }
@@ -221,8 +283,10 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         }
                     }
                     else if((outScript.startsWith('@@inject') || pscript.actions.includes('inject')) && chatID !== -1){
-                        const selchar = db.characters[get(selectedCharID)]
-                        selchar.chats[selchar.chatPage].message[chatID].data = data
+                        const selchar = char.chaId ? db.characters.find(c => c?.chaId === char.chaId) : db.characters[get(selectedCharID)]
+                        const selchat = targetChat?.id ? selchar?.chats.find(c => c.id === targetChat.id) : targetChat ?? selchar?.chats[selchar.chatPage]
+                        const msg = messageId ? selchat?.message.find(m => m.chatId === messageId) : selchat?.message[chatID]
+                        if (msg && !selchat?._placeholder) msg.data = data
                         data = data.replace(reg, "")
                     }
                     else if(
@@ -259,17 +323,18 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                                 }
                             }
                         }
-                        data = risuChatParser(data, { chatID: chatID, cbsConditions })
+                        data = risuChatParser(data, { chatID: chatID, cbsConditions, ...parseTarget })
                     }
                     else{
-                        data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                        data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions, ...parseTarget })
                     }
                 }
                 else{
                     if((outScript.startsWith('@@repeat_back') || pscript.actions.includes('repeat_back'))  && chatID !== -1){
                         const v = outScript.split(' ', 2)[1]
-                        const selchar = db.characters[get(selectedCharID)]
-                        const chat = selchar.chats[selchar.chatPage]
+                        const selchar = char.chaId ? db.characters.find(c => c?.chaId === char.chaId) : db.characters[get(selectedCharID)]
+                        if (!selchar) return
+                        const chat = targetChat ?? selchar.chats[selchar.chatPage]
                         let lastChat = chat.fmIndex === -1 ? selchar.firstMessage : selchar.alternateGreetings[chat.fmIndex]
                         let pointer = chatID - 1
                         while(pointer >= 0){
@@ -305,7 +370,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 }
             }
             else{
-                data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions })
+                data = risuChatParser(data.replace(reg, outScript), { chatID: chatID, cbsConditions, ...parseTarget })
             }
         }
     }
@@ -363,7 +428,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         && ((char.additionalAssets?.length ?? 0) > 0 || !!char.additionalAssetManifest)){
         if((!db.dynamicAssetsEditDisplay && mode === 'editdisplay')
             || mode === 'editinput' || mode === 'editprocess'){
-            cacheScript(hash, data)
+            if (cacheable) cacheScript(hash, data)
             return {data, emoChanged}
         }
         const assetNames = (char.additionalAssets ?? []).map((v) => v[0])
@@ -373,13 +438,13 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
             assetNames.push(...items.map((item) => item[0]))
         }
 
-        const moduleAssets = getModuleAssets()
+        const moduleAssets = getModuleAssets({ char, chat: targetChat })
         if(moduleAssets.length > 0){
             for(const asset of moduleAssets){
                 assetNames.push(asset[0])
             }
         }
-        for (const module of getModules()) {
+        for (const module of getModules({ char, chat: targetChat })) {
             if (!module?.assetManifest) continue
             const items = await loadAssetManifestItems(module.assetManifest)
             assetNames.push(...items.map((item) => item[0]))
@@ -391,13 +456,15 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         let processer: HypaProcesser | null = null
         const matches = data.matchAll(assetRegex)
 
+        const assetNamesHash = hash64(`${assetNames.length}\0${assetNames.join('\0')}`)
         for(const match of matches){
             const type = match[1]
             const assetName = match[2]
-            const cacheKey = char.chaId + '::' + assetName
+            const cacheKey = `${char.chaId ?? ''}|${targetChat?.id ?? ''}|${assetNamesHash}|${assetName}`
             if(type !== 'emotion' && type !== 'source'){
-                if(bestMatchCache.has(cacheKey)){
-                    data = data.replaceAll(match[0], `{{${type}::${bestMatchCache.get(cacheKey)}}}`)
+                const cachedBestMatch = getBestMatchCacheEntry(cacheKey)
+                if(cachedBestMatch !== undefined){
+                    data = data.replaceAll(match[0], `{{${type}::${cachedBestMatch}}}`)
                 }
                 else if(!assetNames.includes(assetName)){
                     let bestMatch: string | undefined
@@ -415,14 +482,14 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                     }
                     if(bestMatch){
                         data = data.replaceAll(match[0], `{{${type}::${bestMatch}}}`)
-                        bestMatchCache.set(cacheKey, bestMatch)
+                        setBestMatchCacheEntry(cacheKey, bestMatch)
                     }
                 }
             }
         }
     }
 
-    cacheScript(hash, data)
+    if (cacheable) cacheScript(hash, data)
 
     return {data, emoChanged}
 }

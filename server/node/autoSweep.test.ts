@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import net from 'node:net'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -46,15 +47,24 @@ function jwt(secret: string) {
     return `${header}.${payload}.${sig}`
 }
 
-function reservePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer()
-        server.once('error', reject)
-        server.listen(0, '127.0.0.1', () => {
-            const nextPort = (server.address() as net.AddressInfo).port
-            server.close(() => resolve(nextPort))
+async function reservePort(): Promise<number> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const server = http.createServer((_req, res) => res.writeHead(204, { Connection: 'close' }).end())
+        const nextPort = await new Promise<number>((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port))
         })
-    })
+        try {
+            // An ephemeral port can be usable for TCP but blocked by fetch.
+            const probe = await fetch(`http://127.0.0.1:${nextPort}/`, { signal: AbortSignal.timeout(1000) })
+            if (probe.status === 204) return nextPort
+        } catch {
+            // Use another ephemeral port if the HTTP probe fails.
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+    }
+    throw new Error('Could not reserve a port accessible to fetch')
 }
 
 async function waitForServer() {

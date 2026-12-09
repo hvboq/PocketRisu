@@ -2,15 +2,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { get } from 'svelte/store'
 import {
     abortGeneration,
+    acquireCharacterMaintenance,
+    beginPreparingSend,
+    getPreparingSend,
+    releaseCharacterMaintenance,
+    releasePreparingSend,
+    requestStop,
     chatGenKey,
     chatProcessStage,
     doingChat,
     endAllGenerations,
     endGeneration,
+    generatingCharIds,
     generationStates,
+    getCharacterGeneration,
+    getGenerationStage,
     isAnyGenerating,
+    isCharacterGenerating,
     isChatGenerating,
+    markStopFailed,
     registerAbort,
+    registerActiveChatKeyResolver,
     setGenerationStage,
     startGeneration,
     stopGeneration,
@@ -22,6 +34,7 @@ beforeEach(() => {
     generationStates.set(new Map())
     endAllGenerations()
     chatProcessStage.set(0)
+    registerActiveChatKeyResolver(null)
 })
 
 describe('chatGenKey', () => {
@@ -311,5 +324,196 @@ describe('stopGeneration (#85)', () => {
         expect(endGeneration('c1', { generationId: 'g1' })).toBe(false)
         expect(endGeneration('c1', { controller: oldCtl })).toBe(false)
         expect(get(generationStates).get('c1')?.generationId).toBe('g2')
+    })
+})
+
+describe('multi-character concurrency & per-chat stages', () => {
+    it('tracks per-character active state and fallback chat keys', () => {
+        startGeneration('chat-a1', 'gen-a1', 'live', 'char-a')
+        startGeneration('chat-b1', 'gen-b1', 'live', 'char-b')
+
+        expect(isCharacterGenerating('char-a')).toBe(true)
+        expect(isCharacterGenerating('char-b')).toBe(true)
+        expect(isCharacterGenerating('char-c')).toBe(false)
+        expect(getCharacterGeneration('char-a')?.[0]).toBe('chat-a1')
+        expect(getCharacterGeneration('char-b')?.[1].generationId).toBe('gen-b1')
+
+        // Fallback matching via chat key list when charId was omitted on an older entry
+        startGeneration('chat-c2', 'gen-c2', 'live')
+        expect(isCharacterGenerating('char-c', ['chat-c1', 'chat-c2'])).toBe(true)
+
+        const activeChars = get(generatingCharIds)
+        expect(activeChars.has('char-a')).toBe(true)
+        expect(activeChars.has('char-b')).toBe(true)
+    })
+
+    it('isolates generation stages across concurrent characters', () => {
+        startGeneration('chat-a1', 'gen-a1', 'live', 'char-a')
+        startGeneration('chat-b1', 'gen-b1', 'live', 'char-b')
+
+        setGenerationStage('chat-a1', 3)
+        setGenerationStage('chat-b1', 1)
+
+        expect(getGenerationStage('chat-a1')).toBe(3)
+        expect(getGenerationStage('chat-b1')).toBe(1)
+        expect(getGenerationStage('unknown')).toBe(0)
+    })
+
+    it('keeps remaining character generating and doingChat true when one ends', () => {
+        const ctlA = new AbortController()
+        const ctlB = new AbortController()
+        registerAbort('chat-a1', ctlA)
+        registerAbort('chat-b1', ctlB)
+        startGeneration('chat-a1', 'gen-a1', 'live', 'char-a')
+        startGeneration('chat-b1', 'gen-b1', 'live', 'char-b')
+
+        expect(get(doingChat)).toBe(true)
+        abortGeneration('chat-a1')
+        expect(ctlA.signal.aborted).toBe(true)
+        expect(ctlB.signal.aborted).toBe(false)
+
+        endGeneration('chat-a1', { generationId: 'gen-a1' })
+        expect(isCharacterGenerating('char-a')).toBe(false)
+        expect(isCharacterGenerating('char-b')).toBe(true)
+        expect(get(generatingCharIds).has('char-a')).toBe(false)
+        expect(get(generatingCharIds).has('char-b')).toBe(true)
+        expect(get(doingChat)).toBe(true)
+
+        endGeneration('chat-b1', { generationId: 'gen-b1' })
+        expect(isCharacterGenerating('char-b')).toBe(false)
+        expect(get(doingChat)).toBe(false)
+    })
+
+    it('avoids cross-character collisions on nochat and strict charId entries', () => {
+        startGeneration('nochat', 'gen-a', 'live', 'char-a')
+        expect(isCharacterGenerating('char-b', ['nochat'])).toBe(false)
+        expect(isCharacterGenerating('char-a', ['nochat'])).toBe(true)
+
+        startGeneration('nochat', 'gen-anon', 'live')
+        expect(isCharacterGenerating('char-b', ['nochat'])).toBe(false)
+
+        startGeneration('chat-b-1', 'gen-b', 'live')
+        expect(isCharacterGenerating('char-b', ['chat-b-1'])).toBe(true)
+    })
+})
+
+describe('owner-scoped admission and stopping', () => {
+    it('reports unavailable, stale, requested, and alreadyStopping for the specified run and wire attempt', () => {
+        vi.useFakeTimers()
+        try {
+            const controller = new AbortController()
+            const stop = (runId: string, generationId: string) => requestStop({ chatKey: 'room', runId, generationId })
+            expect(stop('run', 'leg')).toBe('unavailable')
+            registerAbort('room', controller)
+            startGeneration('room', 'leg', 'live', 'char-a', 'run')
+            expect(stop('old-run', 'leg')).toBe('stale')
+            expect(stop('run', 'old-leg')).toBe('stale')
+            expect(controller.signal.aborted).toBe(false)
+            expect(stop('run', 'leg')).toBe('requested')
+            expect(controller.signal.aborted).toBe(true)
+            expect(stop('run', 'leg')).toBe('alreadyStopping')
+        } finally { vi.useRealTimers() }
+    })
+
+    it('accepts stage updates only from the current attempt', () => {
+        startGeneration('room', 'first')
+        setGenerationStage('room', 3, 'first')
+        startGeneration('room', 'replacement')
+        setGenerationStage('room', 2, 'replacement')
+        setGenerationStage('room', 4, 'first')
+        expect(getGenerationStage('room')).toBe(2)
+    })
+
+    it('holds a preparation token until its owner releases or stops it', () => {
+        const first = beginPreparingSend('char-a', 'a1')!
+        try {
+            expect(getPreparingSend('char-a')).toBe(first)
+            expect(beginPreparingSend('char-a', 'a2')).toBeNull()
+            expect(acquireCharacterMaintenance('char-a')).toBe(false)
+            expect(requestStop({ chatKey: 'a1', runId: 'stale' })).toBe('stale')
+            expect(requestStop({ chatKey: 'a1', runId: first.runId })).toBe('requested')
+            expect(first.controller.signal.aborted).toBe(true)
+            const second = beginPreparingSend('char-a', 'a2')!
+            releasePreparingSend(first)
+            expect(getPreparingSend('char-a')).toBe(second)
+            releasePreparingSend(second)
+            expect(getPreparingSend('char-a')).toBeUndefined()
+        } finally { releasePreparingSend(getPreparingSend('char-a')!) }
+    })
+
+    it('maintenance excludes preparations and generations for its own character', () => {
+        startGeneration('a1', 'wire', 'background')
+        expect(acquireCharacterMaintenance('char-a', ['a1', 'a2'])).toBe(false)
+        endGeneration('a1')
+        expect(acquireCharacterMaintenance('char-a')).toBe(true)
+        try {
+            expect(acquireCharacterMaintenance('char-a')).toBe(false)
+            expect(beginPreparingSend('char-a', 'a2')).toBeNull()
+            const other = beginPreparingSend('char-b', 'b1')
+            expect(other?.chatId).toBe('b1')
+            releasePreparingSend(other!)
+        } finally { releaseCharacterMaintenance('char-a') }
+        expect(acquireCharacterMaintenance('char-a')).toBe(true)
+        releaseCharacterMaintenance('char-a')
+    })
+})
+
+describe('foreground-scoped chatProcessStage & stopFailedAt retry-stop', () => {
+    it('prevents background character stage updates from clobbering global chatProcessStage when multiple chats are active', () => {
+        let activeChatKey: string | undefined = 'chat-a'
+        registerActiveChatKeyResolver(() => activeChatKey)
+
+        startGeneration('chat-a', 'gen-a', 'live', 'char-a')
+        startGeneration('chat-b', 'gen-b', 'live', 'char-b')
+
+        // Active chat updates both per-chat stage and global compat store
+        setGenerationStage('chat-a', 3, 'gen-a')
+        expect(getGenerationStage('chat-a')).toBe(3)
+        expect(get(chatProcessStage)).toBe(3)
+
+        // Background chat updates ONLY its own per-chat stage, NOT global chatProcessStage
+        setGenerationStage('chat-b', 1, 'gen-b')
+        expect(getGenerationStage('chat-b')).toBe(1)
+        expect(get(chatProcessStage)).toBe(3)
+
+        // Switching foreground chat allows the newly foregrounded chat to drive chatProcessStage
+        activeChatKey = 'chat-b'
+        setGenerationStage('chat-b', 4, 'gen-b')
+        expect(getGenerationStage('chat-b')).toBe(4)
+        expect(get(chatProcessStage)).toBe(4)
+    })
+
+    it('marks stopFailedAt scoped to generationId and re-arms requestStop on Retry Stop with a fresh AbortController', () => {
+        const ctl1 = new AbortController()
+        registerAbort('bg-chat', ctl1)
+        startGeneration('bg-chat', 'job-gen', 'background', 'char-a')
+
+        expect(requestStop({ chatKey: 'bg-chat', generationId: 'job-gen' })).toBe('requested')
+        expect(ctl1.signal.aborted).toBe(true)
+        const firstStopAt = get(generationStates).get('bg-chat')?.stopRequestedAt
+        expect(firstStopAt).toBeTypeOf('number')
+
+        // Second click while still stopping is rejected
+        expect(requestStop({ chatKey: 'bg-chat', generationId: 'job-gen' })).toBe('alreadyStopping')
+
+        // Wrong generationId cannot mark stop failed
+        markStopFailed('bg-chat', 'other-gen')
+        expect(get(generationStates).get('bg-chat')?.stopFailedAt).toBeUndefined()
+
+        // Matching generationId marks stopFailedAt
+        markStopFailed('bg-chat', 'job-gen')
+        expect(get(generationStates).get('bg-chat')?.stopFailedAt).toBeTypeOf('number')
+
+        // Retry Stop clears stopFailedAt, advances stopRequestedAt, and attaches & aborts a fresh AbortController
+        expect(requestStop({ chatKey: 'bg-chat', generationId: 'job-gen' })).toBe('requested')
+        const afterRetry = get(generationStates).get('bg-chat')!
+        expect(afterRetry.stopFailedAt).toBeUndefined()
+        expect(afterRetry.stopRequestedAt!).toBeGreaterThan(firstStopAt!)
+        expect(afterRetry.abortController).toBeDefined()
+        expect(afterRetry.abortController).not.toBe(ctl1)
+        expect(afterRetry.abortController!.signal.aborted).toBe(true)
+
+        // Another immediate click while retry is in flight returns alreadyStopping again
+        expect(requestStop({ chatKey: 'bg-chat', generationId: 'job-gen' })).toBe('alreadyStopping')
     })
 })

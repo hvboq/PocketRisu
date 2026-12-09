@@ -146,6 +146,7 @@ pub fn get_value(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, String
     };
 
     if val.as_slice() == CHUNK_MARKER {
+        let mut out = Vec::with_capacity(manifest_size(conn, key)?.unwrap_or(0));
         let mut stmt = conn
             .prepare_cached(
                 "SELECT m.hash, c.data FROM manifest_chunks m \
@@ -153,36 +154,42 @@ pub fn get_value(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, String
                  WHERE m.manifest_key = ?1 ORDER BY m.seq",
             )
             .map_err(|e| format!("prepare manifest get: {e}"))?;
-        let rows = stmt
-            .query_map(params![key], |row| {
-                let hash: String = row.get(0)?;
-                let data: Option<Vec<u8>> = row.get(1)?;
-                Ok((hash, data))
-            })
+        let mut rows = stmt
+            .query(params![key])
             .map_err(|e| format!("query manifest: {e}"))?;
 
-        let mut parts: Vec<Vec<u8>> = Vec::new();
-        let mut total_len = 0usize;
-        for r in rows {
-            let (hash, data) = r.map_err(|e| format!("row manifest: {e}"))?;
-            let chunk_bytes =
-                data.ok_or_else(|| format!("Missing chunk {hash} for key {key}"))?;
-            total_len += chunk_bytes.len();
-            parts.push(chunk_bytes);
+        let mut has_chunks = false;
+        while let Some(row) = rows.next().map_err(|e| format!("row manifest: {e}"))? {
+            let hash = row
+                .get_ref(0)
+                .map_err(|e| format!("row manifest: {e}"))?
+                .as_str()
+                .map_err(|e| format!("row manifest: {e}"))?;
+            let bytes = row
+                .get_ref(1)
+                .map_err(|e| format!("row manifest: {e}"))?
+                .as_blob_or_null()
+                .map_err(|e| format!("row manifest: {e}"))?
+                .ok_or_else(|| format!("Missing chunk {hash} for key {key}"))?;
+            out.extend_from_slice(bytes);
+            has_chunks = true;
         }
-
-        if parts.is_empty() {
-            return Ok(Some(val));
-        }
-
-        let mut out = Vec::with_capacity(total_len);
-        for p in parts {
-            out.extend_from_slice(&p);
-        }
-        return Ok(Some(out));
+        return Ok(Some(if has_chunks { out } else { val }));
     }
 
     Ok(Some(val))
+}
+
+fn manifest_size(conn: &Connection, key: &str) -> Result<Option<usize>, String> {
+    let sum: Option<i64> = conn
+        .prepare_cached(
+            "SELECT SUM(LENGTH(c.data)) AS n FROM manifest_chunks m \
+             JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?1",
+        )
+        .map_err(|e| format!("prepare selSize: {e}"))?
+        .query_row(params![key], |row| row.get(0))
+        .map_err(|e| format!("query selSize: {e}"))?;
+    Ok(sum.map(|v| v.max(0) as usize))
 }
 
 pub fn size_value(conn: &Connection, key: &str) -> Result<Option<usize>, String> {
@@ -197,15 +204,7 @@ pub fn size_value(conn: &Connection, key: &str) -> Result<Option<usize>, String>
         return Ok(None);
     };
     if val.as_slice() == CHUNK_MARKER {
-        let sum: Option<i64> = conn
-            .prepare_cached(
-                "SELECT SUM(LENGTH(c.data)) AS n FROM manifest_chunks m \
-                 JOIN chunks c ON c.hash = m.hash WHERE m.manifest_key = ?1",
-            )
-            .map_err(|e| format!("prepare selSize: {e}"))?
-            .query_row(params![key], |row| row.get(0))
-            .map_err(|e| format!("query selSize: {e}"))?;
-        Ok(Some(sum.map(|v| v.max(0) as usize).unwrap_or(val.len())))
+        Ok(Some(manifest_size(conn, key)?.unwrap_or(val.len())))
     } else {
         Ok(Some(val.len()))
     }
@@ -238,6 +237,9 @@ pub fn snapshot_cost(conn: &Connection, key: &str, base_key: &str) -> Result<usi
 }
 
 pub fn snapshot_value(conn: &Connection, src_key: &str, dst_key: &str) -> Result<(), String> {
+    if src_key == dst_key {
+        return Ok(());
+    }
     let raw: Option<Vec<u8>> = conn
         .prepare_cached("SELECT value FROM kv WHERE key = ?1")
         .map_err(|e| format!("prepare snapshotValue: {e}"))?

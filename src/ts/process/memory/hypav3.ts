@@ -97,15 +97,25 @@ function splitBySeparator(text: string, separator: string): string[] {
     }
 }
 
+type MemoryContext = { signal?: AbortSignal, toggleSnapshot?: Record<string, string>, settings?: ReturnType<typeof getDatabase> }
+type Progress = Parameters<typeof hypaV3ProgressStore.set>[0]
+const activeProgress = new Map<symbol, Progress>()
+function updateProgress(key: symbol, value: Progress) {
+    if (value.open) activeProgress.set(key, value)
+    else activeProgress.delete(key)
+    hypaV3ProgressStore.set(activeProgress.values().next().value ?? value)
+}
+
 export async function hypaMemoryV3(
     chats: OpenAIChat[],
     currentTokens: number,
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer, context: MemoryContext = {}
 ): Promise<HypaV3Result> {
-    const settings = getCurrentHypaV3Preset().settings;
+    const progressKey = Symbol(room.id)
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     try {
         if (settings.useExperimentalImpl) {
@@ -117,7 +127,7 @@ export async function hypaMemoryV3(
                 maxContextTokens,
                 room,
                 char,
-                tokenizer
+                tokenizer, progressKey, context
             );
         }
 
@@ -127,7 +137,7 @@ export async function hypaMemoryV3(
             maxContextTokens,
             room,
             char,
-            tokenizer
+            tokenizer, context
         );
     } catch (error) {
         if (error instanceof Error) {
@@ -147,6 +157,7 @@ export async function hypaMemoryV3(
 
         throw new Error(`${logPrefix} ${errorMessage}`);
     } finally {
+        updateProgress(progressKey, { open: false, msg: "", miniMsg: "", subMsg: "" })
         if (settings.summarizationModel !== "subModel") {
             try {
                 await unloadEngine();
@@ -161,10 +172,10 @@ async function hypaMemoryV3MainExp(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer, progressKey: symbol, context: MemoryContext
 ): Promise<HypaV3Result> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     // Validate settings
     if (settings.recentMemoryRatio + settings.similarMemoryRatio > 1) {
@@ -376,7 +387,7 @@ async function hypaMemoryV3MainExp(
         });
 
         rateLimiter.taskQueueChangeCallback = (queuedCount) => {
-            hypaV3ProgressStore.set({
+            updateProgress(progressKey, {
                 open: true,
                 miniMsg: `${rateLimiter.queuedTaskCount}`,
                 msg: `${logPrefix} Summarizing...`,
@@ -385,7 +396,7 @@ async function hypaMemoryV3MainExp(
         };
 
         const summarizationTasks = toSummarizeArray.map(
-            (item) => () => summarize(item)
+            (item) => () => summarize(item, false, { ...context, char, chat: room })
         );
 
         // Start of performance measurement: summarize
@@ -406,7 +417,7 @@ async function hypaMemoryV3MainExp(
         );
         // End of performance measurement: summarize
 
-        hypaV3ProgressStore.set({
+        updateProgress(progressKey, {
             open: false,
             miniMsg: "",
             msg: "",
@@ -617,7 +628,7 @@ async function hypaMemoryV3MainExp(
         });
 
         processor.progressCallback = (queuedCount) => {
-            hypaV3ProgressStore.set({
+            updateProgress(progressKey, {
                 open: true,
                 miniMsg: `${queuedCount}`,
                 msg: `${logPrefix} Similarity searching...`,
@@ -648,7 +659,7 @@ async function hypaMemoryV3MainExp(
                 memory: toSerializableHypaV3Data(data),
             };
         } finally {
-            hypaV3ProgressStore.set({
+            updateProgress(progressKey, {
                 open: false,
                 miniMsg: "",
                 msg: "",
@@ -763,7 +774,7 @@ async function hypaMemoryV3MainExp(
                     memory: toSerializableHypaV3Data(data),
                 };
             } finally {
-                hypaV3ProgressStore.set({
+                updateProgress(progressKey, {
                     open: false,
                     miniMsg: "",
                     msg: "",
@@ -941,10 +952,10 @@ async function hypaMemoryV3Main(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer, context: MemoryContext = {}
 ): Promise<HypaV3Result> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     // Validate settings
     if (settings.recentMemoryRatio + settings.similarMemoryRatio > 1) {
@@ -1132,7 +1143,7 @@ async function hypaMemoryV3Main(
             );
 
             try {
-                const summarizeResult = await summarize(toSummarize);
+                const summarizeResult = await summarize(toSummarize, false, { ...context, char, chat: room });
 
                 data.summaries.push({
                     text: summarizeResult,
@@ -1365,7 +1376,7 @@ async function hypaMemoryV3Main(
                 );
 
                 try {
-                    const summarizeResult = await summarize(recentChats);
+                    const summarizeResult = await summarize(recentChats, false, { ...context, char, chat: room });
 
                     queries.push(summarizeResult);
                 } catch (error) {
@@ -1627,19 +1638,33 @@ function toSerializableHypaV3Data(data: HypaV3Data): SerializableHypaV3Data {
     };
 }
 
+export function replaceHypaV3Summaries<T>(
+    data: { summaries: T[]; metrics?: HypaV3Data["metrics"] },
+    summaries: T[],
+): void {
+    const { metrics, summaries: previous } = data;
+    if (metrics) {
+        const indexBySummary = new Map(summaries.map((summary, index) => [summary, index]));
+        const remap = (indices: number[]) => indices.flatMap(index => {
+            const newIndex = indexBySummary.get(previous[index]);
+            return newIndex === undefined ? [] : [newIndex];
+        });
+        data.metrics = {
+            lastImportantSummaries: remap(metrics.lastImportantSummaries),
+            lastRecentSummaries: remap(metrics.lastRecentSummaries),
+            lastSimilarSummaries: remap(metrics.lastSimilarSummaries),
+            lastRandomSummaries: remap(metrics.lastRandomSummaries),
+        };
+    }
+    data.summaries = summaries;
+}
+
 function cleanOrphanedSummary(chats: OpenAIChat[], data: HypaV3Data): void {
-    // Collect all memos from current chats
     const currentChatMemos = new Set(chats.map((chat) => chat.memo));
-    const originalLength = data.summaries.length;
-
-    // Filter summaries - keep only those whose chatMemos are subset of current chat memos
-    data.summaries = data.summaries.filter((summary) => {
-        return isSubset(summary.chatMemos, currentChatMemos);
-    });
-
-    const removedCount = originalLength - data.summaries.length;
-
+    const remaining = data.summaries.filter(summary => isSubset(summary.chatMemos, currentChatMemos));
+    const removedCount = data.summaries.length - remaining.length;
     if (removedCount > 0) {
+        replaceHypaV3Summaries(data, remaining);
         console.log(logPrefix, `Cleaned ${removedCount} orphaned summaries.`);
     }
 }
@@ -1662,9 +1687,13 @@ function sanitizeSummaryContent(content: string): string {
     return content.replace(inlayTokenRegex, "[Image]");
 }
 
-export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolean = false): Promise<string> {
+export async function summarize(
+    oaiMessages: OpenAIChat[],
+    isResummarize: boolean = false,
+    target?: MemoryContext & { char?: character; chat?: Chat },
+): Promise<string> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(target?.char, target?.chat).settings;
 
     const strMessages = oaiMessages
         .map((chat) => `${chat.role}: ${sanitizeSummaryContent(chat.content)}`)
@@ -1696,7 +1725,7 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
         // Match requestChatDataMain's model resolution (a legacy model bound
         // to the chat's memory slot included). A ModelPreset memory slot sends
         // no classic request, so no local-network URL applies.
-        const actualModel = resolveClassicModelId(getCurrentChat(), 'memory');
+        const actualModel = resolveClassicModelId(target?.chat ?? getCurrentChat(), 'memory');
         let subModelUrl = '';
         if (actualModel === 'reverse_proxy') {
             subModelUrl = db.forceReplaceUrl ?? '';
@@ -1708,11 +1737,14 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
             {
                 formated,
                 bias: {},
+                currentChar: target?.char,
+                currentChat: target?.chat,
                 useStreaming: false,
                 noMultiGen: true,
+                settings: target?.settings, toggleSnapshot: target?.toggleSnapshot,
                 forceLocalNetwork: isLocalNetworkUrl(subModelUrl),
             },
-            "memory"
+            "memory", target?.signal
         );
 
         if (response.type === "streaming" || response.type === "multiline") {
@@ -1751,7 +1783,7 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
         extra_body: {
             enable_thinking: false,
         },
-    });
+    }, target?.signal);
 
     if (!content || content.trim().length === 0) {
         throw new Error("Empty summary returned");
@@ -1768,10 +1800,11 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
     return result;
 }
 
-export function getCurrentHypaV3Preset(): HypaV3Preset {
+export function getCurrentHypaV3Preset(char?: character, chat?: Chat): HypaV3Preset {
     const db = getDatabase();
-    const char = getCurrentCharacter();
-    const preset = getActiveHypaV3Preset(db, char, char?.chats?.[char.chatPage]);
+    const targetChar = char ?? getCurrentCharacter();
+    const targetChat = chat ?? targetChar?.chats?.[targetChar.chatPage];
+    const preset = getActiveHypaV3Preset(db, targetChar, targetChat);
 
     if (!preset) {
         throw new Error("Preset not found. Please select a valid preset.");

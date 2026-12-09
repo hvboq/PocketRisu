@@ -1,6 +1,6 @@
 import { Template } from '@huggingface/jinja';
 import type { OpenAIChat } from '../index.svelte';
-import { getCurrentCharacter, getDatabase } from 'src/ts/storage/database.svelte';
+import { getCurrentCharacter, getDatabase, type Chat, type character } from 'src/ts/storage/database.svelte';
 import { getUserName } from 'src/ts/util';
 
 export const chatTemplates = {
@@ -27,9 +27,11 @@ export const templateEffect = {
 export const applyChatTemplate = (messages:OpenAIChat[], arg:{
     type?: string
     custom?: string
+    char?: character
+    chat?: Chat
 } = {}) => {
     const db = getDatabase()
-    const currentChar = getCurrentCharacter()
+    const currentChar = arg.char ?? getCurrentCharacter()
     const type = arg.type ?? db.instructChatTemplate
     if(!type){
         throw new Error('Template type is not set')
@@ -94,8 +96,8 @@ export const applyChatTemplate = (messages:OpenAIChat[], arg:{
     return template.render({
         "messages": formatedMessages,
         "add_generation_prompt": true,
-        "risu_char": currentChar.name,
-        "risu_user": getUserName(),
+        "risu_char": currentChar?.name ?? '',
+        "risu_user": getUserName(arg.chat),
         "eos_token": "",
         "bos_token": "",
     })

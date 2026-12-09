@@ -1,15 +1,19 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { ChevronUpIcon, ChevronDownIcon } from "@lucide/svelte";
   import { 
     type SerializableSummary, 
+    replaceHypaV3Summaries,
     summarize,
   } from "src/ts/process/memory/hypav3";
-  import { alertNormalWait } from "src/ts/alert";
+  import { alertNormalWait, notifyError } from "src/ts/alert";
+  import { changeChar } from "src/ts/characters";
+  import { flushSaves, trackChatForSave } from "src/ts/globalApi.svelte";
+  import { deepTouch } from "src/ts/gui/deepTouch.svelte";
+  import { isNodeServer } from "src/ts/platform";
+  import { chatLoadFailures } from "src/ts/storage/chatStorage";
   import { DBState, selectedCharID, hypaV3ModalOpen } from "src/ts/stores.svelte";
   import { language } from "src/lang";
-  import { translateHTML } from "src/ts/translator/translator";
-  import { alertConfirmTwice } from "./HypaV3Modal/utils";
   import ModalHeader from "./HypaV3Modal/modal-header.svelte";
   import ModalSummaryItem from "./HypaV3Modal/modal-summary-item.svelte";
   import ModalFooter from "./HypaV3Modal/modal-footer.svelte";
@@ -17,6 +21,7 @@
   import TagManagerModal from "./HypaV3Modal/tag-manager-modal.svelte";
   import BulkEditActions from "./HypaV3Modal/bulk-edit-actions.svelte";
   import BulkResummaryResult from "./HypaV3Modal/bulk-resummary-result.svelte";
+  import Button from "src/lib/UI/GUI/Button.svelte";
   
   import type {
     SummaryItemState,
@@ -32,46 +37,92 @@
   } from "./HypaV3Modal/types";
   
   import {
+    alertConfirmTwice,
+    getSummaryCategoryId,
     shouldShowSummary,
     isGuidLike,
     parseSelectionInput,
+    translateHypaText,
   } from "./HypaV3Modal/utils";
     import type { OpenAIChat } from "src/ts/process/index.svelte";
 
-  const hypaV3Data = $derived(
-    DBState.db.characters[$selectedCharID].chats[
-      DBState.db.characters[$selectedCharID].chatPage
-    ].hypaV3Data
-  );
+  const activeCharacter = $derived(DBState.db.characters[$selectedCharID]);
+  const activeChat = $derived(activeCharacter?.chats?.[activeCharacter.chatPage]);
+  const hypaV3Data = $derived(activeChat?.hypaV3Data);
+  const chatReady = $derived(!!activeChat && !activeChat._placeholder && !!hypaV3Data);
+  const loadFailure = $derived(activeChat?._placeholder
+    ? $chatLoadFailures.get(`${activeCharacter.chaId}/${activeChat.id}`)
+    : undefined);
+  let observedChat: typeof activeChat | undefined;
+  let memoryChanged = false;
+  let isClosing = $state(false);
 
-  let categories = $derived((() => {
-    const savedCategories = hypaV3Data.categories || [];
-    const uncategorized = { id: "", name: language.hypaV3Modal.unclassified };
-
-    const hasUncategorized = savedCategories.some(c => c.id === "");
-
-    if (hasUncategorized) {
-      return [uncategorized, ...savedCategories.filter(c => c.id !== "")];
-    } else {
-      return [uncategorized, ...savedCategories];
+  $effect(() => {
+    const chat = activeChat;
+    deepTouch(hypaV3Data);
+    if (chat && chat === observedChat && chat.id && !chat._placeholder) {
+      trackChatForSave(activeCharacter.chaId, chat.id);
+      memoryChanged = true;
     }
-  })());
+    observedChat = chat;
+  });
+
+  function retryChatLoad(): void {
+    if (activeChat?._placeholder) void changeChar($selectedCharID, { chatId: activeChat.id });
+  }
+
+  async function closeModal(): Promise<boolean> {
+    if (isClosing) return false;
+    isClosing = true;
+    try {
+      await tick();
+      if (memoryChanged && !(await flushSaves({ persistOnDisk: isNodeServer }))) {
+        notifyError(language.hypaV3Modal.closeSaveFailed);
+        return false;
+      }
+      $hypaV3ModalOpen = false;
+      return true;
+    } finally {
+      isClosing = false;
+    }
+  }
+
+  const categories = $derived([
+    { id: "", name: language.hypaV3Modal.unclassified },
+    ...(hypaV3Data?.categories ?? []).filter(category => category.id !== ""),
+  ]);
+  const categoryIds = $derived(new Set(categories.map(category => category.id)));
 
   let summaryItemStateMap = new WeakMap<SerializableSummary, SummaryItemState>();
   let expandedMessageState = $state<ExpandedMessageState>(null);
   let searchState = $state<SearchState>(null);
+  let searchBarHeight = $state(0);
+  const searchResults = $derived(chatReady && searchState?.query.trim() ? findAllMatches(searchState.query) : []);
+  let searchedResults = $state.raw<SearchResult[]>([]);
   let filterSelected = $state(false);
   let bulkResummaryState = $state<BulkResummaryState | null>(null);
+  let destroyed = false;
+  function clearBulkResummary() {
+    bulkResummaryState?.request.abort();
+    bulkResummaryState = null;
+  }
+  onDestroy(() => {
+    destroyed = true;
+    clearBulkResummary();
+  });
+
+  $effect(() => {
+    if (bulkResummaryState) getBulkSourceIndices(bulkResummaryState);
+  });
 
   let categoryManagerState = $state<CategoryManagerState>({
-    isOpen: false,
+    target: null,
     editingCategory: null,
     selectedCategoryFilter: "all",
   });
 
   let tagManagerState = $state<TagManagerState>({
-    isOpen: false,
-    currentSummaryIndex: -1,
+    target: null,
     editingTag: "",
     editingTagIndex: -1,
   });
@@ -82,12 +133,30 @@
     selectedCategory: "",
     bulkSelectInput: "",
   });
+  $effect(() => {
+    const categoryId = bulkEditState.selectedCategory;
+    if (categoryId && !categoryIds.has(categoryId)) {
+      bulkEditState.selectedCategory = "";
+    }
+  });
+  const selectedSummaries = $derived(
+    (hypaV3Data?.summaries ?? []).filter((summary, index) =>
+      bulkEditState.selectedSummaries.has(summary) && isSummaryVisible(index)
+    )
+  );
+  $effect(() => {
+    if (selectedSummaries.length !== bulkEditState.selectedSummaries.size) {
+      bulkEditState.selectedSummaries = new Set(selectedSummaries);
+    }
+  });
 
   let filterState = $state<FilterState>({
     showImportantOnly: false,
     selectedCategoryFilter: "all",
-    isManualImportantToggle: false,
   });
+  const filterChatKey = $derived(!activeChat || activeChat._placeholder
+    ? null
+    : `${activeCharacter.chaId}|${activeChat.id ?? activeCharacter.chatPage}`);
 
   let uiState = $state<UIState>({
     collapsedSummaries: new Set(),
@@ -95,6 +164,7 @@
   });
 
   $effect.pre(() => {
+    const chat = activeChat;
     hypaV3Data?.summaries?.length;
     filterSelected;
     // Search results are now scoped to visible summaries, so narrowing a filter
@@ -104,83 +174,83 @@
     filterState.selectedCategoryFilter;
 
     untrack(() => {
-      DBState.db.characters[$selectedCharID].chats[
-        DBState.db.characters[$selectedCharID].chatPage
-      ].hypaV3Data ??= {
-        summaries: [],
-        categories: [{ id: "", name: language.hypaV3Modal.unclassified }],
-        lastSelectedSummaries: [],
-      };
+      if (chat && !chat._placeholder) {
+        chat.hypaV3Data ??= {
+          summaries: [],
+          categories: [{ id: "", name: language.hypaV3Modal.unclassified }],
+          lastSelectedSummaries: [],
+        };
+      }
 
       expandedMessageState = null;
       searchState = null;
       
-      uiState.collapsedSummaries = new Set(hypaV3Data.summaries.map((_, index) => index));
+      uiState.collapsedSummaries = new Set(hypaV3Data?.summaries.map((_, index) => index));
     });
   });
 
-  $effect(() => {
-    if ($hypaV3ModalOpen) {
-      const currentImportantCount = untrack(() => hypaV3Data.summaries.filter(s => s.isImportant).length);
-
-      if (currentImportantCount > 0) {
-        categoryManagerState.selectedCategoryFilter = "all";
-        filterState.selectedCategoryFilter = "all";
-        filterState.showImportantOnly = true;
-      } else {
-        categoryManagerState.selectedCategoryFilter = "";
-        filterState.selectedCategoryFilter = "";
-        filterState.showImportantOnly = false;
-      }
-
-      filterState.isManualImportantToggle = false;
-    }
+  $effect.pre(() => {
+    const chatKey = filterChatKey;
+    untrack(() => {
+      categoryManagerState.selectedCategoryFilter = "all";
+      filterState.selectedCategoryFilter = "all";
+      filterState.showImportantOnly = chatKey !== null && !!hypaV3Data?.summaries?.some(s => s.isImportant);
+      filterSelected = false;
+      bulkEditState.selectedSummaries = new Set();
+      bulkEditState.selectedCategory = "";
+      bulkEditState.bulkSelectInput = "";
+    });
   });
 
-  function handleToggleSummarySelection(summaryIndex: number) {
+  function handleToggleSummarySelection(summary: SerializableSummary) {
     const newSelection = new Set(bulkEditState.selectedSummaries);
-    if (newSelection.has(summaryIndex)) {
-      newSelection.delete(summaryIndex);
+    if (newSelection.has(summary)) {
+      newSelection.delete(summary);
     } else {
-      newSelection.add(summaryIndex);
+      newSelection.add(summary);
     }
     bulkEditState.selectedSummaries = newSelection;
   }
 
-  function handleOpenTagManager(summaryIndex: number) {
-    tagManagerState.currentSummaryIndex = summaryIndex;
-    tagManagerState.isOpen = true;
+  function handleOpenTagManager(summary: SerializableSummary) {
+    tagManagerState.target = { memory: hypaV3Data, summary };
   }
 
-  // Search functionality
-  function onSearch(e: KeyboardEvent) {
-    if (e.key === "Enter") {
-      if (!searchState || !searchState.query.trim()) return;
-
-      // Perform search
-      performSearch(searchState.query, e.shiftKey);
+  function handleSearchKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      performSearch(event.shiftKey);
     }
   }
 
-  function performSearch(query: string, backward: boolean = false) {
-    if (!searchState) return;
+  function performSearch(backward = false) {
+    if (!searchState?.query.trim()) return;
 
-    // Reset results if query changed
-    if (searchState.results.length === 0) {
-      searchState.results = findAllMatches(query);
+    if (searchedResults !== searchResults) {
+      searchedResults = searchResults;
       searchState.currentResultIndex = -1;
     }
 
     // Navigate to next/previous result
     const result = getNextSearchResult(backward);
     if (result) {
-      navigateToSearchResult(result);
+      void navigateToSearchResult(result);
     }
   }
 
   function findAllMatches(query: string): SearchResult[] {
+    const numberedQuery = /^#(\d+)$/.exec(query.trim());
+    if (numberedQuery) {
+      const summaryIndex = Number(numberedQuery[1]) - 1;
+      if (summaryIndex >= 0 && summaryIndex < hypaV3Data.summaries.length && isSummaryVisible(summaryIndex)) {
+        return [{ type: "summary", summaryIndex, start: 0, end: 0 }];
+      }
+      return [];
+    }
+
     const results: SearchResult[] = [];
-    const lowerQuery = query.toLowerCase();
+    const textPattern = new RegExp(query.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"), "giu");
+    const memoQuery = isGuidLike(query) ? query.trim().toLowerCase() : "";
 
     hypaV3Data.summaries.forEach((summary, summaryIndex) => {
       // Only summaries that pass the active filter are rendered, so a hit in a
@@ -188,23 +258,19 @@
       // counter while nothing moves on screen.
       if (!isSummaryVisible(summaryIndex)) return;
 
-      // Search in summary text
-      const summaryText = summary.text.toLowerCase();
-      let index = 0;
-      while ((index = summaryText.indexOf(lowerQuery, index)) !== -1) {
+      for (const match of summary.text.matchAll(textPattern)) {
         results.push({
           type: "summary",
           summaryIndex,
-          start: index,
-          end: index + query.length,
+          start: match.index,
+          end: match.index + match[0].length,
         });
-        index += query.length;
       }
 
       // Search in chat memos (if they're GUIDs)
-      if (isGuidLike(query)) {
+      if (memoQuery) {
         summary.chatMemos.forEach((chatMemo, memoIndex) => {
-          if (chatMemo && chatMemo.toLowerCase().includes(lowerQuery)) {
+          if (chatMemo && chatMemo.toLowerCase().includes(memoQuery)) {
             results.push({
               type: "chatmemo",
               summaryIndex,
@@ -219,161 +285,127 @@
   }
 
   async function resummarizeBulkSelected() {
-    if (bulkEditState.selectedSummaries.size < 2) return;
+    if (selectedSummaries.length < 2) return;
+    await generateBulkResummary(selectedSummaries.map(summary => ({
+      summary,
+      text: summary.text,
+      chatMemos: [...summary.chatMemos],
+    })));
+  }
 
-    const sortedIndices = Array.from(bulkEditState.selectedSummaries).sort((a, b) => a - b);
-
+  async function generateBulkResummary(sources: BulkResummaryState["sources"]) {
+    clearBulkResummary();
+    bulkResummaryState = {
+      request: new AbortController(),
+      isProcessing: true,
+      result: null,
+      sources,
+      isTranslating: false,
+      translation: null,
+    };
+    const state = bulkResummaryState;
     try {
-      bulkResummaryState = {
-        isProcessing: true,
-        result: null,
-        selectedIndices: sortedIndices,
-        mergedChatMemos: [],
-        isTranslating: false,
-        translation: null
-      };
-
-      const selectedSummaryTexts = sortedIndices.map(index =>
-        hypaV3Data.summaries[index].text
-      );
-
-      const oaiMessages: OpenAIChat[] = selectedSummaryTexts.map(text => ({
-        role: "user",
-        content: text
-      }));
-
-      const mergedChatMemos: string[] = [];
-      for (const index of sortedIndices) {
-        const summary = hypaV3Data.summaries[index];
-        mergedChatMemos.push(...summary.chatMemos);
-      }
-
-      const uniqueChatMemos = [...new Set(mergedChatMemos)];
-
-      const resummary = await summarize(oaiMessages, true);
-
-      bulkResummaryState = {
-        isProcessing: false,
-        result: resummary,
-        selectedIndices: sortedIndices,
-        mergedChatMemos: uniqueChatMemos,
-        isTranslating: false,
-        translation: null
-      };
-
+      const messages: OpenAIChat[] = state.sources.map(({ text }) => ({ role: "user", content: text }));
+      const result = await summarize(messages, true, { signal: state.request.signal });
+      if (bulkResummaryState === state) state.result = result;
     } catch (error) {
-      console.error('Re-summarize Failed:', error);
-      bulkResummaryState = null;
-      await alertNormalWait(`Re-summarize Failed: ${error.message || error}`);
+      if (bulkResummaryState !== state) return;
+      clearBulkResummary();
+      await alertNormalWait(language.hypaV3Modal.rerollFailed + "\n" +
+        (error instanceof Error ? error.message : String(error)));
+    } finally {
+      if (bulkResummaryState === state) state.isProcessing = false;
     }
   }
 
-  async function applyBulkResummary() {
-    if (!bulkResummaryState || !bulkResummaryState.result) return;
+  function discardStaleBulkResummary() {
+    cancelBulkResummary();
+    notifyError(language.hypaV3Modal.reSummarizeSourcesChanged);
+  }
 
-    const sortedIndices = bulkResummaryState.selectedIndices;
-    const minIndex = sortedIndices[0];
-
-    hypaV3Data.summaries[minIndex] = {
-      text: bulkResummaryState.result,
-      chatMemos: bulkResummaryState.mergedChatMemos,
-      isImportant: hypaV3Data.summaries[minIndex].isImportant,
-      categoryId: hypaV3Data.summaries[minIndex].categoryId,
-      tags: hypaV3Data.summaries[minIndex].tags
-    };
-    
-    for (let i = sortedIndices.length - 1; i > 0; i--) {
-      hypaV3Data.summaries.splice(sortedIndices[i], 1);
+  function getBulkSourceIndices(state: BulkResummaryState): number[] | null {
+    const summaries = hypaV3Data?.summaries ?? [];
+    const indices = state.sources.map(({ summary, text, chatMemos }) => {
+      if (summary.text !== text || summary.chatMemos.length !== chatMemos.length ||
+          summary.chatMemos.some((memo, index) => memo !== chatMemos[index])) return -1;
+      return summaries.indexOf(summary);
+    });
+    if (indices.some(index => index < 0)) {
+      untrack(discardStaleBulkResummary);
+      return null;
     }
-    
-    uiState.collapsedSummaries = new Set(hypaV3Data.summaries.map((_, index) => index));
-    
-    bulkResummaryState = null;
-    bulkEditState.selectedSummaries = new Set();
+    return indices.sort((a, b) => a - b);
+  }
+
+  function applyBulkResummary() {
+    const state = bulkResummaryState;
+    if (!state?.result?.trim() || state.isProcessing) return;
+
+    const indices = getBulkSourceIndices(state);
+    if (!indices) return;
+    const summaries = [...hypaV3Data.summaries];
+    const [firstIndex, ...rest] = indices;
+    summaries[firstIndex] = {
+      ...summaries[firstIndex],
+      text: state.result,
+      chatMemos: [...new Set(state.sources.flatMap(({ chatMemos }) => chatMemos))],
+    };
+    for (const index of rest.reverse()) summaries.splice(index, 1);
+
+    replaceHypaV3Summaries(hypaV3Data, summaries);
+    uiState.collapsedSummaries = new Set(summaries.map((_, index) => index));
+    cancelBulkResummary();
   }
 
   async function rerollBulkResummary() {
-    if (!bulkResummaryState) return;
-    
-    const sortedIndices = bulkResummaryState.selectedIndices;
-    
-    try {
-      bulkResummaryState = {
-        ...bulkResummaryState,
-        isProcessing: true,
-        result: null,
-        isTranslating: false,
-        translation: null
-      };
-      
-      const selectedSummaryTexts = sortedIndices.map(index => 
-        hypaV3Data.summaries[index].text
-      );
-      
-      const oaiMessages: OpenAIChat[] = selectedSummaryTexts.map(text => ({
-        role: "user",
-        content: text
-      }));
-      
-      const resummary = await summarize(oaiMessages, true);
-      
-      bulkResummaryState = {
-        ...bulkResummaryState,
-        isProcessing: false,
-        result: resummary,
-        isTranslating: false,
-        translation: null
-      };
-      
-    } catch (error) {
-      console.error('Re-summarize Retry Failed:', error);
-      bulkResummaryState = null;
-      await alertNormalWait(`Re-summarize Retry Failed: ${error.message || error}`);
-    }
+    const state = bulkResummaryState;
+    if (!state || state.isProcessing || !getBulkSourceIndices(state)) return;
+    await generateBulkResummary(state.sources);
   }
 
   function cancelBulkResummary() {
-    bulkResummaryState = null;
+    clearBulkResummary();
     bulkEditState.selectedSummaries = new Set();
   }
 
   async function toggleBulkResummaryTranslation(regenerate: boolean = false) {
-    if (!bulkResummaryState || !bulkResummaryState.result) return;
-    
-    if (bulkResummaryState.isTranslating) return;
-
-    if (bulkResummaryState.translation) {
-      bulkResummaryState.translation = null;
+    const state = bulkResummaryState;
+    if (!state?.result || state.isTranslating) return;
+    if (state.translation && !regenerate) {
+      state.translation = null;
       return;
     }
 
-    bulkResummaryState.isTranslating = true;
-    bulkResummaryState.translation = "Loading...";
-
+    state.isTranslating = true;
+    state.translation = language.loading;
     try {
-      const result = await translateHTML(bulkResummaryState.result, false, "", -1, regenerate);
-      
-      bulkResummaryState.translation = result;
+      const result = await translateHypaText(state.result, regenerate, state.request.signal);
+      if (bulkResummaryState === state) state.translation = result;
     } catch (error) {
-      bulkResummaryState.translation = `Translation failed: ${error}`;
+      if (bulkResummaryState === state) {
+        state.translation = null;
+        notifyError(error);
+      }
     } finally {
-      bulkResummaryState.isTranslating = false;
+      if (bulkResummaryState === state) state.isTranslating = false;
     }
   }
 
   async function handleResetData() {
-    if (
-      await alertConfirmTwice(
-        language.hypaV3Modal.resetConfirmMessage,
-        language.hypaV3Modal.resetConfirmSecondMessage
-      )
-    ) {
-      DBState.db.characters[$selectedCharID].chats[
-        DBState.db.characters[$selectedCharID].chatPage
-      ].hypaV3Data = {
-        summaries: [],
-      };
+    if (!chatReady) return;
+    const chat = activeChat;
+    const memory = hypaV3Data;
+    const confirmed = await alertConfirmTwice(
+      language.hypaV3Modal.resetConfirmMessage,
+      language.hypaV3Modal.resetConfirmSecondMessage
+    );
+    if (!confirmed || destroyed) return;
+    if (activeChat !== chat || hypaV3Data !== memory) {
+      notifyError(language.hypaV3Modal.resetTargetChanged);
+      return;
     }
+    cancelBulkResummary();
+    chat.hypaV3Data = { summaries: [] };
   }
 
   function handleToggleBulkEditMode() {
@@ -396,24 +428,17 @@
   }
 
   function handleBulkEditApplyCategory() {
-    if (bulkEditState.selectedSummaries.size === 0) return;
-
-    for (const summaryIndex of bulkEditState.selectedSummaries) {
-      hypaV3Data.summaries[summaryIndex].categoryId = bulkEditState.selectedCategory || undefined;
+    const categoryId = getSummaryCategoryId(bulkEditState.selectedCategory, categoryIds);
+    for (const summary of selectedSummaries) {
+      summary.categoryId = categoryId || undefined;
     }
 
     handleBulkEditClearSelection();
   }
 
   function handleBulkEditToggleImportant() {
-    if (bulkEditState.selectedSummaries.size === 0) return;
-    const selectedIndices = Array.from(bulkEditState.selectedSummaries);
-    const hasNonImportant = selectedIndices.some(index => !hypaV3Data.summaries[index].isImportant);
-
-    selectedIndices.forEach(index => {
-      const summary = hypaV3Data.summaries[index];
-      hasNonImportant ? summary.isImportant = true : summary.isImportant = false;
-    });
+    const important = selectedSummaries.some(summary => !summary.isImportant);
+    for (const summary of selectedSummaries) summary.isImportant = important;
     handleBulkEditClearSelection();
   }
 
@@ -421,11 +446,11 @@
     if (!bulkEditState.bulkSelectInput.trim()) return;
     
     const newSelection = parseSelectionInput(bulkEditState.bulkSelectInput, hypaV3Data.summaries.length);
-    const filteredSelection = new Set<number>();
+    const filteredSelection = new Set<SerializableSummary>();
     
     for (const index of newSelection) {
-      if (shouldShowSummary(hypaV3Data.summaries[index], index, filterState.showImportantOnly, filterState.selectedCategoryFilter)) {
-        filteredSelection.add(index);
+      if (isSummaryVisible(index)) {
+        filteredSelection.add(hypaV3Data.summaries[index]);
       }
     }
 
@@ -434,7 +459,7 @@
   }
 
   function handleOpenCategoryManager() {
-    categoryManagerState.isOpen = true;
+    categoryManagerState.target = hypaV3Data;
   }
 
   function handleCategoryFilter(categoryId: string) {
@@ -452,7 +477,8 @@
   }
 
   function getNextSearchResult(backward: boolean): SearchResult | null {
-    if (!searchState || searchState.results.length === 0) return null;
+    const results = searchResults;
+    if (!searchState || results.length === 0) return null;
 
     let nextIndex: number;
 
@@ -460,43 +486,57 @@
       const fromSummaryIndex = searchState.requestedSearchFromIndex;
 
       nextIndex = backward
-        ? searchState.results.findLastIndex(
+        ? results.findLastIndex(
             (r) => r.summaryIndex <= fromSummaryIndex
           )
-        : searchState.results.findIndex(
+        : results.findIndex(
             (r) => r.summaryIndex >= fromSummaryIndex
           );
 
       if (nextIndex === -1) {
-        nextIndex = backward ? searchState.results.length - 1 : 0;
+        nextIndex = backward ? results.length - 1 : 0;
       }
 
       searchState.requestedSearchFromIndex = -1;
+    } else if (searchState.currentResultIndex === -1) {
+      nextIndex = backward ? results.length - 1 : 0;
     } else {
       const delta = backward ? -1 : 1;
 
-      nextIndex =
-        (searchState.currentResultIndex + delta + searchState.results.length) %
-        searchState.results.length;
+      nextIndex = (searchState.currentResultIndex + delta + results.length) % results.length;
     }
 
     searchState.currentResultIndex = nextIndex;
-    return searchState.results[nextIndex];
+    return results[nextIndex];
   }
 
-  function navigateToSearchResult(result: SearchResult) {
-    if (!searchState) return;
-    searchState.isNavigating = true;
+  async function navigateToSearchResult(result: SearchResult) {
+    const search = searchState;
+    if (!search) return;
+
+    if (result.type === "chatmemo" && uiState.collapsedSummaries.has(result.summaryIndex)) {
+      handleToggleCollapse(result.summaryIndex);
+      await tick();
+      if (searchState !== search || searchResults[search.currentResultIndex] !== result) return;
+    }
+
+    search.isNavigating = true;
 
     if (result.type === "summary") {
       const summary = hypaV3Data.summaries[result.summaryIndex];
       const summaryItemState = summaryItemStateMap.get(summary);
+      if (result.start === result.end) {
+        summaryItemState?.containerRef?.scrollIntoView({ behavior: "instant", block: "start" });
+        search.isNavigating = false;
+        return;
+      }
+
       // findAllMatches scans every summary, but only visible ones (isSummaryVisible)
       // are rendered and registered in the map — a hit inside a filtered-out summary
       // has no element to scroll to.
       const textarea = summaryItemState?.originalRef;
       if (!textarea) {
-        searchState.isNavigating = false;
+        search.isNavigating = false;
         return;
       }
 
@@ -505,11 +545,6 @@
         behavior: "instant",
         block: "center",
       });
-
-      if (result.start === result.end) {
-        searchState.isNavigating = false;
-        return;
-      }
 
       // Scroll to query
       textarea.setSelectionRange(result.start, result.end);
@@ -521,16 +556,18 @@
         textarea.readOnly = true;
         textarea.focus();
         window.setTimeout(() => {
-          searchState.ref.focus(); // Restore focus to search bar
-          textarea.readOnly = false; // Remove readonly after focus moved
+          textarea.readOnly = false;
+          if (searchState === search && document.activeElement === textarea) {
+            search.ref?.focus();
+          }
         }, 300);
       }
     } else {
       const summary = hypaV3Data.summaries[result.summaryIndex];
       const summaryItemState = summaryItemStateMap.get(summary);
       const button = summaryItemState?.chatMemoRefs?.[result.memoIndex];
-      if (!button) {
-        searchState.isNavigating = false;
+      if (!button?.isConnected) {
+        search.isNavigating = false;
         return;
       }
 
@@ -549,7 +586,7 @@
       }, 1000);
     }
 
-    searchState.isNavigating = false;
+    search.isNavigating = false;
   }
 
   function scrollToSelection(textarea: HTMLTextAreaElement) {
@@ -589,12 +626,11 @@
   function isSummaryVisible(index: number): boolean {
     const summary = hypaV3Data.summaries[index];
     
-    // Use the new shouldShowSummary utility function
     return shouldShowSummary(
-      summary, 
-      index, 
-      filterState.showImportantOnly, 
-      filterState.selectedCategoryFilter
+      summary,
+      filterState.showImportantOnly,
+      filterState.selectedCategoryFilter,
+      categoryIds,
     ) && (
       !filterSelected ||
       !hypaV3Data.metrics ||
@@ -619,10 +655,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="flex flex-col w-full max-w-3xl p-3 rounded-lg sm:p-6 bg-zinc-900 {hypaV3Data
-        .summaries.length === 0
-        ? 'h-fit'
-        : 'h-full'}"
+      class="flex flex-col w-full max-w-3xl p-3 rounded-lg sm:p-6 bg-zinc-900 {chatReady && hypaV3Data.summaries.length ? 'h-full' : 'h-fit'}"
       onclick={(e) => {
         e.stopPropagation();
         uiState.dropdownOpen = false;
@@ -636,31 +669,46 @@
         bind:filterSelected
         {bulkEditState}
         {categoryManagerState}
-        {filterState}
-        {uiState}
-        {hypaV3Data}
+        {chatReady}
+        {isClosing}
+        onClose={closeModal}
         onResetData={handleResetData}
         onToggleBulkEditMode={handleToggleBulkEditMode}
         onOpenCategoryManager={handleOpenCategoryManager}
       />
 
       <!-- Scrollable Container -->
-      <div class="flex flex-col gap-2 overflow-y-auto sm:gap-4" tabindex="-1">
-        {#if hypaV3Data.summaries.length === 0}
+      <div
+        class="flex flex-col gap-2 overflow-y-auto sm:gap-4"
+        style:scroll-padding-top={searchState ? `${searchBarHeight}px` : undefined}
+        tabindex="-1"
+      >
+        {#if !activeChat}
+          <p class="p-4 text-center text-zinc-400">{language.selectChatToView}</p>
+        {:else if !chatReady}
+          {#if loadFailure}
+            <div role="alert" class="flex flex-col items-center gap-3 p-4 text-center text-zinc-300">
+              <span>{loadFailure === 'missing' ? language.errors.chatBodyMissing : language.errors.chatLoadFailed}</span>
+              <Button size="sm" onclick={retryChatLoad}>{language.errors.chatLoadRetry}</Button>
+            </div>
+          {:else}
+            <p role="status" class="p-4 text-center text-zinc-400">{language.loadingChatData}</p>
+          {/if}
+        {:else if hypaV3Data.summaries.length === 0}
           <div class="p-4 text-center sm:p-3 md:p-4 text-zinc-400">
             {language.hypaV3Modal.noSummariesLabel}
           </div>
 
           <!-- Search Bar -->
         {:else if searchState}
-          <div class="sticky top-0 p-2 sm:p-3 bg-zinc-800">
+          <div class="sticky top-0 z-[1] p-2 sm:p-3 bg-zinc-800" bind:offsetHeight={searchBarHeight}>
             <div class="flex items-center gap-2">
               <div class="relative flex items-center flex-1">
                 <form
                   class="w-full"
                   onsubmit={(e) => {
                     e.preventDefault();
-                    onSearch({ key: "Enter" } as KeyboardEvent);
+                    performSearch();
                   }}
                 >
                   <input
@@ -670,20 +718,18 @@
                     bind:value={searchState.query}
                     oninput={() => {
                       if (searchState) {
-                        searchState.results = [];
                         searchState.currentResultIndex = -1;
                       }
                     }}
-                    onkeydown={(e) => onSearch(e)}
+                    onkeydown={handleSearchKeydown}
                   />
                 </form>
 
-                {#if searchState.results.length > 0}
+                {#if searchState.currentResultIndex >= 0 && searchResults === searchedResults}
                   <span
                     class="absolute right-3 top-1/2 -translate-y-1/2 px-1.5 sm:px-3 py-1 sm:py-2 rounded-sm text-sm font-semibold text-zinc-100 bg-zinc-700/65"
                   >
-                    {searchState.currentResultIndex + 1}/{searchState.results
-                      .length}
+                    {searchState.currentResultIndex + 1}/{searchResults.length}
                   </span>
                 {/if}
               </div>
@@ -692,9 +738,7 @@
               <button
                 class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
                 tabindex="-1"
-                onclick={() => {
-                  onSearch({ shiftKey: true, key: "Enter" } as KeyboardEvent);
-                }}
+                onclick={() => performSearch(true)}
               >
                 <ChevronUpIcon class="w-6 h-6" />
               </button>
@@ -703,9 +747,7 @@
               <button
                 class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
                 tabindex="-1"
-                onclick={() => {
-                  onSearch({ key: "Enter" } as KeyboardEvent);
-                }}
+                onclick={() => performSearch()}
               >
                 <ChevronDownIcon class="w-6 h-6" />
               </button>
@@ -714,7 +756,7 @@
         {/if}
 
         <!-- Summaries List -->
-        {#each hypaV3Data.summaries as summary, i (summary)}
+        {#each (chatReady ? hypaV3Data.summaries : []) as summary, i (summary)}
           {#if isSummaryVisible(i)}
             <!-- Summary Item  -->
             <ModalSummaryItem
@@ -735,32 +777,36 @@
         {/each}
 
         <!-- Footer -->
-        <ModalFooter {hypaV3Data} />
+        {#if chatReady}
+          <ModalFooter {hypaV3Data} />
+        {/if}
       </div>
 
       <!-- Bulk Resummary Result -->
-      <BulkResummaryResult
-        {bulkResummaryState}
-        onToggleTranslation={toggleBulkResummaryTranslation}
-        onReroll={rerollBulkResummary}
-        onApply={applyBulkResummary}
-        onCancel={cancelBulkResummary}
-      />
+      {#if chatReady}
+        <BulkResummaryResult
+          {bulkResummaryState}
+          onToggleTranslation={toggleBulkResummaryTranslation}
+          onReroll={rerollBulkResummary}
+          onApply={applyBulkResummary}
+          onCancel={cancelBulkResummary}
+        />
 
-      <!-- Bulk Edit Actions -->
-      <BulkEditActions
-        {bulkEditState}
-        {categories}
-        showImportantOnly={filterState.showImportantOnly}
-        selectedCategoryFilter={filterState.selectedCategoryFilter}
-        onResummarize={resummarizeBulkSelected}
-        onClearSelection={handleBulkEditClearSelection}
-        onUpdateSelectedCategory={handleBulkEditUpdateSelectedCategory}
-        onUpdateBulkSelectInput={handleBulkEditUpdateBulkSelectInput}
-        onApplyCategory={handleBulkEditApplyCategory}
-        onToggleImportant={handleBulkEditToggleImportant}
-        onParseAndSelectSummaries={handleBulkEditParseAndSelectSummaries}
-      />
+        <!-- Bulk Edit Actions -->
+        <BulkEditActions
+          {bulkEditState}
+          {categories}
+          showImportantOnly={filterState.showImportantOnly}
+          selectedCategoryFilter={filterState.selectedCategoryFilter}
+          onResummarize={resummarizeBulkSelected}
+          onClearSelection={handleBulkEditClearSelection}
+          onUpdateSelectedCategory={handleBulkEditUpdateSelectedCategory}
+          onUpdateBulkSelectInput={handleBulkEditUpdateBulkSelectInput}
+          onApplyCategory={handleBulkEditApplyCategory}
+          onToggleImportant={handleBulkEditToggleImportant}
+          onParseAndSelectSummaries={handleBulkEditParseAndSelectSummaries}
+        />
+      {/if}
     </div>
   </div>
 </div>
@@ -769,10 +815,14 @@
 <CategoryManagerModal
   bind:categoryManagerState
   bind:searchState
+  {hypaV3Data}
+  {categories}
+  {categoryIds}
   {filterState}
   onCategoryFilter={handleCategoryFilter}
 />
 
 <TagManagerModal
   bind:tagManagerState
+  {hypaV3Data}
 />

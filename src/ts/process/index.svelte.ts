@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { type character, type MessageGenerationInfo, type Chat, type MessagePresetInfo, changeToPreset, setCurrentChat, type Message, normalizeChat, type StreamingDisplayOptimizationMode } from "../storage/database.svelte";
+import { type character, type MessageGenerationInfo, type Chat, type MessagePresetInfo, setPreset, type Database, type Message, normalizeChat, type StreamingDisplayOptimizationMode, getToggleKeys, snapshotToggleValues } from "../storage/database.svelte";
 import { DBState } from '../stores.svelte';
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { ChatTokenizer, tokenize, tokenizeNum } from "../tokenizer";
@@ -27,14 +27,18 @@ import { resolveChatModelBinding, resolveClassicModelId, resolvePresetMaxOutputT
 import { hypaMemoryV3 } from "./memory/hypav3";
 import { getActiveHypaV3Preset } from "./memory/memoryPresets"
 import { resolveModelPresetContextBudget } from "./request/contextBudget"
-import { getModuleAssets, getModuleLorebooks, getModules, getModuleToggles, getModuleTriggers } from "./modules";
+import { getModuleAssets, getModuleLorebooks, getModuleRegexScripts, getModules, getModuleToggles, getModuleTriggers } from "./modules";
+import { canonMetadata, hash64, prefixFingerprint } from "../storage/chatFingerprint";
 import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetListHydration";
-import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
-import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
+import { flushSaves, trackChatForSave, forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
+import { getSendTarget, resolveChatTarget, saveSendTargetIfHidden, type ChatTarget } from "./sendTarget";
 import { pluginV2 } from "../plugins/plugins.svelte";
-import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
+import { generationStates, getSendAbortController, getPreparingSend, releasePreparingSend, type PreparingSend, isCharacterInMaintenance, chatGenKey, chatProcessStage, endGeneration, isCharacterGenerating, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
-import { writeContinuedMessage } from "./continueMessage";
+import { openChatTarget } from '../characters'
+import { recordReplyReady } from '../status/replyActivity'
+import { isNodeServer } from '../platform'
+import { findPendingContinuation, markPendingContinuationApplied, removePendingContinuation, replyFingerprint, setPendingContinuation, syncSelectedSwipe, writeContinuedMessage } from "./continueMessage";
 
 export interface OpenAIChat{
     role: 'system'|'user'|'assistant'|'function'
@@ -97,14 +101,200 @@ export { doingChat, chatProcessStage } from "./generationState"
 // a session, so remember the verdict instead of probing on every response.
 let termuxNotifyUnavailable = false
 
+export const MAX_REQUEST_TOKEN_PARTS = 64
 export let requestTokenParts:{[key:string]:requestTokenPart[]} = {}
+const requestTokenPartsOrder: string[] = []
+
+export function recordRequestTokenParts(key: string, parts: requestTokenPart[]): void {
+    const existingIdx = requestTokenPartsOrder.indexOf(key)
+    if (existingIdx !== -1) {
+        requestTokenPartsOrder.splice(existingIdx, 1)
+    }
+    requestTokenParts[key] = parts
+    requestTokenPartsOrder.push(key)
+    while (requestTokenPartsOrder.length > MAX_REQUEST_TOKEN_PARTS) {
+        const oldest = requestTokenPartsOrder.shift()
+        if (oldest !== undefined) {
+            delete requestTokenParts[oldest]
+        }
+    }
+    const allKeys = Object.keys(requestTokenParts)
+    if (allKeys.length > MAX_REQUEST_TOKEN_PARTS) {
+        const excess = allKeys.length - MAX_REQUEST_TOKEN_PARTS
+        for (let i = 0; i < excess; i++) {
+            const k = allKeys[i]
+            if (k !== key) {
+                delete requestTokenParts[k]
+            }
+        }
+    }
+}
+
+export function losslessMessageFingerprints(messages: readonly unknown[]): string[] {
+    const out = new Array<string>(messages.length)
+    for (let i = 0; i < messages.length; i++) {
+        out[i] = hash64(canonMetadata(messages[i]))
+    }
+    return out
+}
+
+export function losslessMessagesHash(messages: readonly unknown[]): string {
+    const fps = losslessMessageFingerprints(messages)
+    return prefixFingerprint(fps, fps.length)
+}
+
+const STATEFUL_EDITPROCESS_CBS_RE = /\{\{(?:setvar|addvar|setdefaultvar|settempvar|calc)::/i
+
+export function canUseReversePromptWindow(opts: {
+    hasHypaV3: boolean
+    promptTemplate?: readonly { type: string; rangeStart?: number; rangeEnd?: number | 'end' }[] | null
+    pluginEditProcessCount: number
+    triggers?: readonly { effect?: readonly { type?: string }[] }[]
+    editProcessScripts?: readonly { type?: string; in?: string; out?: string; flag?: string }[]
+    messageCount: number
+}): boolean {
+    if (opts.hasHypaV3 || opts.messageCount <= 0) return false
+    if (opts.pluginEditProcessCount > 0) return false
+    if (opts.promptTemplate?.some((card) =>
+        card.type === 'chat' && (
+            (card.rangeStart !== 0 && card.rangeStart !== -1000) || card.rangeEnd !== 'end'
+        )
+    )) {
+        return false
+    }
+    if (opts.triggers?.some((t) =>
+        t.effect?.some((e) => e.type === 'triggerlua' || e.type === 'triggercode')
+    )) {
+        return false
+    }
+    if (opts.editProcessScripts?.some((s) =>
+        s.type === 'editprocess' && (
+            STATEFUL_EDITPROCESS_CBS_RE.test(s.out ?? '')
+            || STATEFUL_EDITPROCESS_CBS_RE.test(s.in ?? '')
+            || (s.out ?? '').startsWith('@@emo ')
+            || (s.out ?? '').startsWith('@@inject')
+            || (s.flag ?? '').includes('<inject>')
+        )
+    )) {
+        return false
+    }
+    return true
+}
+
+export function trimChatsToTokenBudget<TChat>(
+    chats: TChat[],
+    chatTokens: number[],
+    currentTokens: number,
+    maxContextTokens: number,
+): { chats: TChat[]; chatTokens: number[]; currentTokens: number; overflow: boolean } {
+    let dropCount = 0
+    while (currentTokens > maxContextTokens) {
+        if (chats.length - dropCount <= 1) {
+            return {
+                chats: dropCount > 0 ? chats.slice(dropCount) : chats,
+                chatTokens: dropCount > 0 ? chatTokens.slice(dropCount) : chatTokens,
+                currentTokens,
+                overflow: true,
+            }
+        }
+        currentTokens -= chatTokens[dropCount++]
+    }
+    return {
+        chats: dropCount > 0 ? chats.slice(dropCount) : chats,
+        chatTokens: dropCount > 0 ? chatTokens.slice(dropCount) : chatTokens,
+        currentTokens,
+        overflow: false,
+    }
+}
+
+export async function selectSlidingChatWindow<TMsg, TChat>(opts: {
+    messages: readonly TMsg[]
+    prefixChats: readonly TChat[]
+    prefixChatTokens: readonly number[]
+    initialCurrentTokens: number
+    maxContextTokens: number
+    reverseWindow: boolean
+    formatAndTokenize: (msg: TMsg, index: number) => Promise<{ chat: TChat; tokens: number }>
+}): Promise<{
+    chats: TChat[]
+    chatTokens: number[]
+    currentTokens: number
+    overflow: boolean
+    processedCount: number
+}> {
+    let processedCount = 0
+    if (opts.reverseWindow && opts.messages.length > 0) {
+        let prefixTotalTokens = 0
+        for (let i = 0; i < opts.prefixChatTokens.length; i++) {
+            prefixTotalTokens += opts.prefixChatTokens[i]
+        }
+        const fixedTokens = opts.initialCurrentTokens - prefixTotalTokens
+        const keptReversed: TChat[] = []
+        const keptTokensReversed: number[] = []
+        let windowTokens = 0
+        let stoppedEarly = false
+
+        for (let idx = opts.messages.length - 1; idx >= 0; idx--) {
+            const { chat, tokens } = await opts.formatAndTokenize(opts.messages[idx], idx)
+            processedCount++
+            keptReversed.push(chat)
+            keptTokensReversed.push(tokens)
+            windowTokens += tokens
+            if (fixedTokens + windowTokens > opts.maxContextTokens) {
+                if (keptReversed.length > 1) {
+                    keptReversed.pop()
+                    keptTokensReversed.pop()
+                    windowTokens -= tokens
+                }
+                stoppedEarly = true
+                break
+            }
+        }
+
+        keptReversed.reverse()
+        keptTokensReversed.reverse()
+
+        if (stoppedEarly) {
+            const finalTokens = fixedTokens + windowTokens
+            return {
+                chats: keptReversed,
+                chatTokens: keptTokensReversed,
+                currentTokens: finalTokens,
+                overflow: finalTokens > opts.maxContextTokens,
+                processedCount,
+            }
+        }
+
+        const combinedChats = opts.prefixChats.concat(keptReversed)
+        const combinedTokens = opts.prefixChatTokens.concat(keptTokensReversed)
+        const trimmed = trimChatsToTokenBudget(
+            combinedChats,
+            combinedTokens,
+            opts.initialCurrentTokens + windowTokens,
+            opts.maxContextTokens,
+        )
+        return { ...trimmed, processedCount }
+    }
+
+    const chats: TChat[] = opts.prefixChats.slice()
+    const chatTokens: number[] = opts.prefixChatTokens.slice()
+    let currentTokens = opts.initialCurrentTokens
+    for (let idx = 0; idx < opts.messages.length; idx++) {
+        const { chat, tokens } = await opts.formatAndTokenize(opts.messages[idx], idx)
+        processedCount++
+        chats.push(chat)
+        chatTokens.push(tokens)
+        currentTokens += tokens
+    }
+    const trimmed = trimChatsToTokenBudget(chats, chatTokens, currentTokens, opts.maxContextTokens)
+    return { ...trimmed, processedCount }
+}
 export let previewFormated:OpenAIChat[] = []
 export let previewBody:string = ''
 
 // Text that sendChat feeds to the synchronous parser, serialized so one scan
 // covers all of it.
-function promptCbsSources(char:character, chat:Chat):string[] {
-    const db = DBState.db
+function promptCbsSources(char:character, chat:Chat, db = DBState.db):string[] {
     return [serializeForCbsScan([
         db.mainPrompt, db.jailbreak, db.globalNote, db.descriptionPrefix, db.additionalPrompt, db.promptTemplate,
         char.systemPrompt, char.replaceGlobalNote, char.desc, char.personality, char.scenario,
@@ -113,21 +303,15 @@ function promptCbsSources(char:character, chat:Chat):string[] {
         // Injected into the prompt when the character opts in (see the
         // customimageinstruction handling below); it carries {{chardisplayasset}}.
         char.prebuiltAssetCommand ? prebuiltAssetCommand : '',
-        getPersonaPrompt(), getModuleLorebooks(), getModuleTriggers(),
+        getPersonaPrompt(chat), getModuleLorebooks({ char, chat }), getModuleTriggers({ char, chat }),
     ])]
 }
 
-export async function sendChat(chatProcessIndex = -1, arg:Parameters<typeof runSendChat>[1] = {}):Promise<boolean> {
-    const target = getSendTarget()
-    try {
-        return await runSendChat(chatProcessIndex, arg)
-    }
-    finally {
-        if (!arg.preview && !arg.previewPrompt) saveSendTargetIfHidden(target)
-    }
-}
-
-async function runSendChat(chatProcessIndex = -1,arg:{
+type SendOptions = {
+    preparingToken?: PreparingSend
+    deferReplyReady?: boolean
+    onReplySaveFailed?: () => void
+    previewOut?: { body?: string, formated?: OpenAIChat[] }
     chatAdditonalTokens?:number,
     signal?:AbortSignal,
     continue?:boolean,
@@ -135,22 +319,189 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     preview?:boolean
     previewPrompt?:boolean
     responseStartedAt?:number
-} = {}):Promise<boolean> {
+    targetChaId?:string
+    targetChatId?:string
+    toggleSnapshot?:Record<string, string>
+    beforeClaim?: (ctx: { chat: Chat, runId: string, messageId?: string }) => boolean | void
+}
 
-    chatProcessStage.set(0)
-    // Callers without a signal (multisend, commands, dev tools) get an
-    // internal controller that is registered with the generation entry below,
-    // so abortGeneration() reaches every send, not only UI-initiated ones.
-    const internalAbort = arg.signal ? null : new AbortController()
-    const abortSignal = arg.signal ?? internalAbort.signal
+class SendSuperseded extends Error {}
+
+interface SendRun {
+    target: ChatTarget
+    runId: string
+    generationId: string
+    controller: AbortController
+    messageId?: string
+    settings: Database
+    release: () => void
+    claims: (() => Promise<void>)[]
+}
+
+export async function sendChat(chatProcessIndex = -1, arg: SendOptions = {}): Promise<boolean> {
+    if (arg.previewOut) { delete arg.previewOut.body; delete arg.previewOut.formated }
+    if (arg.preview && !arg.previewOut) previewFormated = []
+    if (arg.previewPrompt && !arg.previewOut) previewBody = ''
+    const target = getSendTarget(arg.targetChaId, arg.targetChatId)
+    const db = DBState.db
+    if (arg.targetChatId !== undefined && !arg.targetChaId) return false
+    const char = db.characters.find(c => c?.chaId === target.chaId)
+    if (!char || isCharacterInMaintenance(char.chaId)) return false
+    const chat = target.chatId === undefined ? char.chats[char.chatPage] : resolveChatTarget(target, db)?.chat
+    if (!chat || chat._placeholder || arg.signal?.aborted) return false
+    if (arg.targetChaId !== undefined && target.chatId === undefined && chat.id) return false
+    chat.id ??= v4()
+    const chatId = chat.id
+    const preparing = getPreparingSend(char.chaId)
+    if (arg.preparingToken !== preparing || (preparing && preparing.chatId !== chatId)) return false
+    if (isChatGenerating(chatId) || isCharacterGenerating(char.chaId, char.chats.map(c => c?.id))) return false
+    const controller = preparing?.controller ?? getSendAbortController(chatId, arg.signal)
+    const abort = () => { if (!controller.signal.aborted) controller.abort() }
+    arg.signal?.addEventListener('abort', abort, { once: true })
+    const runId = preparing?.runId ?? v4()
+    const release = () => {
+        const loc = resolveChatTarget({ chaId: char.chaId, chatId })
+        if (loc && !loc.chat._placeholder && loc.chat.isStreaming) {
+            loc.chat.isStreaming = false
+            loc.chat.activeStreamingDisplayOptimizationMode = undefined
+        }
+    }
+    const settings = { ...db, promptTemplate: $state.snapshot(db.promptTemplate), bias: $state.snapshot(db.bias),
+        seperateModels: $state.snapshot(db.seperateModels), promptSettings: $state.snapshot(db.promptSettings) }
+    const run: SendRun = { release, target: { chaId: char.chaId, chatId }, runId, generationId: runId, controller, settings, claims: [] }
+    registerAbort(chatId, controller)
+    startGeneration(chatId, runId, 'live', char.chaId, runId, release)
+    if (preparing) releasePreparingSend(preparing)
+    let completed = false
+    let markedForSave = false
+    try {
+        if (db.presetChain && chatProcessIndex === -1) {
+            const names = db.presetChain.split(',').map(n => n.trim())
+            const name = names[Math.floor(Math.random() * names.length)]
+            const index = db.botPresets.findIndex(p => p.name === name)
+            if (index >= 0) {
+                const settings = { ...db, botPresetsId: index, NAIsettings: { ...db.NAIsettings } }
+                run.settings = setPreset(settings, $state.snapshot(db.botPresets[index]))
+            } else notifyError('Cannot find preset: ' + name, { source: 'preset' })
+        }
+        const success = await runSendChat(chatProcessIndex, arg, run)
+        const loc = resolveChatTarget(run.target)
+        if (!loc || loc.chat._placeholder || get(generationStates).get(chatId)?.generationId !== run.generationId) return false
+        completed = success && !controller.signal.aborted
+        if (completed && arg.beforeClaim) {
+            if (arg.beforeClaim({ chat: loc.chat, runId, messageId: run.messageId }) === false) {
+                completed = false
+            }
+        }
+        let reply = resolveChatTarget(run.target)?.chat.message?.find(m => m.chatId === run.messageId)
+        if (reply?.chatId) syncSelectedSwipe(reply)
+        const completedAt = Date.now()
+        let replyReady = true
+        if (!arg.preview && !arg.previewPrompt) {
+            markedForSave = true
+            if (isNodeServer && completed && !run.claims.length && reply?.role === 'char' && reply.data) {
+                // Direct requests have no server job claim to flush the completed reply.
+                trackChatForSave(run.target.chaId, chatId)
+                replyReady = await flushSaves({ persistOnDisk: true })
+                if (!replyReady) arg.onReplySaveFailed?.()
+                reply = resolveChatTarget(run.target)?.chat.message?.find(m => m.chatId === run.messageId)
+            } else {
+                saveSendTargetIfHidden(run.target)
+            }
+        }
+        if (completed && replyReady && !controller.signal.aborted
+            && !arg.preview && !arg.previewPrompt && !arg.deferReplyReady
+            && get(generationStates).get(chatId)?.generationId === run.generationId
+            && reply?.role === 'char' && reply.data) {
+            recordReplyReady({ ...run.target, runId, messageId: reply.chatId, completedAt })
+        }
+        return completed
+    } catch (error) {
+        if (error instanceof SendSuperseded || controller.signal.aborted) return false
+        throw error
+    } finally {
+        arg.signal?.removeEventListener('abort', abort)
+        try {
+            if (get(generationStates).get(chatId)?.generationId === run.generationId && !arg.preview && !arg.previewPrompt) {
+                if (!markedForSave) saveSendTargetIfHidden(run.target)
+                if (completed && run.claims.length && run.messageId && resolveChatTarget(run.target)?.chat.message?.some(m => m.chatId === run.messageId)) {
+                    trackChatForSave(char.chaId, chatId)
+                    if (await flushSaves() && get(generationStates).get(chatId)?.generationId === run.generationId) {
+                        await Promise.allSettled(run.claims.map(claim => claim()))
+                    }
+                }
+            }
+        } finally {
+            if (!arg.preview && !arg.previewPrompt) clearPendingSend(chatId, run.generationId, run.target.chaId)
+            endGeneration(chatId, { generationId: run.generationId })
+        }
+    }
+}
+
+async function runSendChat(chatProcessIndex: number, arg: SendOptions, run: SendRun): Promise<boolean> {
+    const { chaId: sendChaId, chatId: realChatId } = run.target
+    const sendChatId = realChatId
+    const genKey = realChatId
+    const generationId = run.generationId
+    const abortSignal = run.controller.signal
+    const settings = run.settings
+    const claimsBeforeLeg = run.claims.length
+    let beforeContinuation: string | undefined
+    let continuationSource: { text: string, swipeId: number | undefined } | undefined
+    let continuationHasJournal = false
+    let outputMessageId: string | undefined
+    let cached = resolveChatTarget(run.target)
+    let messageIndex = -1
+    const owned = () => get(generationStates).get(genKey)?.generationId === generationId
+    function live(allowStopped = false) {
+        const char = DBState.db.characters[cached?.charIdx]
+        const chat = char?.chats[cached?.chatIdx]
+        if (char?.chaId === sendChaId && chat?.id === realChatId) {
+            if (cached.char !== char || cached.chat !== chat) cached = { ...cached, char, chat }
+        } else cached = resolveChatTarget(run.target)
+        const loc = cached
+        if (outputMessageId && loc?.chat.message?.[messageIndex]?.chatId !== outputMessageId) {
+            messageIndex = loc?.chat.message?.findIndex(m => m.chatId === outputMessageId) ?? -1
+        }
+        if (!owned() || !loc || loc.chat._placeholder || (outputMessageId && messageIndex < 0)) {
+            run.controller.abort()
+            throw new SendSuperseded()
+        }
+        if (!allowStopped && abortSignal.aborted) throw new SendSuperseded()
+        return loc
+    }
+    function outputIndex(allowStopped = false) {
+        const { chat } = live(allowStopped)
+        if (continuationSource) {
+            const reply = chat.message[messageIndex]
+            if (reply?.role !== 'char' || reply.data !== continuationSource.text || reply.swipeId !== continuationSource.swipeId) {
+                if (reply && continuationHasJournal) {
+                    setPendingContinuation(reply, { generationId, prefix: beforeContinuation ?? continuationSource.text, discarded: true })
+                    trackChatForSave(sendChaId, realChatId)
+                }
+                run.controller.abort()
+                throw new SendSuperseded()
+            }
+        }
+        return messageIndex
+    }
+    async function finishEmptyContinuation() {
+        const claims = run.claims.splice(claimsBeforeLeg)
+        await Promise.allSettled(claims.map(claim => claim()))
+        return run.messageId !== undefined
+    }
+    async function nextLeg(options: SendOptions) {
+        live()
+        run.generationId = v4()
+        startGeneration(genKey, run.generationId, 'live', sendChaId, run.runId, run.release)
+        registerAbort(genKey, run.controller)
+        return runSendChat(chatProcessIndex, { ...arg, ...options }, run)
+    }
     const responseStartedAt = arg.responseStartedAt ?? performance.now()
     
-    // NOTE: `throwError()` can be called before these are populated (e.g. HypaV3 early validation errors).
-    // Keep them declared up-front to avoid TDZ ReferenceErrors in production builds.
-    let selectedChar = -1
-    let selectedChat = -1
     let currentChar:character
-    let generationInfo:MessageGenerationInfo|undefined = undefined
+    let toggleSnapshot:Record<string, string>|undefined = arg.toggleSnapshot ? { ...arg.toggleSnapshot } : undefined
+    let generationInfo: (MessageGenerationInfo & { runId: string }) | undefined
 
     const stageTimings = {
         stage1Start: 0,
@@ -163,7 +514,6 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         stage4Duration: 0
     }
 
-    let isAborted = false
     let findCharCache:{[key:string]:character} = {}
     function findCharacterbyIdwithCache(id:string){
         const d = findCharCache[id]
@@ -178,11 +528,35 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
 
+    async function runOwnedTrigger(mode: 'start' | 'output') {
+        const loc = live()
+        if (!loc.char.triggerscript?.length && !getModuleTriggers({ char: loc.char, chat: loc.chat }).length) return null
+        const beforeNote = loc.chat.note
+        const hashLocalLore = (lore: unknown) => lore === undefined ? 'undef' : hash64(canonMetadata(lore))
+        const beforeLore = hashLocalLore(loc.chat.localLore)
+        const beforeMsgHash = losslessMessagesHash(loc.chat.message)
+        const result = await runTrigger(loc.char, mode, { chat: loc.chat, toggleSnapshot, signal: abortSignal })
+        const current = live().chat
+        if (!result) return null
+        // A trigger runs on a private copy. Its history edit can be committed only
+        // against the version it read. Independent local or rebased edits survive.
+        if (losslessMessagesHash(result.chat.message) !== beforeMsgHash) {
+            if (losslessMessagesHash(current.message) !== beforeMsgHash) throw new SendSuperseded()
+            current.message = normalizeChat(result.chat).message
+        }
+        if (result.chat.note !== beforeNote && current.note === beforeNote) current.note = result.chat.note
+        if (hashLocalLore(result.chat.localLore) !== beforeLore && hashLocalLore(current.localLore) === beforeLore) current.localLore = result.chat.localLore
+        return { ...result, chat: current }
+    }
+
     function runCurrentChatFunction(chat:Chat){
-        chat.message = chat.message.map((v) => {
-            v.data = risuChatParser(v.data, {chara: currentChar, runVar: true})
-            return v
-        })
+        for (let i = 0; i < chat.message.length; i++) {
+            const v = chat.message[i]
+            const parsed = risuChatParser(v.data, {db: settings, chara: currentChar, chat, toggleSnapshot, runVar: true})
+            if (parsed !== v.data) {
+                v.data = parsed
+            }
+        }
         return chat
     }
 
@@ -194,30 +568,15 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     function throwError(error:string){
-        if(!DBState?.db?.inlayErrorResponse){
+        live()
+        if(!settings.inlayErrorResponse){
             alertError(error)
             return
         }
 
         try{
-            const db = DBState.db
-
-            // Prefer already-resolved selection, but fall back to current store/db pointers.
-            const sc = selectedChar >= 0 ? selectedChar : get(selectedCharID)
-            const charRoom = db.characters?.[sc]
-            if(!charRoom){
-                alertError(error)
-                return
-            }
-            const st = selectedChat >= 0 ? selectedChat : charRoom.chatPage
-            const chatRoom = charRoom.chats?.[st]
-            if(!chatRoom || !Array.isArray(chatRoom.message)){
-                alertError(error)
-                return
-            }
-
-            const messages = chatRoom.message
-            const last = messages[messages.length - 1]
+            const messages = live().chat.message
+            const last = outputMessageId ? messages[outputIndex()] : undefined
             const suffix = `\n\`\`\`risuerror\n${error}\n\`\`\``
 
             if(last?.role === 'char'){
@@ -246,93 +605,47 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
 
-    // Concurrency guard, per chat: block a new send only when THIS chat is
-    // already generating. Keyed by the real chat id (chat.id); legacy chats
-    // without an id share one fallback key. See generationState.ts.
-    const guardChar = DBState.db.characters[get(selectedCharID)]
-    const realChatId = guardChar?.chats?.[guardChar.chatPage]?.id
-    const genKey = chatGenKey(realChatId)
-
-    if(isChatGenerating(genKey)){
-        if(chatProcessIndex === -1){
-            return false
-        }
-    }
-    const generationId = v4()
-    if (internalAbort) registerAbort(genKey, internalAbort)
-    startGeneration(genKey, generationId)
-    // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
-    // pipeline so a tab death anywhere in it (translate → memory → request)
-    // leaves the marker; cleared on every conclude path. Previews never
-    // register (they end without a message, which would read as resumable).
-    // No-op unless the server-side requests toggle is on.
-    if (realChatId && !arg.preview && !arg.previewPrompt) {
-        registerPendingSend(realChatId, generationId)
-    }
-    // Module-scoped result of the last preview: cleared up front so a failed
-    // preview cannot hand the previous prompt to the caller as if it were new.
-    if (arg.previewPrompt) {
-        previewBody = ''
-    }
-
-    if(chatProcessIndex === -1 && DBState.db.presetChain){
-        const names = DBState.db.presetChain.split(',').map((v) => v.trim())
-        const randomSelect = Math.floor(Math.random() * names.length)
-        const ele = names[randomSelect]
-
-        const findId = DBState.db.botPresets.findIndex((v) => {
-            return v.name === ele
-        })
-
-        if(findId === -1){
-            notifyError(`Cannot find preset: ${ele}`, { source: 'preset' })
-        }
-        else{
-            changeToPreset(findId, true)
-        }
-    }
-
+    const targetChatSlot = live().chat
+    const lastPendingUserMsg = targetChatSlot.message?.at(-1)
+    const pendingUserMsgId = lastPendingUserMsg?.role === 'user' ? (lastPendingUserMsg.chatId ??= v4()) : undefined
+    if (!arg.preview && !arg.previewPrompt) registerPendingSend(realChatId, generationId, live().char.chaId, pendingUserMsgId)
     DBState.db.statics.messages += 1
-    selectedChar = get(selectedCharID)
-    const nowChatroom = DBState.db.characters[selectedChar]
+    let nowChatroom = live().char
     nowChatroom.lastInteraction = Date.now()
-    selectedChat = nowChatroom.chatPage
-    // The indices above address DBState.db for the rest of this send. A save
-    // conflict rebase may replace the database (and reorder characters) while
-    // streaming, so re-resolve them by id when that happens; the listener is
-    // dropped with the generation entry.
-    {
-        const sendChaId = nowChatroom.chaId
-        const sendChatId = nowChatroom.chats?.[selectedChat]?.id
-        onDatabaseRebased(genKey, () => {
-            const chars = DBState.db.characters ?? []
-            const charIdx = chars.findIndex((c) => c?.chaId === sendChaId)
-            if (charIdx === -1) {
-                // Deactivated on another device mid-generation. The rebase
-                // aborts such generations and waits for them to end BEFORE
-                // swapping the database (globalApi), so this branch is only
-                // reached if that wait timed out; abort again as a last
-                // resort and leave the indices (the old target object is
-                // gone either way).
-                abortGeneration(genKey)
-                return
+    if (!toggleSnapshot) {
+        const snap = snapshotToggleValues(DBState.db)
+        const shown = DBState.db.characters[get(selectedCharID)]
+        const isShown = shown?.chaId === nowChatroom.chaId && shown?.chats?.[shown.chatPage]?.id === targetChatSlot.id
+        if (!DBState.db.disableToggleBinding && targetChatSlot.savedToggleValues && !isShown) {
+            const keys = getToggleKeys(settings, nowChatroom, targetChatSlot)
+            const clear = targetChatSlot.savedToggleUnsetKeys ? new Set(targetChatSlot.savedToggleUnsetKeys) : null
+            for (const key of keys) {
+                const val = targetChatSlot.savedToggleValues[key]
+                if (val === undefined) {
+                    if (!clear || clear.has(key)) delete snap[key]
+                    continue
+                }
+                snap[key] = val
             }
-            selectedChar = charIdx
-            const chatIdx = sendChatId ? (chars[charIdx].chats ?? []).findIndex((c) => c?.id === sendChatId) : -1
-            if (chatIdx !== -1) selectedChat = chatIdx
-        })
+            for (const [key, val] of Object.entries(targetChatSlot.savedToggleValues)) {
+                if (!keys.includes(key)) {
+                    snap[key] = val
+                }
+            }
+        }
+        toggleSnapshot = snap
     }
-    // Block send if chat is still a placeholder (hydration not complete)
-    if (nowChatroom.chats[nowChatroom.chatPage]?._placeholder) {
-        alertError('Chat is still loading. Please wait a moment.')
-        endGeneration(genKey, { generationId })
-        if (realChatId) clearPendingSend(realChatId)
-        return false
-    }
-    nowChatroom.chats[nowChatroom.chatPage].message = nowChatroom.chats[nowChatroom.chatPage].message.map((v) => {
-        v.chatId = v.chatId ?? v4()
-        return v
+    onDatabaseRebased(genKey, () => {
+        const loc = resolveChatTarget(run.target)
+        if (!loc || loc.chat._placeholder) { run.controller.abort(); return }
+        nowChatroom = currentChar = loc.char
     })
+    const liveMessages = live().chat.message
+    for (let i = 0; i < liveMessages.length; i++) {
+        if (liveMessages[i].chatId == null) {
+            liveMessages[i].chatId = v4()
+        }
+    }
     
     let promptInfo: MessagePresetInfo = {}
     let initialPresetNameForPromptInfo = null
@@ -340,11 +653,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         key: string,
         value: string,
     }[] = []
-    if(DBState.db.promptInfoInsideChat){
-        initialPresetNameForPromptInfo = DBState.db.botPresets[DBState.db.botPresetsId]?.name ?? ''
-        initialPromptTogglesForPromptInfo = parseToggleSyntax(DBState.db.customPromptTemplateToggle + getModuleToggles())
+    if(settings.promptInfoInsideChat){
+        initialPresetNameForPromptInfo = settings.botPresets[settings.botPresetsId]?.name ?? ''
+        initialPromptTogglesForPromptInfo = parseToggleSyntax(settings.customPromptTemplateToggle + getModuleToggles({ char: nowChatroom, chat: targetChatSlot }))
             .flatMap(toggle => {
-                const raw = DBState.db.globalChatVariables[`toggle_${toggle.key}`]
+                const raw = toggleSnapshot[`toggle_${toggle.key}`]
                 if (toggle.type === 'select' || toggle.type === 'text') {
                     return [{ key: toggle.value, value: toggle.options[raw] }];
                 }
@@ -363,7 +676,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // The classic model the main request goes to (a slot-pinned legacy model
     // included); the global db.aiModel when the main slot is a ModelPreset, as
     // before. Drives the classic prompt-shaping checks below.
-    const mainModel = resolveClassicModelId(nowChatroom.chats[selectedChat], 'model') ?? DBState.db.aiModel
+    const mainModel = resolveClassicModelId(live().chat, 'model', undefined, settings) ?? settings.aiModel
     let caculatedChatTokens = 0
     if(mainModel.startsWith('gpt')){
         caculatedChatTokens += 5
@@ -377,17 +690,16 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // Everything below runs the synchronous parser (messages, prompt, lorebook,
     // triggers). Asset-list CBS in any of those sources needs its manifests
     // loaded first — same rule as the display path (#82).
-    await hydrateAssetListsForCbs(currentChar, promptCbsSources(currentChar, nowChatroom.chats[selectedChat]))
+    await hydrateAssetListsForCbs(currentChar, promptCbsSources(currentChar, live().chat, settings))
 
     let chatAdditonalTokens = arg.chatAdditonalTokens ?? caculatedChatTokens
     const tokenizer = new ChatTokenizer(chatAdditonalTokens, mainModel.startsWith('gpt') ? 'noName' : 'name', mainModel)
-    let currentChat = runCurrentChatFunction(nowChatroom.chats[selectedChat])
-    nowChatroom.chats[selectedChat] = currentChat
-    let maxContextTokens = DBState.db.maxContext
+    let currentChat = runCurrentChatFunction(live().chat)
+    let maxContextTokens = settings.maxContext
     // Output-token reservation for the context budget. Defaults to the legacy
     // global db.maxResponse (the "[채팅 봇]" max response size), overridden below
     // when this chat is bound to a ModelPreset.
-    let maxResponseTokens = DBState.db.maxResponse
+    let maxResponseTokens = settings.maxResponse
     let presetVisionCapable = false
     // Where maxContextTokens came from, for the token-limit errors below:
     // users cannot otherwise tell a registry context-window cap from their
@@ -398,7 +710,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // db.maxContext — clamped to the model's context window when known.
     // Without this, a small global maxContext blocks large-context presets.
     {
-        const mainBinding = resolveChatModelBinding(currentChat, 'model')
+        const mainBinding = resolveChatModelBinding(currentChat, 'model', undefined, settings)
         if (mainBinding.kind === 'modelPreset') {
             const contextBudget = resolveModelPresetContextBudget(
                 mainBinding.preset,
@@ -417,7 +729,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
 
-    setGenerationStage(genKey, 1)
+    setGenerationStage(genKey, 1, generationId)
     stageTimings.stage1Start = Date.now()
     let unformated = {
         'main':([] as OpenAIChat[]),
@@ -432,7 +744,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         'personaPrompt':([] as OpenAIChat[])
     }
 
-    let promptTemplate = safeStructuredClone(DBState.db.promptTemplate)
+    let promptTemplate = safeStructuredClone(settings.promptTemplate)
     const usingPromptTemplate = !!promptTemplate
     if(promptTemplate){
         let hasPostEverything = false
@@ -449,7 +761,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             })
         }
     }
-    if(currentChar.utilityBot && (!(usingPromptTemplate && DBState.db.promptSettings.utilOverride))){
+    if(currentChar.utilityBot && (!(usingPromptTemplate && settings.promptSettings.utilOverride))){
         promptTemplate = [
             {
               "type": "plain",
@@ -481,7 +793,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     if((!currentChar.utilityBot) && (!promptTemplate)){
-        const mainp = currentChar.systemPrompt?.replaceAll('{{original}}', DBState.db.mainPrompt) || DBState.db.mainPrompt
+        const mainp = currentChar.systemPrompt?.replaceAll('{{original}}', settings.mainPrompt) || settings.mainPrompt
 
 
         function formatPrompt(data:string){
@@ -503,13 +815,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             return chatObjects;
         }
 
-        unformated.main.push(...formatPrompt(risuChatParser(mainp + ((DBState.db.additionalPrompt === '' || (!DBState.db.promptPreprocess)) ? '' : `\n${DBState.db.additionalPrompt}`), {chara: currentChar})))
+        unformated.main.push(...formatPrompt(risuChatParser(mainp + ((settings.additionalPrompt === '' || (!settings.promptPreprocess)) ? '' : `\n${settings.additionalPrompt}`), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})))
     
-        if(DBState.db.jailbreakToggle){
-            unformated.jailbreak.push(...formatPrompt(risuChatParser(DBState.db.jailbreak, {chara: currentChar})))
+        if(settings.jailbreakToggle){
+            unformated.jailbreak.push(...formatPrompt(risuChatParser(settings.jailbreak, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})))
         }
     
-        unformated.globalNote.push(...formatPrompt(risuChatParser(currentChar.replaceGlobalNote?.replaceAll('{{original}}', DBState.db.globalNote) || DBState.db.globalNote, {chara:currentChar})))
+        unformated.globalNote.push(...formatPrompt(risuChatParser(currentChar.replaceGlobalNote?.replaceAll('{{original}}', settings.globalNote) || settings.globalNote, {db: settings, chara:currentChar, chat: currentChat, toggleSnapshot})))
     }
 
     let baseDescriptionPrompt:OpenAIChat|null = null
@@ -519,17 +831,17 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     if(currentChat.note){
         unformated.authorNote.push({
             role: 'system',
-            content: risuChatParser(currentChat.note, {chara: currentChar})
+            content: risuChatParser(currentChat.note, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
-    else if(getAuthorNoteDefaultText() !== ''){
+    else if(getAuthorNoteDefaultText(settings) !== ''){
         unformated.authorNote.push({
             role: 'system',
-            content: risuChatParser(getAuthorNoteDefaultText(), {chara: currentChar})
+            content: risuChatParser(getAuthorNoteDefaultText(settings), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
 
-    if(DBState.db.chainOfThought && (!(usingPromptTemplate && DBState.db.promptSettings.customChainOfThought))){
+    if(settings.chainOfThought && (!(usingPromptTemplate && settings.promptSettings.customChainOfThought))){
         unformated.postEverything.push({
             role: 'system',
             content: `<instruction> - before respond everything, Think step by step as a ai assistant how would you respond inside <Thoughts> xml tag. this must be less than 5 paragraphs.</instruction>`
@@ -537,20 +849,20 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     {
-        let description = risuChatParser((DBState.db.promptPreprocess ? DBState.db.descriptionPrefix: '') + currentChar.desc, {chara: currentChar})
+        let description = risuChatParser((settings.promptPreprocess ? settings.descriptionPrefix: '') + currentChar.desc, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
 
-        const additionalInfo = await additionalInformations(currentChar, currentChat)
+        const additionalInfo = await additionalInformations(currentChar, currentChat, toggleSnapshot)
 
         if(additionalInfo){
-            description += '\n\n' + risuChatParser(additionalInfo, {chara:currentChar})
+            description += '\n\n' + risuChatParser(additionalInfo, {db: settings, chara:currentChar, chat: currentChat, toggleSnapshot})
         }
 
         if(currentChar.personality){
-            description += risuChatParser("\n\nDescription of {{char}}: " + currentChar.personality, {chara: currentChar})
+            description += risuChatParser("\n\nDescription of {{char}}: " + currentChar.personality, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         }
 
         if(currentChar.scenario){
-            description += risuChatParser("\n\nCircumstances and context of the dialogue: " + currentChar.scenario, {chara: currentChar})
+            description += risuChatParser("\n\nCircumstances and context of the dialogue: " + currentChar.scenario, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         }
 
         baseDescriptionPrompt = {
@@ -561,7 +873,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
     }
 
-    const lorepmt = await loadLoreBookV3Prompt()
+    const lorepmt = await loadLoreBookV3Prompt({ char: currentChar, chat: currentChat, toggleSnapshot })
 
     const positionRegex = /{{position::(.+?)}}/g
     const replaceposition = (text:string):{text:string, replaced:boolean} => {
@@ -600,7 +912,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     for(const lorebook of normalActives){
         unformated.lorebook.push({
             role: lorebook.role,
-            content: risuChatParser(resolvePosition(lorebook.prompt), {chara: currentChar})
+            content: risuChatParser(resolvePosition(lorebook.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
 
@@ -611,7 +923,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     for(const lorebook of descActives){
         const c = {
             role: lorebook.role,
-            content: risuChatParser(resolvePosition(lorebook.prompt), {chara: currentChar})
+            content: risuChatParser(resolvePosition(lorebook.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         }
         if(lorebook.pos === 'before_desc'){
             beforeDescriptionPrompts.unshift(c)
@@ -623,11 +935,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
 
-    const personaPromptText = getPersonaPrompt()
+    const personaPromptText = getPersonaPrompt(currentChat)
     if(personaPromptText){
         unformated.personaPrompt.push({
             role: 'system',
-            content: risuChatParser(personaPromptText, {chara: currentChar})
+            content: risuChatParser(personaPromptText, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
     
@@ -652,7 +964,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     for(const lorebook of postEverythingLorebooks){
         unformated.postEverything.push({
             role: lorebook.role,
-            content: risuChatParser(resolvePosition(lorebook.prompt), {chara: currentChar})
+            content: risuChatParser(resolvePosition(lorebook.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
 
@@ -673,7 +985,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     for(const lorebook of postEverythingAssistantLorebooks){
         unformated.postEverything.push({
             role: lorebook.role,
-            content: risuChatParser(resolvePosition(lorebook.prompt), {chara: currentChar})
+            content: risuChatParser(resolvePosition(lorebook.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
 
@@ -757,7 +1069,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content)
                         }
                     }
 
@@ -768,7 +1080,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     let pmt = getDescriptionPrompts(card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content)
                         }
                     }
 
@@ -780,7 +1092,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
                         }
                     }
 
@@ -793,10 +1105,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 }
                 case 'postEverything':{
                     await tokenizeChatArray(unformated.postEverything)
-                    if(usingPromptTemplate && DBState.db.promptSettings.postEndInnerFormat){
+                    if(usingPromptTemplate && settings.promptSettings.postEndInnerFormat){
                         await tokenizeChatArray([{
                             role: 'system',
-                            content: DBState.db.promptSettings.postEndInnerFormat
+                            content: settings.promptSettings.postEndInnerFormat
                         }])
                     }
                     break
@@ -804,10 +1116,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 case 'plain':
                 case 'jailbreak':
                 case 'cot':{
-                    if((!DBState.db.jailbreakToggle) && (card.type === 'jailbreak')){
+                    if((!settings.jailbreakToggle) && (card.type === 'jailbreak')){
                         continue
                     }
-                    if((!DBState.db.chainOfThought) && (card.type === 'cot')){
+                    if((!settings.chainOfThought) && (card.type === 'cot')){
                         continue
                     }
 
@@ -822,13 +1134,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                         if(currentChar.prebuiltAssetCommand && !card.text.includes('{{//@customimageinstruction}}')){
                             content += prebuiltAssetCommand
                         }
-                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
+                        content = (risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role}))
                     }
                     else if(card.type2 === 'main'){
-                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
+                        content = (risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role}))
                     }
                     else{
-                        content = risuChatParser(content, {chara: currentChar, role: card.role})
+                        content = risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role})
                     }
 
                     const prompt:OpenAIChat ={
@@ -869,7 +1181,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     }
                     let chats = unformated.chats.slice(start, end)
 
-                    if(usingPromptTemplate && DBState.db.promptSettings.sendChatAsSystem && (!card.chatAsOriginalOnSystem)){
+                    if(usingPromptTemplate && settings.promptSettings.sendChatAsSystem && (!card.chatAsOriginalOnSystem)){
                         chats = systemizeChat(chats)
                     }
                     await tokenizeChatArray(chats)
@@ -895,20 +1207,25 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
     
-    const examples = exampleMessage(currentChar, getUserName())
+    const examples = exampleMessage(currentChar, getUserName(currentChat))
+    let chatTokens: number[] = []
 
     for(const example of examples){
-        currentTokens += await tokenizer.tokenizeChat(example)
+        const tok = await tokenizer.tokenizeChat(example)
+        chatTokens.push(tok)
+        currentTokens += tok
     }
 
     let chats:OpenAIChat[] = examples
 
-    if(!mainModel.startsWith('novelai') && !DBState.db?.promptSettings?.trimStartNewChat){
-        chats.push({
+    if(!mainModel.startsWith('novelai') && !settings?.promptSettings?.trimStartNewChat){
+        const newChatMsg: OpenAIChat = {
             role: 'system',
             content: '[Start a new chat]',
             memo: "NewChat"
-        })
+        }
+        chats.push(newChatMsg)
+        chatTokens.push(await tokenizer.tokenizeChat(newChatMsg))
     }
 
     
@@ -925,8 +1242,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 msReseted = true
                 break
             }
-            mss.unshift(d)
+            mss.push(d)
         }
+        mss.reverse()
         return mss
     }
 
@@ -938,38 +1256,45 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         const chat:OpenAIChat = {
             role: 'assistant',
             content: await (processScript(nowChatroom,
-                risuChatParser(firstMsg, {chara: currentChar}),
-            'editprocess'))
+                risuChatParser(firstMsg, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}),
+            'editprocess', undefined, { chat: currentChat, toggleSnapshot }))
         }
 
-        if(usingPromptTemplate && DBState.db.promptSettings.sendName){
+        if(usingPromptTemplate && settings.promptSettings.sendName){
             chat.content = `${currentChar.name}: ${chat.content}`
             chat.attr = ['nameAdded']
         }
         chats.push(chat)
-        currentTokens += await tokenizer.tokenizeChat(chat)
+        const firstMsgTokens = await tokenizer.tokenizeChat(chat)
+        chatTokens.push(firstMsgTokens)
+        currentTokens += firstMsgTokens
     }
     
-    console.log('Prepared messages for token calculation:', ms)
+    if(import.meta.env.DEV && ms.length <= 50){
+        console.log('Prepared messages for token calculation:', ms)
+    }
 
-    const triggerResult = await runTrigger(currentChar, 'start', {chat: currentChat})
+    const triggerResult = await runOwnedTrigger('start')
     if(triggerResult){
         currentChat = triggerResult.chat
-        setCurrentChat(currentChat)
         ms = makeMs(currentChat)
         currentTokens += triggerResult.tokens
         if(triggerResult.stopSending){
-            endGeneration(genKey, { generationId })
-            if (realChatId) clearPendingSend(realChatId)
             return false
         }
     }
+    if(arg.continue && !arg.preview && !arg.previewPrompt){
+        const reply = currentChat.message.at(-1)
+        if(reply?.role !== 'char') return false
+        outputMessageId = reply.chatId ??= v4()
+        beforeContinuation = reply.data
+        continuationSource = { text: reply.data, swipeId: reply.swipeId }
+    }
 
-    let index = 0
-    for(const msg of ms){
-        let formatedChat = (await processScriptFull(nowChatroom,risuChatParser(msg.data, {chara: currentChar, role: msg.role}), 'editprocess', index, {
+    const formatAndTokenizeMessage = async (msg: Message, index: number): Promise<{ chat: OpenAIChat; tokens: number }> => {
+        let formatedChat = (await processScriptFull(nowChatroom,risuChatParser(msg.data, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: msg.role}), 'editprocess', index, {
             chatRole: msg.role,
-        })).data
+        }, { chat: currentChat, toggleSnapshot, signal: abortSignal })).data
         let name = ''
         if(msg.role === 'char'){
             if(msg.saying){
@@ -980,7 +1305,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             }
         }
         else if(msg.role === 'user'){
-            name = `${getUserName()}`
+            name = `${getUserName(currentChat)}`
         }
         if(!msg.chatId){
             msg.chatId = v4()
@@ -1048,12 +1373,12 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         let attr:string[] = []
         let role:'user'|'assistant'|'system' = msg.role === 'user' ? 'user' : 'assistant'
 
-        if(usingPromptTemplate && DBState.db.promptSettings.sendName){
-            const form = DBState.db.groupTemplate || `<{{char}}\'s Message>\n{{slot}}\n</{{char}}\'s Message>`
-            formatedChat = risuChatParser(form, {chara: currentChar.name}).replace('{{slot}}', formatedChat)
+        if(usingPromptTemplate && settings.promptSettings.sendName){
+            const form = settings.groupTemplate || `<{{char}}\'s Message>\n{{slot}}\n</{{char}}\'s Message>`
+            formatedChat = risuChatParser(form, {db: settings, chara: currentChar.name, chat: currentChat, toggleSnapshot}).replace('{{slot}}', formatedChat)
         }
         let thoughts:string[] = []
-        const maxThoughtDepth = DBState.db.promptSettings?.maxThoughtTagDepth ?? -1
+        const maxThoughtDepth = settings.promptSettings?.maxThoughtTagDepth ?? -1
         formatedChat = formatedChat.replace(/<Thoughts>(.+)<\/Thoughts>/gms, (match, p1) => {
             if(maxThoughtDepth === -1 || (maxThoughtDepth - ms.length) <= index){
                 thoughts.push(p1)
@@ -1063,7 +1388,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
         const assetPromises:Promise<void>[] = []
         formatedChat = formatedChat.replace(/\{\{asset_?prompt::(.+?)\}\}/gmsiu, (match, p1) => {
-            const moduleAssets = getModuleAssets()
+            const moduleAssets = getModuleAssets({ char: currentChar, chat: currentChat })
             const assets = (currentChar.additionalAssets ?? []).concat(moduleAssets)
             const asset = assets.find(v => {
                 return v[0] === p1
@@ -1078,7 +1403,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 })())
             }
             else {
-                const moduleManifests = getModules()
+                const moduleManifests = getModules({ char: currentChar, chat: currentChat })
                     .map((module) => module?.assetManifest)
                     .filter((manifest) => !!manifest)
                 if (moduleManifests.length > 0 || currentChar.additionalAssetManifest || p1 === 'icon') {
@@ -1117,71 +1442,115 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         if(chat.multimodals.length === 0){
             delete chat.multimodals
         }
-        chats.push(chat)
-        currentTokens += await tokenizer.tokenizeChat(chat)
-        index++
+        const tokens = await tokenizer.tokenizeChat(chat)
+        return { chat, tokens }
     }
-    console.log(JSON.stringify(chats, null, 2))
 
     const depthPrompts = lorepmt.actives.filter(v => {
         return (v.pos === 'depth' && v.depth > 0) || v.pos === 'reverse_depth'
     })
 
-    for(const depthPrompt of depthPrompts){
-        const chat:OpenAIChat = {
-            role: depthPrompt.role,
-            content: risuChatParser(resolvePosition(depthPrompt.prompt), {chara: currentChar})
-        }
-        currentTokens += await tokenizer.tokenizeChat(chat)
-    }
-    
-    if(getActiveHypaV3Preset(DBState.db, nowChatroom, currentChat)){
-        stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
-        setGenerationStage(genKey, 2)
-        stageTimings.stage2Start = Date.now()
-        console.log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
-        const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer)
-        if(sp.error){
-            // Save new summary
-            if (sp.memory) {
-                currentChat.hypaV3Data = sp.memory
-                DBState.db.characters[selectedChar].chats[selectedChat].hypaV3Data = currentChat.hypaV3Data
+    const tokenizeDepthPrompts = async () => {
+        let tokens = 0
+        for(const depthPrompt of depthPrompts){
+            const chat:OpenAIChat = {
+                role: depthPrompt.role,
+                content: risuChatParser(resolvePosition(depthPrompt.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
             }
-            console.log(sp)
-            throwError(sp.error + "\n\nMax context source: " + maxContextSource)
-            if (realChatId) clearPendingSend(realChatId)
+            tokens += await tokenizer.tokenizeChat(chat)
+        }
+        return tokens
+    }
+
+    const activeHypaV3Preset = getActiveHypaV3Preset(settings, nowChatroom, currentChat)
+    const editProcessScripts = (settings.presetRegex ?? [])
+        .concat(nowChatroom.customscript ?? [])
+        .concat(getModuleRegexScripts({ char: nowChatroom, chat: currentChat }))
+    const allTriggers = (nowChatroom.triggerscript ?? [])
+        .concat(getModuleTriggers({ char: nowChatroom, chat: currentChat }))
+    const canBuildReverseWindow = canUseReversePromptWindow({
+        hasHypaV3: Boolean(activeHypaV3Preset),
+        promptTemplate,
+        pluginEditProcessCount: pluginV2.editprocess.size,
+        triggers: allTriggers,
+        editProcessScripts,
+        messageCount: ms.length,
+    })
+
+    if(canBuildReverseWindow){
+        currentTokens += await tokenizeDepthPrompts()
+        const selected = await selectSlidingChatWindow({
+            messages: ms,
+            prefixChats: chats,
+            prefixChatTokens: chatTokens,
+            initialCurrentTokens: currentTokens,
+            maxContextTokens,
+            reverseWindow: true,
+            formatAndTokenize: formatAndTokenizeMessage,
+        })
+        stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
+        chats = selected.chats
+        chatTokens = selected.chatTokens
+        currentTokens = selected.currentTokens
+        if(selected.overflow){
+            throwError(language.errors.toomuchtoken + "\n\nRequired Tokens: " + currentTokens + " / Max Context: " + maxContextTokens + " / Reserved Output: " + maxResponseTokens + "\nMax context source: " + maxContextSource)
             return false
         }
-        chats = sp.chats
-        currentTokens = sp.currentTokens
-        currentChat.hypaV3Data = sp.memory ?? currentChat.hypaV3Data
-        DBState.db.characters[selectedChar].chats[selectedChat].hypaV3Data = currentChat.hypaV3Data
-
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat];
-        console.log("[Expected to be updated] chat's HypaV3Data: ", currentChat.hypaV3Data)
-        stageTimings.stage2Duration = Date.now() - stageTimings.stage2Start
-        setGenerationStage(genKey, 1)
     }
     else{
-        stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
-        while(currentTokens > maxContextTokens){
-            if(chats.length <= 1){
+        for(let index = 0; index < ms.length; index++){
+            const { chat, tokens } = await formatAndTokenizeMessage(ms[index], index)
+            chats.push(chat)
+            chatTokens.push(tokens)
+            currentTokens += tokens
+        }
+        currentTokens += await tokenizeDepthPrompts()
+
+        if(activeHypaV3Preset){
+            stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
+            setGenerationStage(genKey, 2, generationId)
+            stageTimings.stage2Start = Date.now()
+            console.log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
+            const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer, { signal: abortSignal, toggleSnapshot, settings })
+            if(sp.error){
+                // Save new summary
+                if (sp.memory) {
+                    currentChat = live().chat
+                    currentChat.hypaV3Data = sp.memory
+                }
+                console.log(sp)
+                throwError(sp.error + "\n\nMax context source: " + maxContextSource)
+                return false
+            }
+            chats = sp.chats
+            currentTokens = sp.currentTokens
+            currentChat = live().chat
+            currentChat.hypaV3Data = sp.memory ?? currentChat.hypaV3Data
+
+            currentChat = live().chat;
+            console.log("[Expected to be updated] chat's HypaV3Data: ", currentChat.hypaV3Data)
+            stageTimings.stage2Duration = Date.now() - stageTimings.stage2Start
+            setGenerationStage(genKey, 1, generationId)
+        }
+        else{
+            stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
+            const trimmed = trimChatsToTokenBudget(chats, chatTokens, currentTokens, maxContextTokens)
+            chats = trimmed.chats
+            chatTokens = trimmed.chatTokens
+            currentTokens = trimmed.currentTokens
+            if(trimmed.overflow){
                 // Spell out the budget: most reports of this error are a stray
                 // max-response (e.g. 65535 from an imported prompt preset) or
                 // a max-context far below the prompt, which the user can fix.
                 throwError(language.errors.toomuchtoken + "\n\nRequired Tokens: " + currentTokens + " / Max Context: " + maxContextTokens + " / Reserved Output: " + maxResponseTokens + "\nMax context source: " + maxContextSource)
 
-                if (realChatId) clearPendingSend(realChatId)
                 return false
             }
-
-            currentTokens -= await tokenizer.tokenizeChat(chats[0])
-            chats.splice(0, 1)
         }
     }
 
-    let biases:[string,number][] = DBState.db.bias.concat(currentChar.bias).map((v) => {
-        return [risuChatParser(v[0].replaceAll("\\n","\n").replaceAll("\\r","\r").replaceAll("\\\\","\\"), {chara: currentChar}),v[1]]
+    let biases:[string,number][] = settings.bias.concat(currentChar.bias).map((v) => {
+        return [risuChatParser(v[0].replaceAll("\\n","\n").replaceAll("\\r","\r").replaceAll("\\\\","\\"), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}),v[1]]
     })
 
     let memories:OpenAIChat[] = []
@@ -1215,7 +1584,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     for(const depthPrompt of depthPrompts){
         const chat:OpenAIChat = {
             role: depthPrompt.role,
-            content: risuChatParser(resolvePosition(depthPrompt.prompt), {chara: currentChar})
+            content: risuChatParser(resolvePosition(depthPrompt.prompt), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         }
         const depth = depthPrompt.pos === 'depth' ? (depthPrompt.depth) : (unformated.chats.length - depthPrompt.depth)
         unformated.chats.splice(depth,0,chat)
@@ -1246,7 +1615,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     //make into one
 
     let formated:OpenAIChat[] = []
-    const formatOrder = safeStructuredClone(DBState.db.formatingOrder)
+    const formatOrder = safeStructuredClone(settings.formatingOrder)
     if(formatOrder){
         formatOrder.push('postEverything')
     }
@@ -1291,7 +1660,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
         promptBody.push({
             role: role,
-            content: risuChatParser(fmt),
+            content: risuChatParser(fmt, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}),
         })
     }
 
@@ -1305,9 +1674,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content)
 
-                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                            if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
                                 pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
                             }
                         }
@@ -1320,9 +1689,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     let pmt = getDescriptionPrompts(card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content)
                             
-                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                            if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
                                 pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
                             }
                         }
@@ -1336,9 +1705,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
                             
-                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                            if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
                                 pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
                             }
                         }
@@ -1353,10 +1722,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 }
                 case 'postEverything':{
                     pushPrompts(unformated.postEverything)
-                    if(usingPromptTemplate && DBState.db.promptSettings.postEndInnerFormat){
+                    if(usingPromptTemplate && settings.promptSettings.postEndInnerFormat){
                         pushPrompts([{
                             role: 'system',
-                            content: DBState.db.promptSettings.postEndInnerFormat
+                            content: settings.promptSettings.postEndInnerFormat
                         }])
                     }
                     break
@@ -1364,10 +1733,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 case 'plain':
                 case 'jailbreak':
                 case 'cot':{
-                    if((!DBState.db.jailbreakToggle) && (card.type === 'jailbreak')){
+                    if((!settings.jailbreakToggle) && (card.type === 'jailbreak')){
                         continue
                     }
-                    if((!DBState.db.chainOfThought) && (card.type === 'cot')){
+                    if((!settings.chainOfThought) && (card.type === 'cot')){
                         continue
                     }
 
@@ -1381,13 +1750,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                         if(currentChar.prebuiltAssetCommand && !card.text.includes('{{//@customimageinstruction}}')){
                             content += prebuiltAssetCommand
                         }
-                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
+                        content = (risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role}))
                     }
                     else if(card.type2 === 'main'){
-                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
+                        content = (risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role}))
                     }
                     else{
-                        content = risuChatParser(content, {chara: currentChar, role: card.role})
+                        content = risuChatParser(content, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot, role: card.role})
                     }
 
                     const prompt:OpenAIChat ={
@@ -1395,7 +1764,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                         content: content
                     }
 
-                    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat && card.type2 !== 'globalNote'){
+                    if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat && card.type2 !== 'globalNote'){
                         pushPromptInfoBody(prompt.role, prompt.content, promptBodyformatedForChatStore)
                     }
 
@@ -1432,12 +1801,12 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     }
 
                     let chats = unformated.chats.slice(start, end)
-                    if(usingPromptTemplate && DBState.db.promptSettings.sendChatAsSystem && (!card.chatAsOriginalOnSystem)){
+                    if(usingPromptTemplate && settings.promptSettings.sendChatAsSystem && (!card.chatAsOriginalOnSystem)){
                         chats = systemizeChat(chats)
                     }
                     pushPrompts(chats)
 
-                    if(DBState.db.automaticCachePoint && !hasCachePoint){
+                    if(settings.automaticCachePoint && !hasCachePoint){
                         let pointer = formated.length - 1
                         let depthRemaining = 3
                         while(pointer >= 0){
@@ -1458,9 +1827,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     applyPromptBlockRole(pmt, card.role2)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(card.innerFormat, {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(card.innerFormat, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot}).replace('{{slot}}', pmt[i].content)
 
-                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                            if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
                                 pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
                             }
                         }
@@ -1500,7 +1869,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         return v
     })
 
-    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+    if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
         promptBodyformatedForChatStore = promptBodyformatedForChatStore.map((v) => {
             v.content = v.content.trim()
             return v
@@ -1513,22 +1882,25 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         const depthPrompt = currentChar.depth_prompt
         formated.splice(formated.length - depthPrompt.depth, 0, {
             role: 'system',
-            content: risuChatParser(depthPrompt.prompt, {chara: currentChar})
+            content: risuChatParser(depthPrompt.prompt, {db: settings, chara: currentChar, chat: currentChat, toggleSnapshot})
         })
     }
 
-    formated = await runLuaEditTrigger(currentChar, 'editRequest', formated)
+    formated = await runLuaEditTrigger(currentChar, 'editRequest', formated, undefined, currentChat, toggleSnapshot, abortSignal)
 
-    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
-        promptBodyformatedForChatStore = await runLuaEditTrigger(currentChar, 'editRequest', promptBodyformatedForChatStore)
+    if(settings.promptInfoInsideChat && settings.promptTextInfoInsideChat){
+        promptBodyformatedForChatStore = await runLuaEditTrigger(currentChar, 'editRequest', promptBodyformatedForChatStore, undefined, currentChat, toggleSnapshot, abortSignal)
         promptInfo.promptText = promptBodyformatedForChatStore
     }
 
     //token rechecking
     let inputTokens = 0
+    const formatedTokens = new Array<number>(formated.length)
 
-    for(const chat of formated){
-        inputTokens += await tokenizer.tokenizeChat(chat)
+    for(let i = 0; i < formated.length; i++){
+        const tok = await tokenizer.tokenizeChat(formated[i])
+        formatedTokens[i] = tok
+        inputTokens += tok
     }
 
     if(inputTokens > maxContextTokens){
@@ -1536,11 +1908,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         while(inputTokens > maxContextTokens){
             if(pointer >= formated.length){
                 throwError(language.errors.toomuchtoken + "\n\nAt token rechecking. Required Tokens: " + inputTokens + " / Max Context: " + maxContextTokens + " / Reserved Output: " + maxResponseTokens + "\nMax context source: " + maxContextSource)
-                if (realChatId) clearPendingSend(realChatId)
                 return false
             }
             if(formated[pointer].removable){
-                inputTokens -= await tokenizer.tokenizeChat(formated[pointer])
+                inputTokens -= formatedTokens[pointer]
                 formated[pointer].content = ''
             }
             pointer++
@@ -1557,11 +1928,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
     // generationId minted at the top of sendChat (registered in the
     // generation-state map alongside the real chat id).
-    const generationModel = getGenerationModelString()
+    live()
+    const generationModel = getGenerationModelString(undefined, currentChat)
 
     generationInfo = {
         model: generationModel,
         generationId: generationId,
+        runId: run.runId,
         inputTokens: inputTokens,
         outputTokens: outputTokens,
         maxContext: maxContextTokens,
@@ -1573,20 +1946,17 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
 
-    // Continue writes into the previous reply: stamp it with THIS
-    // generation's id up front so recovery attributes a mid-continue death to
-    // the continued message (fill/skip) instead of inserting a duplicate.
-    if(arg.continue && !arg.preview && !arg.previewPrompt){
-        const contMsgs = DBState.db.characters[selectedChar].chats[selectedChat].message
-        if(contMsgs.length > 0){
-            contMsgs[contMsgs.length - 1].generationInfo = generationInfo
-        }
+    if(continuationSource){
+        outputIndex()
+        generationInfo.continuationPrefix = beforeContinuation
     }
 
-    setGenerationStage(genKey, 3)
+    setGenerationStage(genKey, 3, generationId)
     stageTimings.stage3Start = Date.now()
+    live()
     if(arg.preview){
-        previewFormated = formated
+        if (arg.previewOut) arg.previewOut.formated = formated
+        else previewFormated = formated
         return true
     }
 
@@ -1594,38 +1964,75 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // by stopGeneration): do not fire the main request for a dead send.
     // (Cast keeps TS from narrowing the post-request check below to `false`.)
     if((abortSignal as AbortSignal).aborted){
-        if (realChatId) clearPendingSend(realChatId)
         return false
     }
 
+    const trackGeneratedReply = !arg.continue && isNodeServer && DBState.db.nodeOnlyServerSideRequests === true
     const req = await requestChatData({
         formated: formated,
         biasString: biases,
         currentChar: currentChar,
+        currentChat: live().chat,
         useStreaming: true,
         isGroupChat: false,
         bias: {},
         continue: arg.continue,
         chatId: generationId,
         realChatId: realChatId,
-        imageResponse: DBState.db.outputImageModal,
+        imageResponse: settings.outputImageModal,
         previewBody: arg.previewPrompt,
         escape: nowChatroom.type === 'character' && nowChatroom.escapeOutput,
-        rememberToolUsage: DBState.db.rememberToolUsage,
+        rememberToolUsage: settings.rememberToolUsage,
         generationInfo,
+        runId: run.runId, toggleSnapshot, settings,
+        saveChatBeforeContinuationJob: arg.continue && !arg.previewPrompt ? async () => {
+            const reply = live().chat.message[outputIndex()]
+            if (!reply || reply.data !== beforeContinuation) return false
+            // The journal needs the target before new text can replace its attribution.
+            setPendingContinuation(reply, { generationId, prefix: beforeContinuation })
+            trackChatForSave(sendChaId, realChatId)
+            const saved = await flushSaves({ persistOnDisk: true })
+            const current = live().chat.message[outputIndex()]
+            continuationHasJournal = saved && !!findPendingContinuation(current, generationId)
+            return continuationHasJournal
+        } : undefined,
+        saveChatBeforeClassicJob: !arg.beforeClaim && !arg.continue ? async () => {
+            // Recovery inserts the reply into the stored chat after a tab closes.
+            live()
+            trackChatForSave(sendChaId, realChatId)
+            const saved = await flushSaves({ persistOnDisk: true })
+            live()
+            return saved
+        } : undefined,
+        deferClaim: claim => {
+            const replyId = arg.continue ? outputMessageId : undefined
+            if (!replyId) {
+                run.claims.push(claim)
+                return
+            }
+            run.claims.push(async () => {
+                await claim()
+                const chat = resolveChatTarget(run.target)?.chat
+                const reply = chat?.message.find(message => message.chatId === replyId)
+                if (reply && removePendingContinuation(reply, generationId)) saveSendTargetIfHidden(run.target)
+            })
+        },
     }, 'model', abortSignal)
+    if(continuationSource) outputIndex()
+    else live()
 
     console.log(req)
     if(req.model){
         // Preset requests carry a user-facing label; the wire model id then
         // moves to generationInfo.modelId so both survive on the message.
-        generationInfo.model = req.modelLabel ?? getGenerationModelString(req.model)
+        generationInfo.model = req.modelLabel ?? getGenerationModelString(req.model, currentChat)
         if(req.modelLabel) generationInfo.modelId = req.model
         console.log(generationInfo.model, req.model)
     }
 
     if(arg.previewPrompt && req.type === 'success'){
-        previewBody = req.result
+        if (arg.previewOut) arg.previewOut.body = req.result
+        else previewBody = req.result
         return true
     }
 
@@ -1634,39 +2041,38 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     let resendChat = false
     
     if(abortSignal.aborted === true){
-        if (realChatId) clearPendingSend(realChatId)
         return false
     }
     if(req.type === 'fail'){
         throwError(req.result)
-        if (realChatId) clearPendingSend(realChatId)
         return false
     }
     else if(req.type === 'streaming'){
         const reader = req.result.getReader()
-        let msgIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length
+        let msgIndex = live().chat.message.length
         let prefix = ''
         if(arg.continue){
-            msgIndex -= 1
-            const outputMessage = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]
+            msgIndex = outputIndex()
+            const outputMessage = live().chat.message[msgIndex]
             prefix = outputMessage.data
         }
         else{
-            DBState.db.characters[selectedChar].chats[selectedChat].message.push({
+            live().chat.message.push({
                 role: 'char',
                 data: "",
                 saying: currentChar.chaId,
                 time: Date.now(),
                 generationInfo,
+                generatedReplyFingerprint: trackGeneratedReply ? replyFingerprint({ role: 'char', data: '' }) : undefined,
                 promptInfo,
                 chatId: generationId,
             })
         }
-        const outputMessageId = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]?.chatId
-        const performanceMode: StreamingDisplayOptimizationMode = DBState.db.streamingDisplayOptimizationMode ?? 'balanced'
-        DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
-        DBState.db.characters[selectedChar].chats[selectedChat].activeStreamingDisplayOptimizationMode = performanceMode
-        DBState.db.characters[selectedChar].reloadKeys += 1
+        outputMessageId = live().chat.message[msgIndex]?.chatId
+        const performanceMode: StreamingDisplayOptimizationMode = settings.streamingDisplayOptimizationMode ?? 'balanced'
+        live().chat.isStreaming = true
+        live().chat.activeStreamingDisplayOptimizationMode = performanceMode
+        live().char.reloadKeys += 1
         let lastResponseChunk:{[key:string]:string} = {}
         let streamAborted:boolean = abortSignal.aborted
         let receivedStreamingResult = false
@@ -1679,6 +2085,16 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         let streamingFlushPromise: Promise<void> | null = null
         let streamingFlushQueued = false
         let streamingFlushError: unknown = null
+        const writeStreamResult = (data: string) => {
+            const reply = live(true).chat.message[outputIndex(true)]
+            reply.data = data
+            if(trackGeneratedReply) reply.generatedReplyFingerprint = replyFingerprint(reply)
+            if(continuationSource) continuationSource.text = data
+            if(arg.continue && data !== beforeContinuation){
+                reply.generationInfo = generationInfo
+                markPendingContinuationApplied(reply, generationId)
+            }
+        }
         const clearStreamingFlushSchedule = () => {
             if(streamingFlushTimer !== null){
                 clearTimeout(streamingFlushTimer)
@@ -1704,14 +2120,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                         continue
                     }
                     if(deferStreamingPostProcessing){
-                        DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = reformatContent(prefix + nextResult)
-                        DBState.db.characters[selectedChar].reloadKeys += 1
+                        writeStreamResult(reformatContent(prefix + nextResult))
+                        live(true).char.reloadKeys += 1
                         continue
                     }
-                    let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + nextResult), 'editoutput', msgIndex)
-                    DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
+                    let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + nextResult), 'editoutput', outputIndex(true), undefined, { chat: live(true).chat, toggleSnapshot, signal: abortSignal, messageId: outputMessageId })
+                    writeStreamResult(result2.data)
                     emoChanged = result2.emoChanged
-                    DBState.db.characters[selectedChar].reloadKeys += 1
+                    live(true).char.reloadKeys += 1
                 } while(streamingFlushQueued || pendingStreamingResult !== null)
             })().finally(() => {
                 streamingFlushPromise = null
@@ -1752,25 +2168,25 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     throw error
                 }
                 if(readed.value){
-                    receivedStreamingResult = true
                     lastResponseChunk = readed.value
                     const firstChunkKey = Object.keys(lastResponseChunk)[0]
-                    result = lastResponseChunk[firstChunkKey]
-                    if(!result){
-                        result = ''
+                    let nextResult = lastResponseChunk[firstChunkKey] ?? ''
+                    if(settings.removeIncompleteResponse){
+                        nextResult = trimUntilPunctuation(nextResult)
                     }
-                    if(DBState.db.removeIncompleteResponse){
-                        result = trimUntilPunctuation(result)
-                    }
-                    if(coalesceStreamingDisplay){
-                        pendingStreamingResult = result
-                        scheduleStreamingDisplayFlush()
-                    }
-                    else{
-                        let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
-                        DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
-                        emoChanged = result2.emoChanged
-                        DBState.db.characters[selectedChar].reloadKeys += 1
+                    if(!arg.continue || nextResult.trim()){
+                        receivedStreamingResult = true
+                        result = nextResult
+                        if(coalesceStreamingDisplay){
+                            pendingStreamingResult = result
+                            scheduleStreamingDisplayFlush()
+                        }
+                        else{
+                            let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', outputIndex(true), undefined, { chat: live(true).chat, toggleSnapshot, signal: abortSignal, messageId: outputMessageId })
+                            writeStreamResult(result2.data)
+                            emoChanged = result2.emoChanged
+                            live(true).char.reloadKeys += 1
+                        }
                     }
                 }
                 if(readed.done){
@@ -1795,89 +2211,93 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 // A user Stop still post-processes the partial reply as before;
                 // only skip when the target message no longer exists (the
                 // character was deactivated elsewhere during a rebase).
-                if(deferStreamingPostProcessing && receivedStreamingResult && DBState.db.characters[selectedChar]?.chats?.[selectedChat]?.message?.[msgIndex]){
-                    let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
-                    DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
+                if(deferStreamingPostProcessing && receivedStreamingResult && live(true).chat.message[outputIndex(true)]){
+                    let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', outputIndex(true), undefined, { chat: live(true).chat, toggleSnapshot, signal: abortSignal, messageId: outputMessageId })
+                    writeStreamResult(result2.data)
                     emoChanged = result2.emoChanged
                 }
             }
             finally {
-                const target = DBState.db.characters[selectedChar]
-                if(target?.chats?.[selectedChat]){
-                    target.chats[selectedChat].isStreaming = false
-                    target.chats[selectedChat].activeStreamingDisplayOptimizationMode = undefined
-                    target.reloadKeys += 1
+                const target = resolveChatTarget(run.target)
+                if (owned() && target && !target.chat._placeholder) {
+                    if (arg.continue && outputMessageId) {
+                        const reply = target.chat.message.find(message => message.chatId === outputMessageId)
+                        if (reply) syncSelectedSwipe(reply)
+                    }
+                    target.chat.isStreaming = false
+                    target.chat.activeStreamingDisplayOptimizationMode = undefined
+                    target.char.reloadKeys += 1
                 }
                 void reader.cancel().catch(() => {})
             }
         }
 
         if(streamAborted || abortSignal.aborted){
-            if (realChatId) clearPendingSend(realChatId)
             return false
         }
+        if(continuationSource) outputIndex()
+        if(arg.continue && !receivedStreamingResult) return await finishEmptyContinuation()
 
-        DBState.db.characters[selectedChar].chats[selectedChat] = runCurrentChatFunction(DBState.db.characters[selectedChar].chats[selectedChat])
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]        
-        const triggerResult = await runTrigger(currentChar, 'output', {chat:currentChat})
-        if(triggerResult && triggerResult.chat){
-            currentChat = normalizeChat(triggerResult.chat)
-        }
+        continuationSource = undefined
+        runCurrentChatFunction(live().chat)
+        currentChat = live().chat
+        const triggerResult = await runOwnedTrigger('output')
         if(triggerResult && triggerResult.sendAIprompt){
             resendChat = true
         }
-        DBState.db.characters[selectedChar].chats[selectedChat] = currentChat
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
+        currentChat = live().chat
         const inlayMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
         const outputMessage = currentChat.message[inlayMessageIndex]
         if(outputMessage){
-            const inlayr = runInlayScreen(currentChar, outputMessage.data)
+            const inlayr = runInlayScreen(currentChar, outputMessage.data, run.target)
+            const swipeId = outputMessage.swipeId
             outputMessage.data = inlayr.text
-            DBState.db.characters[selectedChar].chats[selectedChat] = currentChat
             if(inlayr.promise){
                 const t = await inlayr.promise
-                currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
+                currentChat = live().chat
                 const asyncInlayMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
                 if(asyncInlayMessageIndex !== -1){
-                    currentChat.message[asyncInlayMessageIndex].data = t
-                    DBState.db.characters[selectedChar].chats[selectedChat] = currentChat
+                    const reply = currentChat.message[asyncInlayMessageIndex]
+                    if(!arg.continue || (reply.data === inlayr.text && reply.swipeId === swipeId)) reply.data = t
                 }
             }
         }
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
+        currentChat = live().chat
+        if (currentChat.message[outputIndex()].data !== beforeContinuation) run.messageId = outputMessageId
         const listenerMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
-        await runChatOutputListeners(currentChar, currentChat, selectedChar, selectedChat, listenerMessageIndex)
-        if(DBState.db.ttsAutoSpeech){
-            await sayTTS(currentChar, result)
+        await runChatOutputListeners(currentChar, currentChat, live().charIdx, live().chatIdx, listenerMessageIndex)
+        if(settings.ttsAutoSpeech && !abortSignal.aborted){
+            await sayTTS(currentChar, result, live().chat, toggleSnapshot, abortSignal)
         }
     }
     else{
         const msgs = (req.type === 'success') ? [['char',req.result]] as const 
                     : (req.type === 'multiline') ? req.result
                     : []
+        if(arg.continue && !msgs[0]?.[1]?.trim()) return await finishEmptyContinuation()
         let mrerolls:string[] = []
         let outputMessageIndex = -1
-        let outputMessageId: string | undefined
         for(let i=0;i<msgs.length;i++){
             let msg = msgs[i]
             let mess = msg[1]
-            let msgIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length
-            let result2 = await processScriptFull(nowChatroom, reformatContent(mess), 'editoutput', msgIndex)
+            let msgIndex = live().chat.message.length
+            let result2 = await processScriptFull(nowChatroom, reformatContent(mess), 'editoutput', msgIndex, undefined, { chat: live().chat, toggleSnapshot, signal: abortSignal, messageId: outputMessageId })
             if(i === 0 && arg.continue){
-                msgIndex -= 1
-                let beforeChat = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]
-                result2 = await processScriptFull(nowChatroom, reformatContent(beforeChat.data + mess), 'editoutput', msgIndex)
+                msgIndex = outputIndex()
+                let beforeChat = live().chat.message[msgIndex]
+                result2 = await processScriptFull(nowChatroom, reformatContent(beforeChat.data + mess), 'editoutput', msgIndex, undefined, { chat: live().chat, toggleSnapshot, signal: abortSignal, messageId: outputMessageId })
             }
-            if(DBState.db.removeIncompleteResponse){
+            live()
+            if(settings.removeIncompleteResponse){
                 result2.data = trimUntilPunctuation(result2.data)
             }
             result = result2.data
-            const inlayResult = runInlayScreen(currentChar, result)
+            const inlayResult = runInlayScreen(currentChar, result, run.target)
             result = inlayResult.text
             emoChanged = result2.emoChanged
             if(i === 0 && arg.continue){
                 // In place, keeping the original chatId — see the continue restamp note.
-                writeContinuedMessage(DBState.db.characters[selectedChar].chats[selectedChat].message, msgIndex, {
+                writeContinuedMessage(live().chat.message, outputIndex(), {
                     role: 'char',
                     data: result,
                     saying: currentChar.chaId,
@@ -1885,94 +2305,103 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     generationInfo,
                     promptInfo,
                 }, generationId)
+                if(continuationSource) continuationSource.text = result
                 if(inlayResult.promise){
                     const p = await inlayResult.promise
-                    DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = p
+                    live().chat.message[outputIndex()].data = p
+                    if(continuationSource) continuationSource.text = p
                 }
-                outputMessageIndex = msgIndex
-                outputMessageId = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]?.chatId
+                outputMessageIndex = outputIndex()
+                if (result !== beforeContinuation) run.messageId = outputMessageId
             }
             else if(i===0){
-                DBState.db.characters[selectedChar].chats[selectedChat].message.push({
+                live().chat.message.push({
                     role: msg[0],
                     data: result,
                     saying: currentChar.chaId,
                     time: Date.now(),
                     generationInfo,
+                    generatedReplyFingerprint: trackGeneratedReply ? replyFingerprint({ role: msg[0], data: result }) : undefined,
                     promptInfo,
                     chatId: generationId,
                 })
-                const ind = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
+                run.messageId = outputMessageId = generationId
                 if(inlayResult.promise){
                     const p = await inlayResult.promise
-                    DBState.db.characters[selectedChar].chats[selectedChat].message[ind].data = p
+                    live().chat.message[outputIndex()].data = p
                 }
                 mrerolls.push(result)
-                outputMessageIndex = ind
-                outputMessageId = DBState.db.characters[selectedChar].chats[selectedChat].message[ind]?.chatId
+                outputMessageIndex = outputIndex()
             }
             else{
                 mrerolls.push(result)
             }
-            DBState.db.characters[selectedChar].reloadKeys += 1
-            if(DBState.db.ttsAutoSpeech){
-                await sayTTS(currentChar, result)
+            live().char.reloadKeys += 1
+            if(settings.ttsAutoSpeech && !abortSignal.aborted){
+                await sayTTS(currentChar, result, live().chat, toggleSnapshot, abortSignal)
             }
         }
 
-        DBState.db.characters[selectedChar].chats[selectedChat] = runCurrentChatFunction(DBState.db.characters[selectedChar].chats[selectedChat])
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]        
+        if(continuationSource) outputIndex()
+        continuationSource = undefined
+        runCurrentChatFunction(live().chat)
+        currentChat = live().chat
 
-        const triggerResult = await runTrigger(currentChar, 'output', {chat:currentChat})
-        if(triggerResult && triggerResult.chat){
-            DBState.db.characters[selectedChar].chats[selectedChat] = normalizeChat(triggerResult.chat)
-        }
+        const triggerResult = await runOwnedTrigger('output')
         if(triggerResult && triggerResult.sendAIprompt){
             resendChat = true
         }
-        currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
+        currentChat = live().chat
         if(outputMessageId){
             outputMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
-            await runChatOutputListeners(currentChar, currentChat, selectedChar, selectedChat, outputMessageIndex)
+            await runChatOutputListeners(currentChar, currentChat, live().charIdx, live().chatIdx, outputMessageIndex)
         }
     }
 
     let needsAutoContinue = false
     const resultTokens = await tokenize(result) + (arg.usedContinueTokens || 0)
-    if(DBState.db.autoContinueMinTokens > 0 && resultTokens < DBState.db.autoContinueMinTokens){
+    if(settings.autoContinueMinTokens > 0 && resultTokens < settings.autoContinueMinTokens){
         needsAutoContinue = true
     }
 
-    if(DBState.db.autoContinueChat && (!isLastCharPunctuation(result))){
+    if(settings.autoContinueChat && (!isLastCharPunctuation(result))){
         //if result doesn't end with punctuation or special characters, auto continue
         needsAutoContinue = true
     }
 
     if(needsAutoContinue){
-        endGeneration(genKey, { keepPendingAbort: true, generationId })
-        return await sendChat(chatProcessIndex, {
+        return await nextLeg({
             responseStartedAt,
             chatAdditonalTokens: arg.chatAdditonalTokens,
             continue: true,
             signal: abortSignal,
-            usedContinueTokens: resultTokens
+            usedContinueTokens: resultTokens,
+            targetChaId: sendChaId,
+            targetChatId: sendChatId,
+            toggleSnapshot,
         })
     }
 
-    const igp = risuChatParser(DBState.db.igpPrompt ?? "")
+    const igp = risuChatParser(settings.igpPrompt ?? "", {
+        chara: currentChar,
+        chat: live().chat,
+        toggleSnapshot,
+    })
 
     // Stop can land while the output triggers above were still running.
     if(igp && !abortSignal.aborted){
         const igpFormated = parseChatML(igp)
         const rq = await requestChatData({
             formated: igpFormated,
-            bias: {}
+            bias: {},
+            currentChar,
+            currentChat: live().chat, toggleSnapshot, settings,
         },'emotion', abortSignal)
 
         if(!abortSignal.aborted && rq.type === 'success' && typeof rq.result === 'string'){
-            const msgs = DBState.db.characters[selectedChar].chats[selectedChat].message
-            if(msgs.length > 0){
-                msgs[msgs.length - 1].data += rq.result
+            const msgs = live().chat.message
+            if(outputIndex() >= 0){
+                msgs[outputIndex()].data += rq.result
             }
         }
     }
@@ -1982,7 +2411,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     if(generationInfo.stageTiming) {
         generationInfo.stageTiming.stage3 = stageTimings.stage3Duration
     }
-    setGenerationStage(genKey, 4)
+    setGenerationStage(genKey, 4, generationId)
     stageTimings.stage4Start = Date.now()
 
     if(resendChat){
@@ -1995,19 +2424,21 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             generationInfo.stageTiming.stage4 = stageTimings.stage4Duration
         }
         
-        const lastMessageIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
-        if(lastMessageIndex >= 0 && DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo) {
-            DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
+        const lastMessageIndex = outputIndex()
+        if(lastMessageIndex >= 0 && live().chat.message[lastMessageIndex].generationInfo) {
+            live().chat.message[lastMessageIndex].generationInfo = generationInfo
         }
         
-        endGeneration(genKey, { keepPendingAbort: true, generationId })
-        return await sendChat(chatProcessIndex, {
+        return await nextLeg({
             responseStartedAt,
-            signal: abortSignal
+            signal: abortSignal,
+            targetChaId: sendChaId,
+            targetChatId: sendChatId,
+            toggleSnapshot,
         })
     }
 
-    if(DBState.db.notification){
+    if(settings.notification){
         void (async () => {
             let termuxNotified = false
 
@@ -2045,6 +2476,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     })
                     noti.onclick = () => {
                         window.focus()
+                        void openChatTarget(run.target)
                     }
                 }
             } catch (error) {
@@ -2055,23 +2487,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
     if(req.special){
         if(req.special.emotion){
-            let charemotions = get(CharEmotion)
-            let currentEmotion = currentChar.emotionImages
-
-            let tempEmotion = charemotions[currentChar.chaId]
-            if(!tempEmotion){
-                tempEmotion = []
-            }
-            if(tempEmotion.length > 4){
-                tempEmotion.splice(0, 1)
-            }
+            const currentEmotion = currentChar.emotionImages
 
             for(const emo of currentEmotion){
                 if(emo[0] === req.special.emotion){
                     const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                    tempEmotion.push(emos)
-                    charemotions[currentChar.chaId] = tempEmotion
-                    CharEmotion.set(charemotions)
+                    live()
+                    appendEmotion(sendChaId, emos)
                     emoChanged = true
                     break
                 }
@@ -2086,17 +2508,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             let emotionList = currentEmotion.map((a) => {
                 return a[0]
             })
-            let charemotions = get(CharEmotion)
+            const tempEmotion = (get(CharEmotion)[sendChaId] ?? []).slice(-4)
 
-            let tempEmotion = charemotions[currentChar.chaId]
-            if(!tempEmotion){
-                tempEmotion = []
-            }
-            if(tempEmotion.length > 4){
-                tempEmotion.splice(0, 1)
-            }
-
-            if(DBState.db.emotionProcesser === 'embedding'){
+            if(settings.emotionProcesser === 'embedding'){
                 const hypaProcesser = new HypaProcesser()
                 await hypaProcesser.addText(emotionList.map((v) => 'emotion:' + v))
                 let searched = (await hypaProcesser.similaritySearchScored(result)).map((v) => {
@@ -2129,16 +2543,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 for(const emo of currentEmotion){
                     if(emo[0] === emoresult[0]){
                         const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                        tempEmotion.push(emos)
-                        charemotions[currentChar.chaId] = tempEmotion
-                        CharEmotion.set(charemotions)
+                        live()
+                        appendEmotion(sendChaId, emos)
                         break
                     }
                 }
 
                 
 
-                if (realChatId) clearPendingSend(realChatId)
                 return true
             }
 
@@ -2176,7 +2588,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             const promptbody:OpenAIChat[] = [
                 {
                     role:'system',
-                    content: `${DBState.db.emotionPrompt2 || "From the list below, choose a word that best represents a character's outfit description, action, or emotion in their dialogue. Prioritize selecting words related to outfit first, then action, and lastly emotion. Print out the chosen word."}\n\n list: ${shuffleArray(emotionList).join(', ')} \noutput only one word.`
+                    content: `${settings.emotionPrompt2 || "From the list below, choose a word that best represents a character's outfit description, action, or emotion in their dialogue. Prioritize selecting words related to outfit first, then action, and lastly emotion. Print out the chosen word."}\n\n list: ${shuffleArray(emotionList).join(', ')} \noutput only one word.`
                 },
                 {
                     role: 'user',
@@ -2196,11 +2608,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 formated: promptbody,
                 bias: emobias,
                 currentChar: currentChar,
+                currentChat: live().chat, toggleSnapshot, settings,
                 maxTokens: 30,
             }, 'emotion', abortSignal)
 
             if(rq.type === 'fail'){
-                if (realChatId) clearPendingSend(realChatId)
                 if(abortSignal.aborted){
                     return true
                 }
@@ -2208,7 +2620,6 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 return true
             }
             if(rq.type === 'streaming' || rq.type === 'multiline'){
-                if (realChatId) clearPendingSend(realChatId)
                 if(abortSignal.aborted){
                     return true
                 }
@@ -2225,9 +2636,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     for(const emo of currentEmotion){
                         if(emo[0] === emotion){
                             const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                            tempEmotion.push(emos)
-                            charemotions[currentChar.chaId] = tempEmotion
-                            CharEmotion.set(charemotions)
+                            live()
+                            appendEmotion(sendChaId, emos)
                             emotionSelected = true
                             break
                         }
@@ -2236,9 +2646,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                         for(const emo of currentEmotion){
                             if(emotion.includes(emo[0])){
                                 const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                                tempEmotion.push(emos)
-                                charemotions[currentChar.chaId] = tempEmotion
-                                CharEmotion.set(charemotions)
+                                live()
+                                appendEmotion(sendChaId, emos)
                                 emotionSelected = true
                                 break
                             }
@@ -2247,25 +2656,22 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                     if(!emotionSelected && emotionList.includes('neutral')){
                         const emo = currentEmotion[emotionList.indexOf('neutral')]
                         const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                        tempEmotion.push(emos)
-                        charemotions[currentChar.chaId] = tempEmotion
-                        CharEmotion.set(charemotions)
+                        live()
+                        appendEmotion(sendChaId, emos)
                         emotionSelected = true
                     }
                 } catch (error) {
                     throwError(language.errors.httpError + `${error}`)
-                    if (realChatId) clearPendingSend(realChatId)
                     return true
                 }
             }
             
-            if (realChatId) clearPendingSend(realChatId)
             return true
 
 
         }
         else if(currentChar.viewScreen === 'imggen'){
-            const msgs = DBState.db.characters[selectedChar].chats[selectedChat].message
+            const msgs = live().chat.message
             let msgStr = ''
             for(let i = (msgs.length - 1);i>=0;i--){
                 if(msgs[i].role === 'char'){
@@ -2278,7 +2684,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             }
 
 
-            await stableDiff(currentChar, msgStr)
+            await stableDiff(currentChar, msgStr, live().chat, toggleSnapshot, abortSignal)
         }
     }
 
@@ -2291,13 +2697,16 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         generationInfo.stageTiming.stage4 = stageTimings.stage4Duration
     }
     
-    const lastMessageIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
-    if(lastMessageIndex >= 0 && DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo) {
-        DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
+    const lastMessageIndex = outputIndex()
+    if(lastMessageIndex >= 0 && live().chat.message[lastMessageIndex].generationInfo) {
+        live().chat.message[lastMessageIndex].generationInfo = generationInfo
     }
 
-    if (realChatId) clearPendingSend(realChatId)
     return true
+}
+
+export function appendEmotion(chaId: string, entry: [string, string, number]) {
+    CharEmotion.update(m => ({ ...m, [chaId]: [...(m[chaId] ?? []).slice(-4), entry] }))
 }
 
 function systemizeChat(chat:OpenAIChat[]){

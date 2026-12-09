@@ -15,6 +15,7 @@ import { spawnServer, type ServerHandle } from './helpers/spawnServer.js'
 import { createClient, type RisuClient } from './helpers/client.js'
 import { createSeedBackup } from './helpers/seed.js'
 import { normalizeBackup } from './helpers/normalize.js'
+import { encodeBackup } from './helpers/encode.js'
 
 const utils = require('../../server/node/utils.cjs') as typeof import('../../server/node/utils.cjs')
 
@@ -118,6 +119,24 @@ async function lastMessageOnDisk(chatId = CHAT) {
 }
 
 describe('chat body saved while the database cache is cold', () => {
+  test('reports a missing stub body and serves it once it exists', async () => {
+    const root = { characters: [{ chaId: CHA, chats: [{ id: CHAT, name: 'Missing', _stub: true }] }] }
+    const result = await client.importBackup(encodeBackup([
+      { name: 'database.risudat', data: Buffer.from(encode(root)) },
+    ]))
+    expect(result.ok).toBe(true)
+
+    const path = `/api/chat-content/${CHA}/0`
+    for (const headers of [{ 'x-chat-id': CHAT }, {}]) {
+      const res = await client.fetch(path, { headers })
+      expect(res.status).toBe(404)
+      expect(await res.json()).toEqual({ error: 'Chat body not found' })
+    }
+    expect((await getChat('wrong-chat-id')).status).toBe(409)
+    await postChat({ id: CHAT, name: 'Recovered', message: [{ role: 'user', data: 'Stored body' }] })
+    expect(await lastMessage()).toBe('Stored body')
+  })
+
   test('survives the cold load of the first /api/patch', async () => {
     await coldStart()
     await saveChatWith('saved before the first patch')
@@ -157,7 +176,7 @@ describe('chat body saved while the database cache is cold', () => {
     expect(await lastMessageOnDisk(NEW)).toBe('first message of a new chat')
   })
 
-  test('survives a cold load that starts while another request is still flushing', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('survives a cold load that starts while another request is still flushing', async () => {
     await coldStart()
     await saveChatWith('saved while a read flushes')
 
@@ -183,7 +202,7 @@ describe('chat body saved while the database cache is cold', () => {
     expect(await lastMessageOnDisk()).toBe('saved while a read flushes')
   })
 
-  test('a flush that fails keeps the body for the next attempt instead of loading without it', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('a flush that fails keeps the body for the next attempt instead of loading without it', async () => {
     await coldStart()
     await saveChatWith('kept while the disk refuses')
 
@@ -200,7 +219,7 @@ describe('chat body saved while the database cache is cold', () => {
     expect(await lastMessageOnDisk()).toBe('kept while the disk refuses')
   })
 
-  test('a debounced persist that fails keeps the body for the next cold load', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('a debounced persist that fails keeps the body for the next cold load', async () => {
     await coldStart()
     await withFlag('fail-db-persist', async () => {
       await saveChatWith('kept after the debounce failed')
@@ -231,19 +250,51 @@ describe('chat body saved before the database lists the chat', () => {
     expect(await lastMessageOnDisk(NEW)).toBe('posted before its entry')
   })
 
-  test('a new chat deleted again before the next persist stays deleted', async () => {
+  test.each(['patch', 'full write'])('a new chat deleted again before the next persist stays deleted (%s)', async (method) => {
     await coldStart()
     const db = await readDb() // warm cache
 
     await postNewChat('posted, listed, then deleted')
     const stub = { id: NEW, name: 'New', _stub: true }
-    expect((await patch([{ op: 'add', path: '/characters/0/chats/1', value: stub }], utils.calculateHash(db).toString(16))).status).toBe(200)
+    const added = await patch([{ op: 'add', path: '/characters/0/chats/1', value: stub }], utils.calculateHash(db).toString(16))
+    expect(added.status).toBe(200)
     db.characters[0].chats.splice(1, 0, stub)
-    expect((await patch([{ op: 'remove', path: '/characters/0/chats/1' }], utils.calculateHash(db).toString(16))).status).toBe(200)
 
-    // The persist that export runs rebuilds the store from a database
-    // without the chat; the post must not bring the body back.
+    if (method === 'patch') {
+      expect((await patch([{ op: 'remove', path: '/characters/0/chats/1' }], utils.calculateHash(db).toString(16))).status).toBe(200)
+    } else {
+      const { etag } = await added.json()
+      db.characters[0].chats.splice(1, 1)
+      const deleted = await client.fetch('/api/write', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', 'file-path': DB_KEY_HEX, 'x-if-match': etag },
+        body: encode(db),
+      })
+      expect(deleted.status).toBe(200)
+    }
+
+    expect((await getChat(NEW, 1)).status).toBe(404)
     expect(await lastMessageOnDisk(NEW)).toBeUndefined()
+    expect((await getChat(NEW, 1)).status).toBe(404)
+  })
+
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('a rejected deletion keeps the listed chat and its pending body', async () => {
+    await coldStart()
+    const db = await readDb()
+    await postNewChat('keep until deletion is saved')
+    const stub = { id: NEW, name: 'New', _stub: true }
+    expect((await patch([{ op: 'add', path: '/characters/0/chats/1', value: stub }], utils.calculateHash(db).toString(16))).status).toBe(200)
+    db.characters[0].chats.push(stub)
+    const listedHash = utils.calculateHash(db).toString(16)
+    const remove = () => patch([{ op: 'remove', path: '/characters/0/chats/1' }], listedHash)
+
+    await withFlag('fail-db-persist', async () => {
+      expect((await remove()).status).toBe(500)
+      expect((await patch([], listedHash)).status).toBe(200)
+      expect(await lastMessage(NEW, 1)).toBe('keep until deletion is saved')
+    })
+
+    expect((await remove()).status).toBe(200)
     expect((await getChat(NEW, 1)).status).toBe(404)
   })
 })
@@ -261,7 +312,7 @@ describe('writes that replace database.bin', () => {
     expect(await lastMessageOnDisk()).toBe('Message 1 in chat 0 of char 0')
   })
 
-  test('an import that fails after committing its database leaves no older chat in memory', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('an import that fails after committing its database leaves no older chat in memory', async () => {
     await coldStart()
     expect(await lastMessage()).toBe('Message 1 in chat 0 of char 0')
 

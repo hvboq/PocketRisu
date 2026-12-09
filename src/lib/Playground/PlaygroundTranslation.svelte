@@ -3,6 +3,7 @@
     import { language } from "src/lang";
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
     import { clearLLMCache, runTranslator } from "src/ts/translator/translator";
+    import { notifyError } from "src/ts/alert";
     import Button from "../UI/GUI/Button.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { getLanguageCodes } from "src/ts/globalApi.svelte";
@@ -18,6 +19,7 @@
     let output = $state('')
     let outputLang = $state(userPreferedLang)
     let loading = $state(false)
+    let clearingCache = $state(false)
     let bulk = $state(false)
     let keepContext = $state(false)
     let bulkProgressText = $state('')
@@ -111,7 +113,7 @@
                     bulkProgressText += ` (previous ${await tokenize(prContext)} tokens)`
                 }
 
-                const translatedChunk = await runTranslator(preChunks[i], false, sourceLang, outputLang, {
+                const translatedChunk = await runTranslator(preChunks[i], false, outputLang, sourceLang, {
                     translatorNote: prContext ? `<Previous Content>${prContext.trim()}</Previous Content>\n${pvc}` : ""
                 })
                 if(keepContext){
@@ -139,7 +141,7 @@
             return
         }
         loading = true
-        output = await runTranslator(r, false, sourceLang, outputLang)   
+        output = await runTranslator(r, false, outputLang, sourceLang)
         loading = false
     } catch (error) {
         console.error(error)
@@ -152,8 +154,15 @@
         Translate
     {/if}
 </Button>
-<Button className="mt-4" onclick={() => {
-    clearLLMCache()
+<Button className="mt-4" disabled={clearingCache} onclick={async () => {
+    clearingCache = true
+    try {
+        await clearLLMCache()
+    } catch (error) {
+        notifyError(error)
+    } finally {
+        clearingCache = false
+    }
 }}>
-    Clear Cache
+    {clearingCache ? language.loading : language.clearTranslationCache}
 </Button>

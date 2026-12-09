@@ -125,6 +125,42 @@ describe('character archive', () => {
     expect(scan.totalMessages).toBe(12)
   })
 
+  test('guarded inlay deletion preserves editor and submitted draft attachments', async () => {
+    const editor = 'guarded-editor'
+    const submitted = 'guarded-submitted'
+    const unused = 'guarded-unused'
+    const draftKey = `drafts/${KEEP}/b-chat-0`
+    const submissionKey = `${draftKey}/submitted/pending-message`
+    const write = (key: string, data: unknown) => client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'file-path': hex(key), 'content-type': 'application/octet-stream' },
+      body: Buffer.from(JSON.stringify(data)),
+    })
+    const removeDraft = (key: string) => client.fetch('/api/remove', { headers: { 'file-path': hex(key) } })
+    try {
+      for (const id of [editor, submitted, unused]) {
+        const asset = { name: id, ext: 'png', type: 'image', data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' }
+        expect((await write(`inlay/${id}`, asset)).status).toBe(200)
+      }
+      expect((await write(draftKey, { m: '', t: '', files: [editor] })).status).toBe(200)
+      expect((await write(submissionKey, { m: '', t: '', files: [submitted] })).status).toBe(200)
+      const removal = await client.fetch('/api/inlays/remove-with-draft-check', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ids: [editor, unused, submitted] }),
+      })
+      expect(removal.status).toBe(200)
+      expect(await removal.json()).toEqual({ removed: [unused], referenced: [editor, submitted] })
+      const list = await client.fetch('/api/list', { headers: { 'key-prefix': 'inlay/' } })
+      const { content } = await list.json() as { content: string[] }
+      expect(content).toEqual(expect.arrayContaining([`inlay/${editor}`, `inlay/${submitted}`]))
+      expect(content).not.toContain(`inlay/${unused}`)
+    } finally {
+      await removeDraft(draftKey)
+      await removeDraft(submissionKey)
+    }
+  })
+
   test('archive writes a verified payload without touching the client view', async () => {
     const before = await readDb()
     const res = await client.fetch(`/api/characters/${ARCH}/archive`, { method: 'POST' })

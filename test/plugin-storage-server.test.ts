@@ -14,7 +14,7 @@
  */
 import { describe, test, expect, afterAll } from 'vitest'
 import { createHash } from 'node:crypto'
-import { writeFile, rm } from 'node:fs/promises'
+import { access, writeFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Packr } from 'msgpackr'
@@ -55,8 +55,8 @@ function saveFolderZip(entries: Record<string, Buffer>) {
 const servers: ServerHandle[] = []
 afterAll(async () => { await Promise.allSettled(servers.map(s => s.cleanup())) })
 
-async function boot(env: Record<string, string> = {}) {
-    const srv = await spawnServer({ env })
+async function boot(env: Record<string, string> = {}, startupTimeoutMs?: number) {
+    const srv = await spawnServer({ env, startupTimeoutMs })
     servers.push(srv)
     const client = await createClient(srv.port, srv.password)
     return { srv, client }
@@ -133,9 +133,19 @@ async function restoreSnapshot(client: RisuClient, key: string) {
 // Snapshot keys are timestamped at 100ms resolution — space them out.
 const tick = () => new Promise(r => setTimeout(r, 250))
 
+test('removes the fixture directory when server startup times out', async () => {
+    let fixtureDirectory!: string
+    await expect(spawnServer({
+        startupTimeoutMs: 1,
+        seedSave: async saveDir => { fixtureDirectory = path.dirname(saveDir) },
+    })).rejects.toThrow('Server did not start')
+    await expect(access(fixtureDirectory)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
 describe('F1: snapshots carry plugin storage', () => {
+    // Allow extra time for a cold server start plus the snapshot round trips.
     test('restore reproduces the snapshot-time set; rotation/delete drop the rows', async () => {
-        const { client } = await boot({ POCKETRISU_BACKUP_INTERVAL_MS: '0' })
+        const { client } = await boot({ POCKETRISU_BACKUP_INTERVAL_MS: '0' }, 20_000)
 
         // Import → cold decode → forced PRE-split snapshot S1 (data in blob,
         // no plugin rows) → migration.
@@ -235,7 +245,32 @@ describe('F1: snapshots carry plugin storage', () => {
         expect(await listKv(client, BLOB_PREFIX)).toEqual([`${BLOB_PREFIX}${sha('A')}`, `${BLOB_PREFIX}${sha('F')}`].sort())
         // Live rows unaffected by rotation.
         expect((await indexKeys(client)).keys).toEqual(['a', 'f'])
-    })
+    }, 25_000)
+
+    test('rejects unreadable snapshots without replacing the database or plugin data', async () => {
+        const { client } = await boot()
+        const live = dbBlob({}, { characters: [{ chaId: 'live', name: 'Still here', chats: [] }] })
+        await writeKv(client, DB_KEY, live)
+        await writePluginKey(client, 'keep', 'kept value')
+
+        const badSnapshots = [
+            ['database/dbbackup-1.bin', Buffer.alloc(5, 0xc1)],
+            ['database/dbbackup-2.bin', Buffer.concat([MAGIC_RAW, packr.encode('not a database object')])],
+            ['database/dbbackup-3.bin', Buffer.from('RISUSAVE\0')],
+            ['database/dbbackup-4.bin', Buffer.from('RISUSAVE\0\x01\0\x04root\x02\0\0\0{}\x02\0')],
+            ['database/dbbackup-5.bin', Buffer.from('RISUSAVE\0\x01\0\x04root\x02\0\0\0[]')],
+        ] as const
+        for (const [key, bytes] of badSnapshots) {
+            await writeKv(client, key, bytes)
+            const res = await client.fetch('/api/db/snapshots/restore', {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key }),
+            })
+            expect(res.status).toBe(422)
+            expect(await res.json()).toMatchObject({ error: expect.stringContaining('Invalid database snapshot') })
+            expect((await readDb(client)).characters).toMatchObject([{ chaId: 'live', name: 'Still here' }])
+            expect(await readPluginKey(client, 'keep')).toBe('kept value')
+        }
+    }, 15_000)
 
     test('R1: a malformed snapshot key is rejected by delete/restore and nothing is deleted', async () => {
         const { client } = await boot({ POCKETRISU_BACKUP_INTERVAL_MS: '0' })

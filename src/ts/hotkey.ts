@@ -2,15 +2,20 @@ import { get } from "svelte/store"
 import { alertClear, alertMd, alertSelect, alertWait, doingAlert } from "./alert"
 import { getDatabase, getCurrentCharacter, getCurrentChat } from "./storage/database.svelte"
 import { setChatMemoryPreset } from "./process/memory/memoryPresets"
-import { alertStore, DBState, MobileGUIStack, MobileSideBar, openPersonaList, personaSelectCallback, openPresetList, openModelPresetList, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, OpenRealmStore, PlaygroundStore, QuickSettings, SafeModeStore, selectedCharID, settingsOpen } from "./stores.svelte"
+import { activityPanelOpen, openCharacterManager, alertStore, DBState, MobileGUIStack, MobileSideBar, openPersonaList, personaSelectCallback, openPresetList, openModelPresetList, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, OpenRealmStore, PlaygroundStore, QuickSettings, SafeModeStore, selectedCharID, settingsOpen } from "./stores.svelte"
 import { language } from "src/lang"
 import { updateTextThemeAndCSS } from "./gui/colorscheme"
 import { defaultHotkeys } from "./defaulthotkeys"
-import { doingChat, previewBody, sendChat } from "./process/index.svelte"
-import { endAllGenerations } from "./process/generationState"
+import { sendChat } from "./process/index.svelte"
+import { chatGenKey, generationStates, isCharacterGenerating } from "./process/generationState"
 import { RISU_SIDEBAR_DRAG_TYPE } from "./dragTypes"
 import { openSettings, SettingsRoute, SystemTab } from "./routing"
-import { deselectCharacter } from "./characters"
+import { unreadReplies } from './status/replyActivity'
+import { chatSyncConflicts } from './status/chatSyncConflict'
+import { requestStatuses } from './status/requestStatus'
+import { selectNextAttentionTarget, showConversation } from 'src/lib/UI/GUI/conversationActivity'
+import { captureSendTarget } from './process/sendTarget'
+import { changeChar, deselectCharacter } from "./characters"
 
 export function initHotkey(){
     document.addEventListener('keydown', async (ev) => {
@@ -105,13 +110,7 @@ export function initHotkey(){
                     if(currentIndex <= 0){
                         return
                     }
-                    selectedCharID.set(sorted[currentIndex - 1].i)
-                    try {
-                        const char = database.characters[sorted[currentIndex - 1].i]
-                        if (char?.chaId) {
-                            localStorage.setItem('risu-last-active-character', char.chaId)
-                        }
-                    } catch {}
+                    void changeChar(sorted[currentIndex - 1].i)
                     PlaygroundStore.set(0)
                     OpenRealmStore.set(false)
                     break
@@ -126,15 +125,31 @@ export function initHotkey(){
                     }
                     // currentIndex === -1 (nothing selected) intentionally falls through
                     // to sorted[0], matching the previous behaviour.
-                    selectedCharID.set(sorted[currentIndex + 1].i)
-                    try {
-                        const char = database.characters[sorted[currentIndex + 1].i]
-                        if (char?.chaId) {
-                            localStorage.setItem('risu-last-active-character', char.chaId)
-                        }
-                    } catch {}
+                    void changeChar(sorted[currentIndex + 1].i)
                     PlaygroundStore.set(0)
                     OpenRealmStore.set(false)
+                    break
+                }
+                case 'activityPanel': {
+                    if (ev.isComposing || ev.keyCode === 229 || ev.repeat || doingAlert() ||
+                        document.querySelector('[aria-modal="true"][data-state="open"]:not([data-activity-panel])')) return
+                    activityPanelOpen.update((v) => !v)
+                    break
+                }
+                case 'nextUnreadChat': {
+                    if (ev.isComposing || ev.keyCode === 229 || ev.repeat || isTypingTarget(document.activeElement) || doingAlert() ||
+                        get(activityPanelOpen) || get(openCharacterManager) ||
+                        document.querySelector('[aria-modal="true"][data-state="open"]')) return
+                    const currentChar = getCurrentCharacter()
+                    const currentChat = getCurrentChat()
+                    const target = selectNextAttentionTarget({
+                        unread: get(unreadReplies),
+                        conflicts: get(chatSyncConflicts),
+                        statuses: get(requestStatuses),
+                        generations: get(generationStates),
+                        current: { chaId: currentChar?.chaId, chatId: currentChat?.id },
+                    })
+                    if (target) void showConversation(target)
                     break
                 }
                 case 'quickMenu':{
@@ -142,17 +157,23 @@ export function initHotkey(){
                     break
                 }
                 case 'previewRequest':{
-                    if(get(doingChat) && get(selectedCharID) !== -1){
+                    const currentChar = getCurrentCharacter()
+                    if(currentChar && isCharacterGenerating(currentChar.chaId, currentChar.chats?.map((c) => chatGenKey(c?.id)))){
                         // Consumed (break → preventDefault below) so the key
                         // does not leak to the browser's default action.
                         break
                     }
+                    const { chaId: targetChaId, chatId: targetChatId } = captureSendTarget()
+                    if (!targetChatId) break
+                    const previewOut: { body?: string } = {}
                     alertWait("Loading...")
                     ev.preventDefault()
                     ev.stopPropagation()
                     try {
                         const ok = await sendChat(-1, {
-                            previewPrompt: true
+                            previewPrompt: true, previewOut,
+                            targetChaId,
+                            targetChatId,
                         })
                         if(ok === false){
                             // sendChat reported the failure itself (error
@@ -164,7 +185,7 @@ export function initHotkey(){
 
                         let md = ''
                         md += '### Prompt\n'
-                        md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
+                        md += '```json\n' + JSON.stringify(JSON.parse(previewOut.body), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
                         alertMd(md)
                     } catch (error) {
                         // alertWait above opens a deliberately non-closable dialog
@@ -173,10 +194,6 @@ export function initHotkey(){
                         // user trapped in it until a reload.
                         alertClear()
                         throw error
-                    } finally {
-                        // Without this a throw from sendChat/JSON.parse left the
-                        // generation state locked.
-                        endAllGenerations()
                     }
                     return
                 }
@@ -318,19 +335,19 @@ export async function quickMenu(){
 }
 
 export function hotkeyMatches(hotkey: typeof DBState.db.hotkeys[number], ev: KeyboardEvent): boolean {
-    if(!hotkey){
+    if (!hotkey || !hotkey.key) {
         return false
     }
 
-    hotkey.ctrl = hotkey.ctrl ?? false
-    hotkey.alt = hotkey.alt ?? false
-    hotkey.shift = hotkey.shift ?? false
+    const ctrl = hotkey.ctrl ?? false
+    const alt = hotkey.alt ?? false
+    const shift = hotkey.shift ?? false
 
-    if(hotkey.ctrl !== ev.ctrlKey) return false
-    if(hotkey.alt !== ev.altKey) return false
-    if(hotkey.shift !== ev.shiftKey) return false
-    if(hotkey.key.toLowerCase() !== ev.key.toLowerCase()) return false
-    if(!hotkey.ctrl && !hotkey.alt && !hotkey.shift){
+    if (ctrl !== ev.ctrlKey) return false
+    if (alt !== ev.altKey) return false
+    if (shift !== ev.shiftKey) return false
+    if (hotkey.key.toLowerCase() !== ev.key.toLowerCase()) return false
+    if (!ctrl && !alt && !shift) {
         return !isTypingTarget(document.activeElement)
     }
     return true

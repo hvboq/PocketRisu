@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
 import { ModelPresetAdapterError } from './error'
-import { resolveWireModelId } from './wireInvariants'
+import { modelPresetCacheKey, resolveWireModelId } from './wireInvariants'
 
 function makeSnapshot(overrides: Partial<ResolvedModelProfileSnapshot> = {}): ResolvedModelProfileSnapshot {
     return {
@@ -173,4 +173,15 @@ describe('resolveWireModelId', () => {
         })
         expect(() => resolveWireModelId(preset)).toThrowError(ModelPresetAdapterError)
     })
+})
+
+test('keys cached responses by the model actually selected within a preset', () => {
+    const preset = makePreset({ profileSnapshot: makeSnapshot({ modelId: 'default-model' }) })
+    expect(modelPresetCacheKey(preset)).toEqual(['preset-1', 0, 'default-model'])
+
+    preset.userValues.modelId = 'edited-model'
+    expect(modelPresetCacheKey(preset)).toEqual(['preset-1', 0, 'edited-model'])
+
+    preset.userValues.modelId = ''
+    expect(modelPresetCacheKey(preset)).toEqual(['preset-1', 0, null])
 })

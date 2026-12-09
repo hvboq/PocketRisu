@@ -18,7 +18,7 @@ futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["io"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 rmpv = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ryu-js = "1"

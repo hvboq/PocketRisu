@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, untrack } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { Collapsible } from 'bits-ui'
   import { ChevronDown as ChevronDownIcon, ChevronLeft, ChevronRight, Funnel as FilterIcon, X, Download, Trash2, Info, ImageIcon } from '@lucide/svelte'
@@ -16,8 +16,8 @@
     getCharacterChatIndex,
     getInlayAssetBlob,
     listInlayExplorerItems,
-    removeInlayAsset,
     removeInlayAssets,
+    removeInlayAssetsWithDraftCheck,
     scanInlayReferences,
     type CharacterChatIndexItem,
     type InlayExplorerItem,
@@ -38,7 +38,8 @@
   let allItems = $state<InlayExplorerItem[]>([])
   let characterIndex = $state<CharacterChatIndexItem[]>([])
   let displayCount = $state(PAGE_SIZE)
-  let loading = $state(true)
+  let loading = $state(false)
+  let loadError = $state<string | null>(null)
   let paging = $state(false)
   let galleryScrollContainer: HTMLDivElement | null = $state(null)
   let loadMoreSentinel: HTMLDivElement | null = $state(null)
@@ -245,7 +246,6 @@
   // drive a delete: rescan now and keep only ids that still have no reference.
   // Returns null when the scan failed (caller aborts).
   const keepUnreferenced = async (ids: string[]): Promise<string[] | null> => {
-    if (specialFilter !== 'orphan-message') return ids
     try {
       scanResult = await scanInlayReferences()
     } catch (error) {
@@ -259,37 +259,70 @@
     return ids.filter((id) => !referenced.includes(id))
   }
 
+  const removeAssets = async (ids: string[], protectReferences: boolean) => {
+    try {
+      if (!protectReferences) {
+        const removed = await removeInlayAssets(ids)
+        const failed = ids.length - removed.length
+        if (failed > 0) notifyError(language.playground.inlayDeleteFailed.replace('{count}', String(failed)))
+        return removed
+      }
+      const { removed, referenced } = await removeInlayAssetsWithDraftCheck(ids)
+      if (referenced.length > 0) {
+        if (scanResult) {
+          const refCounts = Object.assign(Object.create(null), scanResult.refCounts)
+          for (const id of referenced) refCounts[id] = Math.max(refCounts[id] ?? 0, 1)
+          scanResult = { ...scanResult, refCounts }
+        }
+        notifyInfo(language.playground.inlayDeleteSkippedReferenced.replace('{count}', referenced.length.toString()))
+      }
+      return removed
+    } catch (error) {
+      notifyError(`${error}`)
+      return []
+    }
+  }
+
   const deleteAsset = async (id: string, name: string) => {
+    const protectReferences = specialFilter === 'orphan-message'
     if (!(await alertConfirm(language.playground.inlayDeleteConfirm.replace('{name}', name)))) return
-    const kept = await keepUnreferenced([id])
+    const kept = protectReferences ? await keepUnreferenced([id]) : [id]
     if (kept === null || kept.length === 0) return
-    await removeInlayAsset(id)
+    if (!(await removeAssets(kept, protectReferences)).includes(id)) return
+    const nextItem = viewerId === id ? (sortedItems[viewerIndex + 1] ?? sortedItems[viewerIndex - 1]) : null
     selection.delete(id)
     allItems = allItems.filter((item) => item.id !== id)
     if (viewerId === id) {
-      const currentIndex = sortedItems.findIndex((item) => item.id === id)
-      const nextItem = sortedItems[currentIndex + 1] ?? sortedItems[currentIndex - 1] ?? null
       if (nextItem) openViewer(nextItem.id)
       else closeViewer()
     }
   }
 
   const deleteSelected = async () => {
-    if (selection.size === 0) return
-    if (!(await alertConfirm(language.playground.inlayDeleteMultipleConfirm.replace('{count}', selection.size.toString())))) return
-    let ids = allItems.filter((item) => selection.has(item.id)).map((item) => item.id)
-    const kept = await keepUnreferenced(ids)
+    const ids = filteredItems.filter((item) => selection.has(item.id)).map((item) => item.id)
+    if (ids.length === 0) return
+    const protectReferences = specialFilter === 'orphan-message'
+    if (!(await alertConfirm(language.playground.inlayDeleteMultipleConfirm.replace('{count}', String(ids.length))))) return
+    const kept = protectReferences ? await keepUnreferenced(ids) : ids
     if (kept === null) return
-    ids = kept
-    if (ids.length === 0) { selection.clear(); return }
-    await removeInlayAssets(ids)
-    const removed = new Set(ids)
-    allItems = allItems.filter((item) => !removed.has(item.id))
-    if (viewerId && removed.has(viewerId)) closeViewer()
-    selection.clear()
+    const removed = new Set(kept.length > 0 ? await removeAssets(kept, protectReferences) : [])
+    if (removed.size > 0) {
+      allItems = allItems.filter((item) => !removed.has(item.id))
+      if (removed.has(viewerId)) closeViewer()
+    }
+    for (const id of protectReferences ? ids : removed) selection.delete(id)
   }
 
   // --- Effects ---
+  $effect(() => {
+    const filteredIds = new Set(filteredItems.map((item) => item.id))
+    untrack(() => {
+      for (const id of selection) {
+        if (!filteredIds.has(id)) selection.delete(id)
+      }
+    })
+  })
+
   $effect(() => {
     characterFilter
     const validChatIds = availableChats.map((chat) => chat.id)
@@ -385,14 +418,18 @@
   })
 
   const loadAssets = async () => {
+    if (loading) return
     loading = true
-    const [items, index] = await Promise.all([
-      listInlayExplorerItems(),
-      Promise.resolve(getCharacterChatIndex()),
-    ])
-    allItems = items
-    characterIndex = index
-    loading = false
+    loadError = null
+    try {
+      const items = await listInlayExplorerItems()
+      characterIndex = getCharacterChatIndex()
+      allItems = items
+    } catch (error) {
+      loadError = error instanceof Error ? error.message : String(error)
+    } finally {
+      loading = false
+    }
   }
   loadAssets()
 </script>
@@ -414,9 +451,11 @@
   {:else}
     <header class="shrink-0 flex flex-col gap-3 bg-bgcolor pb-4">
       <div class="flex flex-wrap gap-3 items-center">
-        <span class="text-textcolor2 text-sm">
-          {language.playground.inlayTotalAssets.replace('{count}', filteredItems.length.toString())}
-        </span>
+        {#if !loading && loadError === null}
+          <span class="text-textcolor2 text-sm">
+            {language.playground.inlayTotalAssets.replace('{count}', filteredItems.length.toString())}
+          </span>
+        {/if}
     {#if scanning}<span class="text-textcolor2 text-sm">{language.playground.inlayScanning}</span>{/if}
         <div class="flex gap-2 ml-auto">
           {#if hasSelection}
@@ -487,9 +526,15 @@
 
     <div bind:this={galleryScrollContainer} class="flex-1 min-h-0 overflow-y-auto pr-1 pb-4">
       {#if loading}
-        <div class="min-h-full flex flex-col items-center justify-center gap-4">
+        <div role="status" class="min-h-full flex flex-col items-center justify-center gap-4">
           <div class="w-12 h-12 border-4 border-darkborderc border-t-borderc rounded-full animate-spin"></div>
           <p class="text-textcolor2 text-sm">{language.playground.inlayLoadingMore}</p>
+        </div>
+      {:else if loadError !== null}
+        <div class="min-h-full flex flex-col items-center justify-center text-center gap-3">
+          <p role="alert">{language.playground.inlayLoadFailed}</p>
+          {#if loadError}<p class="text-textcolor2 text-sm">{loadError}</p>{/if}
+          <ShButton onclick={loadAssets} variant="default" size="sm">{language.playground.inlayRetryLoad}</ShButton>
         </div>
       {:else if filteredItems.length === 0}
         <div class="min-h-full flex flex-col items-center justify-center text-center text-textcolor2">

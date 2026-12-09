@@ -343,3 +343,19 @@ describe('render timer', () => {
         expect(get(requestStatuses).get('g1')?.phase).toBe('background')
     })
 })
+
+it('retains run and room identity as interleaved requests change phase', () => {
+    vi.useFakeTimers()
+    for (const owner of ['a', 'b']) {
+        startStatus('leg-' + owner, { kind: 'main', label: 'preset', now: 1, runId: 'run-' + owner,
+            chaId: owner, chatId: 'room-' + owner, chatName: 'Room ' + owner, charName: 'Char ' + owner })
+    }
+    markPhase('leg-b', 'responding', 2)
+    endStatus('leg-a', 'aborted', { now: 3 })
+    for (const owner of ['a', 'b']) {
+        expect(get(requestStatuses).get('leg-' + owner)).toMatchObject({
+            chaId: owner, chatId: 'room-' + owner, runId: 'run-' + owner, chatName: 'Room ' + owner,
+            charName: 'Char ' + owner, phase: owner === 'a' ? 'aborted' : 'responding',
+        })
+    }
+})

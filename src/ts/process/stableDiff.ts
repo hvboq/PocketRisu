@@ -1,3 +1,4 @@
+import type { Chat } from '../storage/database.svelte'
 import { get } from "svelte/store"
 import { getDatabase, type character } from "../storage/database.svelte"
 import { requestChatData } from "./request/request"
@@ -22,7 +23,7 @@ function describeFormData(formData: FormData): string {
     return `FormData(${parts.join(', ')})`
 }
 
-export async function stableDiff(currentChar:character,prompt:string){
+export async function stableDiff(currentChar:character,prompt:string, currentChat?: Chat, toggleSnapshot?: Record<string, string>, signal?: AbortSignal){
     let db = getDatabase()
 
     if(db.sdProvider === ''){
@@ -47,13 +48,14 @@ export async function stableDiff(currentChar:character,prompt:string){
 
     const rq = await requestChatData({
         formated: promptbody,
-        currentChar: currentChar,
+        currentChar, currentChat, toggleSnapshot,
         temperature: 0.2,
         maxTokens: 300,
         bias: {},
         useStreaming: false,
         noMultiGen: true
-    }, 'submodel')
+    }, 'submodel', signal)
+    if (signal?.aborted) return false
 
 
     if(rq.type === 'fail'){
@@ -71,7 +73,7 @@ export async function stableDiff(currentChar:character,prompt:string){
     const genPrompt = currentChar.newGenData.prompt.replaceAll('{{slot}}', r)
     const neg = currentChar.newGenData.negative
 
-    return await generateAIImage(genPrompt, currentChar, neg, '')
+    return await generateAIImage(genPrompt, currentChar, neg, '', { signal })
 }
 
 export async function generateAIImage(genPrompt:string, currentChar:character, neg:string, returnSdData:string, options?:ImageGenerationOptions):Promise<string|false>{
@@ -115,12 +117,11 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                 }
             }
             else if(da.ok){
-                let charemotions = get(CharEmotion)
+                if (options?.signal?.aborted) return false
                 const img = `data:image/png;base64,${da.data.images[0]}`
                 console.log(img)
                 const emos:[string, string,number][] = [[img, img, Date.now()]]
-                charemotions[currentChar.chaId] = emos
-                CharEmotion.set(charemotions)
+                CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
             }
             else{
                 notifyError(JSON.stringify(da.data))
@@ -388,11 +389,10 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             }
 
             else if(da.ok){
-                let charemotions = get(CharEmotion)
+                if (options?.signal?.aborted) return false
                 const img = await processZip(da.data);
                 const emos:[string, string,number][] = [[img, img, Date.now()]]
-                charemotions[currentChar.chaId] = emos
-                CharEmotion.set(charemotions)
+                CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
             }
             else{
                 notifyError(Buffer.from(da.data).toString())
@@ -435,7 +435,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
         }
 
         else if(da.ok){
-            let charemotions = get(CharEmotion)
+            if (options?.signal?.aborted) return false
             let img = da?.data?.data?.[0]?.b64_json
             if(!img){
                 notifyError(JSON.stringify(da.data))
@@ -443,8 +443,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             }
             img = `data:image/png;base64,${img}`
             const emos:[string, string,number][] = [[img, img, Date.now()]]
-            charemotions[currentChar.chaId] = emos
-            CharEmotion.set(charemotions)
+            CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
         }
         else{
             notifyError(Buffer.from(da.data).toString())
@@ -514,11 +513,10 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             return `data:image/png;base64,${Buffer.from(res).toString('base64')}`
         }
 
-        let charemotions = get(CharEmotion)
+        if (options?.signal?.aborted) return false
         const img = `data:image/png;base64,${Buffer.from(res).toString('base64')}`
         const emos:[string, string,number][] = [[img, img, Date.now()]]
-        charemotions[currentChar.chaId] = emos
-        CharEmotion.set(charemotions)
+        CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
         return returnSdData
 
 
@@ -628,11 +626,10 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                 return `data:image/png;base64,${img64}`
             }
             else {
-                let charemotions = get(CharEmotion)
+                if (options?.signal?.aborted) return false
                 const img = `data:image/png;base64,${img64}`
                 const emos:[string, string,number][] = [[img, img, Date.now()]]
-                charemotions[currentChar.chaId] = emos
-                CharEmotion.set(charemotions)
+                CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
             }
 
             return returnSdData
@@ -697,10 +694,9 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             return image
         }
         else{
-            let charemotions = get(CharEmotion)
+            if (options?.signal?.aborted) return false
             const emos:[string, string,number][] = [[image, image, Date.now()]]
-            charemotions[currentChar.chaId] = emos
-            CharEmotion.set(charemotions)
+            CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
         }
     }
     if(db.sdProvider === 'Imagen') {
@@ -797,7 +793,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
         }
 
         if(da.ok){
-            let charemotions = get(CharEmotion)
+            if (options?.signal?.aborted) return false
             let img = da?.data?.data?.[0]?.b64_json
             if(!img){
                 notifyError(JSON.stringify(da.data))
@@ -805,8 +801,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
             }
             img = `data:image/png;base64,${img}`
             const emos:[string, string,number][] = [[img, img, Date.now()]]
-            charemotions[currentChar.chaId] = emos
-            CharEmotion.set(charemotions)
+            CharEmotion.update(current => ({ ...current, [currentChar.chaId]: emos }))
         }
         else{
             notifyError(JSON.stringify(da.data))
@@ -963,9 +958,8 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
                 }
                 // default mode
                 else {
-                    let charemotions = get(CharEmotion)
-                    charemotions[currentChar.chaId] = [[img, img, Date.now()]]
-                    CharEmotion.set(charemotions)
+                    if (options?.signal?.aborted) return false
+                    CharEmotion.update(current => ({ ...current, [currentChar.chaId]: [[img, img, Date.now()]] }))
                     return returnSdData
                 }
             }
@@ -984,6 +978,7 @@ export async function generateAIImage(genPrompt:string, currentChar:character, n
 export type ImageOrientation = 'landscape' | 'portrait'
 
 export interface ImageGenerationOptions {
+    signal?: AbortSignal
     orientation?: ImageOrientation
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { mergeServerDbWithTrackedLocalChanges, withTrackedCharacters, hasAmbiguousCharacterIds } from './rebaseMerge'
+import { computeClientChatBodyDigest } from './chatBodyDigest'
 
 const clone = <T,>(value: T): T => structuredClone(value)
 const passChats = (chats: any[]) => chats
@@ -229,5 +230,266 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
 
         const kept = mergeServerDbWithTrackedLocalChanges(server, local, { ...toSave(), plugins: false } as any, clone, passChats)
         expect(kept.mergedDb.plugins).toEqual([{ name: 'server-plugin' }])
+    })
+})
+
+describe('mergeServerDbWithTrackedLocalChanges — baseline 3-way collections, chat ordering & remote archive skip (#phase10)', () => {
+    const basePreset1 = { id: 'p1', name: 'P1', mainPrompt: 'base' }
+    const basePreset2 = { id: 'p2', name: 'P2', mainPrompt: 'p2' }
+    const mod1 = { id: 'm1', name: 'M1', lorebook: [] }
+    const plug1 = { name: 'pl1', script: 'v1' }
+
+    test('merges presets, modules, and plugins by identity preserving server additions and remapping botPresetsId', () => {
+        const baseline = {
+            botPresets: [basePreset1, basePreset2],
+            botPresetsId: 1,
+            modules: [mod1],
+            plugins: [plug1],
+            characters: [],
+        } as any
+        const server = {
+            botPresets: [{ id: 'p0', name: 'P0' }, basePreset1, basePreset2, { id: 'p3', name: 'P3' }],
+            botPresetsId: 2,
+            modules: [mod1, { id: 'm2', name: 'M2' }],
+            plugins: [plug1, { name: 'pl2', script: 's2' }],
+            characters: [],
+        } as any
+        const local = {
+            botPresets: [{ ...basePreset1, mainPrompt: 'edited-p1' }, basePreset2],
+            botPresetsId: 0,
+            modules: [{ ...mod1, name: 'M1-edited' }],
+            plugins: [{ ...plug1, script: 'local-v1' }],
+            characters: [],
+        } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave({ botPreset: true, modules: true, plugins: true }) as any,
+            clone, passChats, new Set(), baseline, (v) => v, [], true,
+        )
+        expect(mergedDb.botPresets.map((p: any) => p.id)).toEqual(['p0', 'p1', 'p2', 'p3'])
+        expect(mergedDb.botPresets[1].mainPrompt).toBe('edited-p1')
+        expect(mergedDb.botPresetsId).toBe(1) // followed p1 by identity despite server prepend p0
+        expect(mergedDb.modules.map((m: any) => [m.id, m.name])).toEqual([['m1', 'M1-edited'], ['m2', 'M2']])
+        expect((mergedDb as any).plugins.map((p: any) => [p.name, p.script])).toEqual([['pl1', 'local-v1'], ['pl2', 's2']])
+    })
+
+    test('preserves prepended new chat at index 0, local drag reorder, server additions, and selected chat id', () => {
+        const baseline = {
+            characters: [chr('a', { chats: [{ id: 'old1', name: 'O1', _stub: true }, { id: 'old2', name: 'O2', _stub: true }], chatPage: 0 })],
+        } as any
+        const server = {
+            characters: [chr('a', { chats: [{ id: 'old1', name: 'O1', _stub: true }, { id: 'old2', name: 'O2', _stub: true }, { id: 'sNew', name: 'SN', _stub: true }], chatPage: 0 })],
+        } as any
+        // Case A: prepend new chat + select it (chatPage = 0), with new in pendingChats too
+        const localPrepend = {
+            characters: [chr('a', { chats: [{ id: 'new', name: 'New', message: [] }, { id: 'old1', name: 'O1', message: [] }, { id: 'old2', name: 'O2', message: [] }], chatPage: 0 })],
+        } as any
+        const prepended = mergeServerDbWithTrackedLocalChanges(
+            server, localPrepend, toSave() as any, clone, passChats, new Set(), baseline, (v) => v, [['a', 'new']], true,
+        )
+        const aPrep = prepended.mergedDb.characters[0]
+        expect(aPrep.chats.map((c: any) => c.id)).toEqual(['new', 'old1', 'old2', 'sNew'])
+        expect(aPrep.chatPage).toBe(0)
+
+        // Case B: local drag-reordered [old2, old1] and stayed on old2 (chatPage = 0)
+        const localDrag = {
+            characters: [chr('a', { chats: [{ id: 'old2', name: 'O2', message: [] }, { id: 'old1', name: 'O1', message: [] }], chatPage: 0 })],
+        } as any
+        const dragged = mergeServerDbWithTrackedLocalChanges(
+            server, localDrag, toSave() as any, clone, passChats, new Set(), baseline, (v) => v, [], true,
+        )
+        const aDrag = dragged.mergedDb.characters[0]
+        expect(aDrag.chats.map((c: any) => c.id)).toEqual(['old2', 'old1', 'sNew'])
+        expect(aDrag.chatPage).toBe(0)
+    })
+
+    test('reports character-only local edits discarded when character is archived remotely', () => {
+        const baseline = { characters: [chr('a', { desc: 'base' }), chr('b', { desc: 'same' })] } as any
+        const server = { characters: [], nodeOnlyArchivedCharacters: [{ chaId: 'a' }, { chaId: 'b' }] } as any
+        const local = { characters: [chr('a', { desc: 'edited-name' }), chr('b', { desc: 'same' })] } as any
+
+        const { mergedDb, skippedArchivedCharIds } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, passChats, new Set(), baseline, (v) => v, [], true,
+        )
+        expect(mergedDb.characters).toEqual([])
+        expect(skippedArchivedCharIds).toEqual(['a'])
+    })
+
+    test('mergeCharactersByBaseline preserves independently added server chat and edited body on tracked character (#phase11)', () => {
+        const baseline = {
+            characters: [chr('a', { chats: [{ id: 'old', name: 'Old', _stub: true }], chatPage: 0 })],
+        } as any
+        const server = {
+            characters: [chr('a', { chats: [{ id: 'old', name: 'Old', _stub: true }, { id: 'remote', name: 'Remote', _stub: true }], chatPage: 0 })],
+        } as any
+        const local = {
+            characters: [chr('a', {
+                chats: [
+                    { id: 'local', name: 'Local', message: [{ role: 'user', data: 'hi' }] },
+                    { id: 'old', name: 'Old', message: [{ role: 'char', data: 'edited-old' }] },
+                ],
+                chatPage: 0,
+            })],
+        } as any
+        const convert = (chats: any[]) => chats.map((c) => ({ ...c, _stub: undefined, _placeholder: true }))
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave({ character: ['a'], chat: [['a', 'old']] }) as any,
+            clone, convert, new Set(), baseline, (v) => v, [], true,
+        )
+        const mergedChar = mergedDb.characters[0]
+        expect(mergedChar.chats.map((c: any) => c.id)).toEqual(['local', 'old', 'remote'])
+        expect(mergedChar.chats[1].message).toEqual([{ role: 'char', data: 'edited-old' }])
+        expect(mergedChar.chats[2]).toMatchObject({ id: 'remote', _placeholder: true })
+    })
+
+    test('keeps active chat selected when an unselected pending chat is restored before it (#phase11)', () => {
+        const server = {
+            characters: [chr('a', { chats: [{ id: 'y', name: 'Y', _stub: true }], chatPage: 0 })],
+        } as any
+        const local = {
+            characters: [chr('a', {
+                chats: [
+                    { id: 'x', name: 'X', message: [{ role: 'user', data: 'pending' }] },
+                    { id: 'y', name: 'Y', _placeholder: true },
+                ],
+                chatPage: 1,
+            })],
+        } as any
+        const convert = (chats: any[]) => chats.map((c) => ({ ...c, _stub: undefined, _placeholder: true }))
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave() as any, clone, convert, new Set(), null, (v) => v, [['a', 'x']], false,
+        )
+        expect(mergedDb.characters[0].chats.map((c: any) => c.id)).toEqual(['x', 'y'])
+        expect(mergedDb.characters[0].chatPage).toBe(1)
+    })
+
+    test('local preset reorder without changing active preset identity preserves remote selection (#phase11)', () => {
+        const pA = { id: 'a', name: 'A' }
+        const pB = { id: 'b', name: 'B' }
+        const pC = { id: 'c', name: 'C' }
+        const baseline = { botPresets: [pA, pB, pC], botPresetsId: 0, characters: [] } as any
+        const server = { botPresets: [pA, pB, pC], botPresetsId: 2, characters: [] } as any
+        const local = { botPresets: [pB, pA, pC], botPresetsId: 1, characters: [] } as any
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave({ botPreset: true }) as any,
+            clone, passChats, new Set(), baseline, (v) => v, [], true,
+        )
+        expect(mergedDb.botPresets.map((p: any) => p.id)).toEqual(['b', 'a', 'c'])
+        expect(mergedDb.botPresetsId).toBe(2)
+    })
+
+    test('tracked character and pending chat reverted back to baseline produce no skippedArchivedCharIds (#phase11)', () => {
+        const baseChat = { id: 'a1', name: 'A1', message: [{ role: 'user', data: 'same' }] }
+        const baseline = { characters: [chr('a', { desc: 'same', chats: [baseChat] })] } as any
+        const server = { characters: [], nodeOnlyArchivedCharacters: [{ chaId: 'a' }] } as any
+        const local = { characters: [chr('a', { desc: 'same', chats: [{ ...baseChat }] })] } as any
+
+        const { mergedDb, skippedArchivedCharIds } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave({ character: ['a'], chat: [['a', 'a1']] }) as any,
+            clone, passChats, new Set(), baseline, (v) => v, [['a', 'a1']], true,
+        )
+        expect(mergedDb.characters).toEqual([])
+        expect(skippedArchivedCharIds).toEqual([])
+    })
+
+    test('pending body overlay preserves concurrently merged chat stub metadata (#phase12)', () => {
+        const baseline = {
+            characters: [chr('a', { chats: [{ id: 'old', name: 'Old', lastDate: 1, _stub: true }], chatPage: 0 })],
+        } as any
+        const server = {
+            characters: [chr('a', {
+                chats: [{ id: 'old', name: 'Remote Renamed', lastDate: 999, folderId: 'f-remote', _stub: true }],
+                chatPage: 0,
+            })],
+        } as any
+        const local = {
+            characters: [chr('a', {
+                chats: [{ id: 'old', name: 'Old', lastDate: 1, message: [{ role: 'char', data: 'edited-local' }] }],
+                chatPage: 0,
+            })],
+        } as any
+        const convert = (chats: any[]) => chats.map((c) => ({ ...c, _stub: undefined, _placeholder: true }))
+
+        const { mergedDb } = mergeServerDbWithTrackedLocalChanges(
+            server, local, toSave({ character: ['a'], chat: [['a', 'old']] }) as any,
+            clone, convert, new Set(), baseline, (v) => v, [['a', 'old']], true,
+        )
+        const mergedOld = mergedDb.characters[0].chats[0]
+        expect(mergedOld.message).toEqual([{ role: 'char', data: 'edited-local' }])
+        expect(mergedOld.name).toBe('Remote Renamed')
+        expect(mergedOld.folderId).toBe('f-remote')
+        expect(mergedOld.lastDate).toBe(999)
+    })
+
+    test('baseline-enabled merge preserves pending insertion selection and server switch when local selection unchanged (#phase12)', () => {
+        const convert = (chats: any[]) => chats.map((c) => ({ ...c, _stub: undefined, _placeholder: true }))
+        // Case A: baseline-enabled pending restoration keeps active y selected when x is restored before it.
+        const baselineA = {
+            characters: [chr('a', { chats: [{ id: 'x', name: 'X', _stub: true }, { id: 'y', name: 'Y', _stub: true }], chatPage: 1 })],
+        } as any
+        const serverA = {
+            characters: [chr('a', { chats: [{ id: 'y', name: 'Y', _stub: true }], chatPage: 0 })],
+        } as any
+        const localA = {
+            characters: [chr('a', {
+                chats: [
+                    { id: 'x', name: 'X', message: [{ role: 'user', data: 'pending-x' }] },
+                    { id: 'y', name: 'Y', _placeholder: true },
+                ],
+                chatPage: 1,
+            })],
+        } as any
+        const mergedA = mergeServerDbWithTrackedLocalChanges(
+            serverA, localA, toSave() as any, clone, convert, new Set(), baselineA, (v) => v, [['a', 'x']], true,
+        ).mergedDb.characters[0]
+        expect(mergedA.chats.map((c: any) => c.id)).toEqual(['x', 'y'])
+        expect(mergedA.chatPage).toBe(1)
+
+        // Case B: local stayed on baseline selection x while server switched to y -> y wins.
+        const baselineB = {
+            characters: [chr('a', { chats: [{ id: 'x', name: 'X', _stub: true }, { id: 'y', name: 'Y', _stub: true }], chatPage: 0 })],
+        } as any
+        const serverB = {
+            characters: [chr('a', { chats: [{ id: 'x', name: 'X', _stub: true }, { id: 'y', name: 'Y', _stub: true }], chatPage: 1 })],
+        } as any
+        const localB = {
+            characters: [chr('a', {
+                chats: [{ id: 'x', name: 'X', _placeholder: true }, { id: 'y', name: 'Y', _placeholder: true }],
+                chatPage: 0,
+            })],
+        } as any
+        const mergedB = mergeServerDbWithTrackedLocalChanges(
+            serverB, localB, toSave() as any, clone, convert, new Set(), baselineB, (v) => v, [], true,
+        ).mergedDb.characters[0]
+        expect(mergedB.chatPage).toBe(1)
+    })
+
+    test('hydrated reverted chat with stub baseline and synced digest emits no archive warning (#phase12)', () => {
+        const hydratedBody = { id: 'a1', name: 'A1', lastDate: 10, message: [{ role: 'user', data: 'hydrated' }] }
+        const baseline = { characters: [chr('a', { desc: 'same', chats: [{ id: 'a1', name: 'A1', lastDate: 10, _stub: true }] })] } as any
+        const server = { characters: [], nodeOnlyArchivedCharacters: [{ chaId: 'a' }] } as any
+        const digests = new Map([['a\0a1', computeClientChatBodyDigest(hydratedBody)]])
+
+        const cleanLocal = { characters: [chr('a', { desc: 'same', chats: [clone(hydratedBody)] })] } as any
+        const cleanRes = mergeServerDbWithTrackedLocalChanges(
+            server, cleanLocal, toSave({ character: ['a'], chat: [['a', 'a1']] }) as any,
+            clone, passChats, new Set(), baseline, (v) => v, [['a', 'a1']], true, false, digests,
+        )
+        expect(cleanRes.skippedArchivedCharIds).toEqual([])
+
+        const dirtyLocal = {
+            characters: [chr('a', {
+                desc: 'same',
+                chats: [{ ...clone(hydratedBody), message: [{ role: 'user', data: 'modified' }] }],
+            })],
+        } as any
+        const dirtyRes = mergeServerDbWithTrackedLocalChanges(
+            server, dirtyLocal, toSave({ character: ['a'], chat: [['a', 'a1']] }) as any,
+            clone, passChats, new Set(), baseline, (v) => v, [['a', 'a1']], true, false, digests,
+        )
+        expect(dirtyRes.skippedArchivedCharIds).toEqual(['a'])
     })
 })

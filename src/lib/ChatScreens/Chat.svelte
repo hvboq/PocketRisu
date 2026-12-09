@@ -1,4 +1,10 @@
 <script lang="ts">
+    import { resolveChatTarget, saveSendTargetIfHidden, type ChatTarget } from 'src/ts/process/sendTarget'
+    import { rememberReplyBeforeEdit } from 'src/ts/process/continueMessage'
+    import { holdRecoveryWhileEditing } from 'src/ts/process/request/jobRecovery'
+    import { generationStates, getCharacterGeneration } from 'src/ts/process/generationState'
+    import { mutationBlocked, activityLabels } from '../UI/GUI/conversationActivity'
+    import type { Message } from 'src/ts/storage/database.svelte'
     import { reissueMessageIds } from "src/ts/chatClone";
     import { ArrowLeft, ArrowLeftRightIcon, ArrowRight, BookmarkIcon, BotIcon, CopyIcon, PowerOff, GitBranch, HamburgerIcon, LanguagesIcon, MenuIcon, PencilIcon, RefreshCcwIcon, SplitIcon, TrashIcon, UserIcon, Volume2Icon, Scissors, EyeOff } from "@lucide/svelte"
     import { aiLawApplies, changeChatTo, foldChatToMessage, getFileSrc, createChatCopyName } from "src/ts/globalApi.svelte"
@@ -6,23 +12,23 @@
     import { MediaQuery } from "svelte/reactivity"
     import { getModelInfo } from "src/ts/model/modellist"
     import { runLuaInteractionTrigger } from 'src/ts/process/scriptings'
-    import { getTriggerOrigin, setTriggerOriginChat } from 'src/ts/process/triggerOrigin'
+    import { setTriggerOriginChat } from 'src/ts/process/triggerOrigin'
     import { risuChatParser } from "src/ts/process/scripts"
     import { runTrigger } from 'src/ts/process/triggers'
     import { sayTTS } from "src/ts/process/tts"
-    import { DBState, ReloadChatPointer, CurrentTriggerIdStore, popupStore } from 'src/ts/stores.svelte'
+    import { DBState, ReloadChatPointer, popupStore } from 'src/ts/stores.svelte'
 
     import { capitalize, getUserIcon, getUserName, sleep } from "src/ts/util"
     import { onDestroy, onMount } from "svelte"
     import { type Unsubscriber } from "svelte/store"
     import { v4 as uuidv4, v4 } from 'uuid'
     import { language } from "../../lang"
-    import { alertClear, alertConfirm, alertConfirmMulti, alertInput, alertRequestData, alertWait, notifyInfo, notifySuccess, type AlertAction } from "../../ts/alert"
+    import { alertClear, alertConfirm, alertConfirmMulti, alertInput, alertRequestData, alertWait, notifyError, notifyInfo, notifySuccess, type AlertAction } from "../../ts/alert"
     import { ParseMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
-    import { getLLMCache, setLLMCache } from "../../ts/translator/translator"
+    import { getLLMCacheForEdit, saveLLMCacheEdit } from "../../ts/translator/translator"
     import { getCurrentCharacter, type MessageGenerationInfo, type StreamingDisplayOptimizationMode } from "../../ts/storage/database.svelte"
     import { selectedCharID } from "../../ts/stores.svelte"
-    import { HideIconStore, ReloadGUIPointer, selIdState } from "../../ts/stores.svelte"
+    import { HideIconStore, ReloadGUIPointer } from "../../ts/stores.svelte"
     import AutoresizeArea from "../UI/GUI/TextAreaResizable.svelte"
     import ChatBody from './ChatBody.svelte'
     import PopupButton from "../UI/PopupButton.svelte";
@@ -37,11 +43,15 @@
     let retranslate = $state(false)
     let editTranslationMode = $state(false)
     let loadingTranslationEdit = $state(false)
+    let savingTranslationEdit = $state(false)
     let editTranslationText = $state('')
     let editTranslationKey: string | null = null
     let chatBodyRevision = $state(0)
     let bodyRoot:HTMLElement|null = $state(null)
     interface Props {
+        room?: ChatTarget;
+        messageId?: string;
+        originalMessage?: Message;
         message?: string;
         name?: string;
         largePortrait?: boolean;
@@ -69,6 +79,9 @@
     }
 
     let {
+        room,
+        messageId,
+        originalMessage,
         message = $bindable(''),
         name = '',
         largePortrait = false,
@@ -100,7 +113,20 @@
     let partialEditEnabled = $state(true)
     let translationViewControlsDisabled = $derived(editMode || editTranslationMode || loadingTranslationEdit)
     let originalEditControlDisabled = $derived(editTranslationMode || loadingTranslationEdit)
-    let translationEditControlDisabled = $derived(editMode || loadingTranslationEdit)
+    let translationEditControlDisabled = $derived(editMode || loadingTranslationEdit || savingTranslationEdit)
+
+    function holdRoomRecovery() {
+        return room ? holdRecoveryWhileEditing(room) : undefined
+    }
+
+    let releaseInlineRecovery: (() => void) | undefined
+
+    $effect(() => {
+        if (!translationViewControlsDisabled) {
+            releaseInlineRecovery?.()
+            releaseInlineRecovery = undefined
+        }
+    })
 
     export function updateStreamingDisplay(state: {
         isOptimizedStreamingMessage: boolean
@@ -129,9 +155,49 @@
         totalPages = state.totalPages
     }
 
+    // Imperatively mounted rows retain their room and message across awaits.
+    function resolveRow(writing = false) {
+        if (!room) return null
+        const loc = resolveChatTarget(room)
+        if (!loc || loc.chat._placeholder || (writing && mutationBlocked(room))) return null
+        if (firstMessage) return { ...loc, index: -1, msg: null }
+        const matches = (m: Message) => messageId ? m?.chatId === messageId : m === originalMessage
+        const index = matches(loc.chat.message[idx]) ? idx : loc.chat.message.findIndex(matches)
+        if (index < 0) return null
+        const msg = loc.chat.message[index]
+        if (writing && !messageId) messageId = msg.chatId ??= v4()
+        return { ...loc, index, msg }
+    }
+
+    const renderedRow = $derived(resolveRow())
+    const charBusy = $derived(room && getCharacterGeneration(room.chaId, $generationStates, renderedRow?.char.chats.map(c => c.id)))
+    const chatBusy = $derived(room && $generationStates.has(room.chatId))
+    const ariaBusy = $derived(charBusy && charBusy[0] !== room?.chatId ? 'sibling-generation' : undefined)
+    const busyReason = $derived(chatBusy ? activityLabels().mutationBusy.replace('{chat}', resolveChatTarget(room)?.chat.name || language.Chat) : undefined)
+
+    async function swipe(action: () => void, confirmation?: string, alwaysConfirm = false) {
+        const initial = resolveRow(true)
+        if (!initial) return
+        const version = (row: typeof initial) => firstMessage ? row.chat.fmIndex : JSON.stringify([row.msg.chatId, row.msg.generationInfo?.generationId, row.msg.data, row.msg.swipeId, row.msg.swipes])
+        const previous = version(initial)
+        if (confirmation && (alwaysConfirm || DBState.db.confirmReroll) && !await alertConfirm(confirmation)) return
+        const live = resolveRow(true)
+        if (!live || live.charIdx !== $selectedCharID || live.char.chatPage !== live.chatIdx || previous !== version(live)) return
+        if (firstMessage || live.msg === live.chat.message.findLast(m => !m.disabled && !m.isComment)) action()
+    }
+
+    function switchRole() {
+        const row = resolveRow(true)
+        if (!row?.msg) return
+        rememberReplyBeforeEdit(row.msg)
+        row.msg.role = row.msg.role === 'char' ? 'user' : 'char'
+    }
+
     async function rm(){
-        const messages = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message
-        const cascadeCount = messages.length - idx
+        const initial = resolveRow(true)
+        if (!initial?.msg) return
+        const tailIds = initial.chat.message.slice(initial.index).map(m => m.chatId ??= v4())
+        const cascadeCount = tailIds.length
 
         const actions: AlertAction[] = [
             { label: language.removeMessageOnly, variant: 'destructive' },
@@ -144,37 +210,50 @@
         }
         const sel = await alertConfirmMulti(language.removeChat, actions)
         if(sel < 0) return
-        let msg = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message
-        if(sel === 1){
-            msg = msg.slice(0, idx)
-            notifySuccess(language.messagesRemoved.replace('{}', cascadeCount.toString()))
-        }
-        else{
-            msg.splice(idx, 1)
+        const live = resolveRow(true)
+        if (!live?.msg) return
+        if (sel === 1) {
+            const tail = live.chat.message.slice(live.index)
+            if (tail.length !== tailIds.length || tail.some((m, i) => m.chatId !== tailIds[i])) return
+            live.chat.message.splice(live.index)
+            notifySuccess(language.messagesRemoved.replace('{}', String(cascadeCount)))
+        } else {
+            live.chat.message.splice(live.index, 1)
             notifySuccess(language.messageRemoved)
         }
-        DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message = msg
+        saveSendTargetIfHidden(room)
     }
 
+    let originalEditText: string
     async function edit(){
-        const msg = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx]
-        msg.data = message
+        const msg = resolveRow(true)?.msg
+        if (!msg || msg.data !== originalEditText) return
+        saveOriginalEdit(msg, message)
+    }
+
+    function saveOriginalEdit(msg: Message, text: string) {
+        if (msg.data !== text) rememberReplyBeforeEdit(msg)
+        msg.data = text
         if (msg.swipes && msg.swipeId !== undefined) {
-            msg.swipes[msg.swipeId] = message
+            msg.swipes[msg.swipeId] = text
         }
+        saveSendTargetIfHidden(room)
     }
 
     function startOriginalEdit() {
-        if (originalEditControlDisabled) return
+        const row = resolveRow(true)
+        if (originalEditControlDisabled || !row?.msg) return
+        releaseInlineRecovery ??= holdRoomRecovery()
+        originalEditText = row.msg.data
         editMode = true
     }
 
     function toggleOriginalEdit() {
-        if (originalEditControlDisabled) return
+        if (originalEditControlDisabled || !resolveRow(true)) return
 
         if (editMode) {
-            editMode = false
             edit()
+            editMode = false
         } else {
             startOriginalEdit()
         }
@@ -190,29 +269,30 @@
         retranslate = true
     }
 
-    async function handlePartialEditSave(e: CustomEvent<{ newData: string; target: 'original' | 'translation'; translationKey?: string }>) {
-        if (idx < 0) return
-
-        if (e.detail.target === 'translation') {
-            if (!e.detail.translationKey) return
-
-            await updateTranslationCache(e.detail.translationKey, e.detail.newData)
-            return
+    function handlePartialEditSave(newData: string, target: 'original' | 'translation', translationKey?: string) {
+        if (target === 'translation') {
+            if (!room || !resolveRow()?.msg || mutationBlocked(room)) return false
+            return translationKey ? updateTranslationCache(translationKey, newData) : false
         }
 
-        message = e.detail.newData
-        const msg = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx]
-        msg.data = e.detail.newData
-        if (msg.swipes && msg.swipeId !== undefined) {
-            msg.swipes[msg.swipeId] = e.detail.newData
-        }
-        displaya(e.detail.newData)
+        const msg = resolveRow(true)?.msg
+        if (!msg || msg.data !== message) return false
+        message = newData
+        saveOriginalEdit(msg, message)
+        displaya(message)
+        return true
     }
 
     async function updateTranslationCache(key: string, data: string) {
-        await setLLMCache(key, data)
-        editTranslationText = data
+        await saveLLMCacheEdit(key, data)
+        retranslate = false
         chatBodyRevision += 1
+        return true
+    }
+
+    function getRoomTranslationContext() {
+        const loc = room ? resolveChatTarget(room) : null
+        return loc ? { char: loc.char, chat: loc.chat } : undefined
     }
 
     async function getTranslationPartialEditContext() {
@@ -220,23 +300,15 @@
             return null
         }
 
-        const key = await getTranslationCacheKey()
-        if (!key) {
-            return null
-        }
-        const data = await getLLMCache(key)
-        if (data === null) {
-            return null
-        }
-
-        return { key, data }
+        const { key, data } = await getLLMCacheForEdit(getTranslationSource(), getRoomTranslationContext())
+        return data === null ? null : { key, data }
     }
 
     function getCbsCondition(){
         try{
             const cbsConditions:CbsConditions = {
                 firstmsg: firstMessage ?? false,
-                chatRole: DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage]?.message?.[idx]?.role ?? null,
+                chatRole: renderedRow?.msg?.role ?? null,
             }
             return cbsConditions
         }
@@ -248,25 +320,26 @@
         }
     }
 
-    async function getTranslationCacheKey(): Promise<string> {
+    async function getTranslationSource(): Promise<string> {
+        const targetChat = getRoomTranslationContext()?.chat
         if(DBState.db.translateBeforeHTMLFormatting){
             return msgDisplay
         }
         if(!DBState.db.legacyTranslation){
-            return await ParseMarkdown(msgDisplay, character, 'pretranslate', idx, getCbsCondition())
+            return await ParseMarkdown(msgDisplay, character, 'pretranslate', idx, getCbsCondition(), targetChat)
         }
-        return await ParseMarkdown(msgDisplay, character, 'notrim', idx, getCbsCondition())
+        return await ParseMarkdown(msgDisplay, character, 'notrim', idx, getCbsCondition(), targetChat)
     }
 
     async function loadTranslationForEdit() {
-        if (translationViewControlsDisabled) return
+        if (translationViewControlsDisabled || !room || !resolveRow() || mutationBlocked(room)) return
 
+        releaseInlineRecovery ??= holdRoomRecovery()
         loadingTranslationEdit = true
         try {
-            const key = await getTranslationCacheKey()
-            const cached = await getLLMCache(key)
+            const { key, data } = await getLLMCacheForEdit(getTranslationSource(), getRoomTranslationContext())
             editTranslationKey = key
-            editTranslationText = cached ?? ''
+            editTranslationText = data ?? ''
             editTranslationMode = true
         } catch (error) {
             editTranslationKey = null
@@ -277,11 +350,20 @@
     }
 
     async function saveTranslationEdit() {
-        if (editTranslationKey === null) return
-
-        await updateTranslationCache(editTranslationKey, editTranslationText)
-        editTranslationKey = null
-        editTranslationMode = false
+        if (savingTranslationEdit || editTranslationKey === null || !room || !resolveRow() || mutationBlocked(room)) return
+        const text = editTranslationText
+        savingTranslationEdit = true
+        try {
+            await updateTranslationCache(editTranslationKey, text)
+            if (editTranslationText === text) {
+                editTranslationKey = null
+                editTranslationMode = false
+            }
+        } catch (error) {
+            notifyError(error)
+        } finally {
+            savingTranslationEdit = false
+        }
     }
 
     function displaya(message:string){
@@ -321,6 +403,7 @@
     })
 
     onDestroy(()=>{
+        releaseInlineRecovery?.()
         unsubscribers.forEach(u => u())
     })
 
@@ -336,7 +419,7 @@
     }
 
     async function handleButtonTriggerWithin(event: UIEvent) {
-        const currentChar = getCurrentCharacter()
+        const currentChar = resolveRow()?.char
         if(!currentChar){
             return
         }
@@ -350,7 +433,9 @@
         const triggerName = origin.getAttribute('risu-trigger')
         const triggerId = origin.getAttribute('risu-id')
         const btnEvent = origin.getAttribute('risu-btn')
-        const triggerOrigin = getTriggerOrigin(currentChar)
+        const loc = resolveRow(true)
+        if (!loc) return
+        const triggerOrigin = { chaId: loc.char.chaId, chat: loc.chat, historyBefore: JSON.stringify(loc.chat.message) }
 
         const triggerResult =
             triggerName ?
@@ -363,18 +448,15 @@
                 await runLuaInteractionTrigger('button', currentChar, btnEvent, undefined, triggerOrigin.chat) :
             null
 
-        if(triggerResult && setTriggerOriginChat(triggerOrigin, triggerResult.chat)) {
+        if(triggerResult && !mutationBlocked(room) && setTriggerOriginChat(triggerOrigin, triggerResult.chat)) {
+            const current = resolveRow()
+            if (!current || current.charIdx !== $selectedCharID || current.chatIdx !== current.char.chatPage) return
             ReloadChatPointer.update((v) => {
-                v[idx] = (v[idx] ?? 0) + 1
+                v[current.index] = (v[current.index] ?? 0) + 1
                 return v
             })
         }
         
-        if(triggerName && triggerId) {
-            setTimeout(() => {
-                CurrentTriggerIdStore.set(null)
-            }, 100) // Small delay to allow display mode to complete
-        }
     }
 
     async function handleFormTriggerWithin(event: SubmitEvent) {
@@ -387,7 +469,7 @@
             event.preventDefault()
         }
 
-        const currentChar = getCurrentCharacter()
+        const currentChar = resolveRow()?.char
         if (!currentChar) {
             return
         }
@@ -411,52 +493,49 @@
             }
         }
 
-        const triggerOrigin = getTriggerOrigin(currentChar)
+        const loc = resolveRow(true)
+        if (!loc) return
+        const triggerOrigin = { chaId: loc.char.chaId, chat: loc.chat, historyBefore: JSON.stringify(loc.chat.message) }
         const triggerResult = await runLuaInteractionTrigger('form', currentChar, formEvent, { data }, triggerOrigin.chat)
 
-        if(triggerResult && setTriggerOriginChat(triggerOrigin, triggerResult.chat)) {
+        if(triggerResult && !mutationBlocked(room) && setTriggerOriginChat(triggerOrigin, triggerResult.chat)) {
+            const current = resolveRow()
+            if (!current || current.charIdx !== $selectedCharID || current.chatIdx !== current.char.chatPage) return
             ReloadChatPointer.update((v) => {
-                v[idx] = (v[idx] ?? 0) + 1
+                v[current.index] = (v[current.index] ?? 0) + 1
                 return v
             })
         }
     }
 
-    let isBookmarked = $derived(
-        DBState.db.characters[selIdState.selId]
-            ?.chats[DBState.db.characters[selIdState.selId].chatPage]
-            ?.bookmarks?.includes(DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx]?.chatId) ?? false
-    );
+    let isBookmarked = $derived(resolveRow()?.chat.bookmarks?.includes(messageId) ?? false)
 
     async function toggleBookmark() {
-        const chat = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage];
-        
-        if(!chat.message[idx]) return;
-
-        let messageId = chat.message[idx]?.chatId;
-        const messageContent = chat.message[idx]?.data;
-
-        if (!messageId) {
-            messageId = uuidv4();
-            chat.message[idx].chatId = messageId;
-        }
-
+        const row = resolveRow(true)
+        if (!row?.msg) return
+        const chat = row.chat
+        const id = row.msg.chatId ??= uuidv4()
+        messageId = id
+        const messageContent = row.msg.data
         chat.bookmarks ??= [];
         chat.bookmarkNames ??= {};
 
-        const bookmarkIndex = chat.bookmarks.indexOf(messageId);
+        const bookmarkIndex = chat.bookmarks.indexOf(id);
 
         if (bookmarkIndex > -1) {
             chat.bookmarks.splice(bookmarkIndex, 1);
-            delete chat.bookmarkNames[messageId];
+            delete chat.bookmarkNames[id];
         } else {
-            chat.bookmarks.push(messageId);
+            chat.bookmarks.push(id);
 
-            const msgSender = chat.message[idx]?.role === 'user' ? getUserName() : name;
-            const newName= await alertInput(language.bookmarkAskNameOrDefault, [], chat.bookmarkNames[messageId] || '');
+            const msgSender = row.msg.role === 'user' ? getUserName(chat) : name;
+            const newName= await alertInput(language.bookmarkAskNameOrDefault, [], chat.bookmarkNames[id] || '');
 
+            const live = resolveRow(true)?.chat
+            if (!live?.bookmarks?.includes(id)) return
+            live.bookmarkNames ??= {}
             if (newName && newName.trim() !== '') {
-                chat.bookmarkNames[messageId] = newName;
+                live.bookmarkNames[id] = newName;
             } else {
                 let defaultName;
 
@@ -472,11 +551,11 @@
                 if (!defaultName) {
                     defaultName = messageContent.slice(0, 50) + '...';
                 }
-                chat.bookmarkNames[messageId] = msgSender + '| ' + defaultName;
+                live.bookmarkNames[id] = msgSender + '| ' + defaultName;
             }
         }
 
-        chat.bookmarks = [...chat.bookmarks];
+        saveSendTargetIfHidden(room)
     }
 </script>
 
@@ -488,7 +567,7 @@
                     hover:ring-darkbutton hover:ring-3 rounded-md hover:text-textcolor transition-all flex justify-center items-center" 
                     onclick={() => {
                         const currentGenerationInfo = idx >= 0 ? 
-                            DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message[idx].generationInfo :
+                            renderedRow?.msg?.generationInfo :
                             messageGenerationInfo
 
                         alertRequestData({
@@ -541,6 +620,7 @@
     {/if}
     {#if editMode}
         <AutoresizeArea bind:value={message} handleLongPress={() => {
+            message = originalEditText
             editMode = false
         }} />
     {:else if isComment}
@@ -589,6 +669,7 @@
         >
             {#key `${totalLengthPointer}|${chatReloadPointer}`}
                 <ChatBody
+                    {room}
                     {character}
                     {firstMessage}
                     {idx}
@@ -607,7 +688,7 @@
                     {rawStreamingText} />
             {/key}
         </span>
-        {#if idx >= 0 && !editMode && !editTranslationMode && !isOptimizedStreamingMessage && partialEditEnabled && (DBState.db.enableBlockPartialEdit || DBState.db.enableDragPartialEdit)}
+        {#if idx >= 0 && !chatBusy && !editMode && !editTranslationMode && !isOptimizedStreamingMessage && partialEditEnabled && (DBState.db.enableBlockPartialEdit || DBState.db.enableDragPartialEdit)}
             <PartialEditController
                 messageData={message}
                 chatIndex={idx}
@@ -616,7 +697,8 @@
                 dragEditEnabled={DBState.db.enableDragPartialEdit}
                 translatedView={translated}
                 getTranslationEditContext={getTranslationPartialEditContext}
-                on:save={handlePartialEditSave}
+                holdRecovery={holdRoomRecovery}
+                onSave={handlePartialEditSave}
             />
         {/if}
     {/if}
@@ -626,7 +708,7 @@
     <div class="grow flex items-center justify-end" class:text-textcolor2={options?.applyTextColors !== false}>
         {#if isComment}
             <button
-                class="flex items-center hover:text-red-400 transition-colors button-icon-remove"
+                title={busyReason} class="flex items-center hover:text-red-400 transition-colors button-icon-remove"
                 onclick={async () => {
                     await rm()
                 }}
@@ -640,13 +722,13 @@
                 {@render translationButton()}
                 {#if wide640.current}
                     {@render majorIconButtonsBody(false)}
-                    {#if DBState.db.characters[selIdState.selId] && idx > -1}
+                    {#if renderedRow && idx > -1}
                         <PopupButton>
                             {@render minorIconButtonsBody(true)}
                         </PopupButton>
                     {/if}
                 {:else}
-                    {#if DBState.db.characters[selIdState.selId] && idx > -1}
+                    {#if renderedRow && idx > -1}
                         <PopupButton>
                             {@render majorIconButtonsBody(true)}
                             {@render minorIconButtonsBody(true)}
@@ -657,12 +739,14 @@
                 {/if}
                 {#if firstMessage}
                     <button class={"flex items-center shrink-0 transition-colors " + (disabled === true ? 'text-red-500 hover:text-red-400' : 'hover:text-primary')} onclick={async () => {
-                        await sleep(1)
-                        const chat = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage]
+                        const chat = resolveRow(true)?.chat
+                        if (!chat) return
                         if(chat.firstMessageDisabled){
                             chat.firstMessageDisabled = false
                         } else if(await alertConfirm(language.disableFirstMessageConfirm)){
-                            chat.firstMessageDisabled = true
+                            const live = resolveRow(true)?.chat
+                            if (live) live.firstMessageDisabled = true
+                            saveSendTargetIfHidden(room)
                         }
                     }}>
                         <EyeOff size={20}/>
@@ -680,10 +764,24 @@
 {#snippet majorIconButtonsBody(showNames:boolean)}
     {#if !blankMessage}
     <button class="flex items-center hover:text-primary transition-colors button-icon-copy" onclick={async ()=>{
+        const roomCtx = getRoomTranslationContext()
+        const copyChar = (roomCtx?.char ?? character) || getCurrentCharacter()
+        const copyChat = roomCtx?.chat
+        const copyRisuChara = typeof copyChar === 'object' && copyChar && 'type' in copyChar && copyChar.type === 'character' ? copyChar : name
+        const copyCharImage = (roomCtx?.char ?? renderedRow?.char)?.image ?? ''
+        const copyIsUserMessage = role === 'user'
+        const copyDisplayName = copyIsUserMessage ? getUserName(copyChat) : name
+        const copyModelInfo = messageGenerationInfo ? capitalize(getModelInfo(messageGenerationInfo.model).shortName) : (copyIsUserMessage ? 'User' : 'AI')
+        const copyUserIcon = copyIsUserMessage ? getUserIcon(copyChat) : ''
+        const cbsConditions = getCbsCondition()
+        const rawText = rawStreamingText
+        const parsedMsgDisplay = msgDisplay
+        const isStreamingCopy = renderRawStreaming
+        const copyIdx = idx
         await sleep(1)
-        const copyText = renderRawStreaming
-            ? risuChatParser(rawStreamingText, {chara: name, chatID: idx, rmVar: true, visualize: true, cbsConditions: getCbsCondition()})
-            : msgDisplay
+        const copyText = isStreamingCopy
+            ? risuChatParser(rawText, {chara: copyRisuChara, chat: copyChat, chatID: copyIdx, rmVar: true, visualize: true, cbsConditions})
+            : parsedMsgDisplay
         if(window.navigator.clipboard.write){
             try {
                 alertWait(language.loading)
@@ -691,7 +789,7 @@
 
                 const parser = new DOMParser()
                 const doc = parser.parseFromString(
-                    await ParseMarkdown(copyText, getCurrentCharacter(), 'normal', idx, getCbsCondition())
+                    await ParseMarkdown(copyText, copyChar, 'normal', copyIdx, cbsConditions, copyChat)
                 , 'text/html')
                 
                 doc.querySelectorAll('mark').forEach((el) => {
@@ -775,7 +873,7 @@
                 let hasValidImage = false
                 
                 try {
-                    const iconImage = (await getFileSrc(DBState.db.characters[selIdState.selId].image ?? '')) ?? ''
+                    const iconImage = (await getFileSrc(copyCharImage)) ?? ''
                     
                     if(iconImage && (iconImage.startsWith('http://asset.localhost') || iconImage.startsWith('https://asset.localhost') || iconImage.startsWith('https://sv.risuai') || iconImage.startsWith('data:') || iconImage.startsWith('http') || iconImage.startsWith('/'))){
                         if(iconImage.startsWith('data:')){
@@ -816,16 +914,16 @@
                     hasValidImage = false
                 }
 
-                const isUserMessage = role === 'user'
-                const displayName = isUserMessage ? getUserName() : name
-                const modelInfo = messageGenerationInfo ? capitalize(getModelInfo(messageGenerationInfo.model).shortName) : (isUserMessage ? 'User' : 'AI')
+                const isUserMessage = copyIsUserMessage
+                const displayName = copyDisplayName
+                const modelInfo = copyModelInfo
                 
                 let finalIconDataUrl = iconDataUrl
                 let finalHasValidImage = hasValidImage
                 
                 if (isUserMessage) {
                     finalHasValidImage = false
-                    const userIcon = getUserIcon()
+                    const userIcon = copyUserIcon
                     if (userIcon) {
                         try {
                             const userIconSrc = await getFileSrc(userIcon)
@@ -913,10 +1011,15 @@
     </button>    
 {/if}
 {#if idx > -1}
-    {#if DBState.db.characters[selIdState.selId].ttsMode !== 'none' && (DBState.db.characters[selIdState.selId].ttsMode)}
+    {#if renderedRow?.char.ttsMode !== 'none' && (renderedRow?.char.ttsMode)}
         <button class="flex items-center hover:text-primary transition-colors button-icon-tts" onclick={async () => {
+            const roomCtx = getRoomTranslationContext()
+            const ttsChar = roomCtx?.char ?? renderedRow?.char ?? getCurrentCharacter()
+            const ttsChat = roomCtx?.chat
+            const ttsText = isOptimizedStreamingMessage ? rawStreamingText : message
             await sleep(1)
-            return sayTTS(null, isOptimizedStreamingMessage ? rawStreamingText : message)
+            if (!ttsChar || ttsChar.type !== 'character') return
+            return sayTTS(ttsChar, ttsText, ttsChat)
         }}>
             <Volume2Icon size={20}/>
             {#if showNames}
@@ -924,7 +1027,7 @@
             {/if}
         </button>
     {/if}
-    <button class="flex items-center hover:text-red-400 transition-colors button-icon-remove" onclick={async () => {
+    <button title={busyReason} class="flex items-center hover:text-red-400 transition-colors button-icon-remove" onclick={async () => {
         await sleep(1)
         rm()
     }}>
@@ -957,7 +1060,7 @@
     {#if idx > -1 && !isOptimizedStreamingMessage}
         <button
             class={"flex items-center transition-colors button-icon-edit " + (editMode ? 'text-blue-400 hover:text-primary' : originalEditControlDisabled ? 'opacity-50 cursor-not-allowed' : 'hover:text-primary')}
-            disabled={originalEditControlDisabled}
+            title={busyReason} disabled={originalEditControlDisabled || chatBusy}
             onclick={async () => {
                 await sleep(1)
                 toggleOriginalEdit()
@@ -976,29 +1079,26 @@
     {#if (rerollIcon || altGreeting) && role !== 'user'}
         {#if altGreeting}
             <!-- First message: ← counter → -->
-            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-unreroll" onclick={async () => {
-                await sleep(1)
-                unReroll()
+            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-unreroll" disabled={chatBusy} aria-describedby={ariaBusy} title={busyReason} onclick={async () => {
+                swipe(unReroll)
             }}>
                 <ArrowLeft size={22}/>
             </button>
             {#if !DBState.db.hideMessagePageCount}
                 <span class="flex items-center text-xs text-textcolor2 shrink overflow-hidden whitespace-nowrap min-w-0">{currentPage}/{totalPages}</span>
             {/if}
-            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" onclick={async () => {
-                await sleep(1)
-                onReroll()
+            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" disabled={chatBusy} aria-describedby={ariaBusy} title={busyReason} onclick={async () => {
+                swipe(onReroll)
             }}>
                 <ArrowRight size={22}/>
             </button>
         {:else}
             <!-- Normal messages: ← counter → ↻ -->
-            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-unreroll" class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
-                await sleep(1)
+            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-unreroll" disabled={chatBusy || (totalPages <= 1 && !!charBusy)} aria-describedby={ariaBusy} title={busyReason} class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
                 if (totalPages <= 1) {
-                    if (!DBState.db.confirmReroll || await alertConfirm(language.noSwipesRerollConfirm)) onReroll()
+                    await swipe(onReroll, language.noSwipesRerollConfirm)
                 } else {
-                    unReroll()
+                    swipe(unReroll)
                 }
             }}>
                 <ArrowLeft size={22}/>
@@ -1006,19 +1106,17 @@
             {#if !DBState.db.hideMessagePageCount}
                 <span class="flex items-center text-xs text-textcolor2 shrink overflow-hidden whitespace-nowrap min-w-0" class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'}>{currentPage}/{totalPages}</span>
             {/if}
-            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
-                await sleep(1)
+            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" disabled={chatBusy || (totalPages <= 1 && !!charBusy)} aria-describedby={ariaBusy} title={busyReason} class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
                 if (totalPages <= 1) {
-                    if (!DBState.db.confirmReroll || await alertConfirm(language.noSwipesRerollConfirm)) onReroll()
+                    await swipe(onReroll, language.noSwipesRerollConfirm)
                 } else {
-                    onNextSwipe()
+                    swipe(onNextSwipe)
                 }
             }}>
                 <ArrowRight size={22}/>
             </button>
-            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
-                await sleep(1)
-                if (!DBState.db.confirmReroll || await alertConfirm(language.rerollConfirm)) onReroll()
+            <button class="flex items-center shrink-0 hover:text-primary transition-colors button-icon-reroll" disabled={!!charBusy} aria-describedby={ariaBusy} title={busyReason} class:dyna-icon={rerollIcon === 'dynamic' || rerollIcon === 'force'} class:force-show={rerollIcon === 'force'} onclick={async () => {
+                await swipe(onReroll, language.rerollConfirm)
             }}>
                 <RefreshCcwIcon size={20}/>
             </button>
@@ -1042,10 +1140,7 @@
 
     {#if totalPages > 1}
         <button class="flex items-center hover:text-red-500 transition-colors" onclick={async () => {
-            await sleep(1)
-            if(await alertConfirm(language.deleteRerollMessageConfirm)){
-                onDeleteSwipe()
-            }
+            await swipe(onDeleteSwipe, language.deleteRerollMessageConfirm, true)
         }}>
             <TrashIcon size={20}/>
             {#if showNames}
@@ -1055,13 +1150,13 @@
     {/if}
 
     <button class="flex items-center hover:text-primary transition-colors" onclick={async () => {
-        await sleep(1)
-        const currentChat = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage]
-
+        const row = resolveRow(true)
+        if (!row?.msg || row.charIdx !== $selectedCharID || row.char.chatPage !== row.chatIdx) return
+        const currentChat = row.chat
         if(DBState.db.createFolderOnBranch && !currentChat.folderId){
             const folderId = v4()
-            DBState.db.characters[selIdState.selId].chatFolders ??= []
-            DBState.db.characters[selIdState.selId].chatFolders.unshift({
+            row.char.chatFolders ??= []
+            row.char.chatFolders.unshift({
                 id: folderId,
                 name: `Branches of ${currentChat.name}`,
                 folded: false,
@@ -1069,11 +1164,11 @@
             currentChat.folderId = folderId
         }
         
-        const currentMessage = currentChat.message[idx]
+        const currentMessage = row.msg
         const newChat = $state.snapshot(currentChat)
         newChat.name = createChatCopyName(newChat.name, 'Branch')
         newChat.id = v4()
-        newChat.message = newChat.message.slice(0, idx + 1)
+        newChat.message = newChat.message.slice(0, row.index + 1)
         // Own message ids for the branch; drops summaries/bookmarks that point past the cut
         reissueMessageIds(newChat, currentChat.message.map(m => m.chatId))
         newChat.message.push({
@@ -1084,7 +1179,7 @@
             chatId: v4(),
         })
 
-        DBState.db.characters[selIdState.selId].chats.unshift(newChat)
+        row.char.chats.unshift(newChat)
         changeChatTo(0)
     }}>
         <SplitIcon size={20}/>
@@ -1094,9 +1189,8 @@
     </button>
 
     <button class="flex items-center hover:text-primary transition-colors" onclick={async () => {
-        await sleep(1)
-        const currentMessage = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx]
-        DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].disabled = !currentMessage.disabled
+        const currentMessage = resolveRow(true)?.msg
+        if (currentMessage) currentMessage.disabled = !currentMessage.disabled
     }}>
         <PowerOff size={20}/>
         {#if showNames}
@@ -1105,9 +1199,8 @@
     </button>
 
     <button class="flex items-center hover:text-primary transition-colors" onclick={async () => {
-        await sleep(1)
-        const currentMessage = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx]
-        DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].disabled = currentMessage.disabled === 'allBefore' ? false : 'allBefore'
+        const currentMessage = resolveRow(true)?.msg
+        if (currentMessage) currentMessage.disabled = currentMessage.disabled === 'allBefore' ? false : 'allBefore'
     }}>
         <Scissors size={20}/>
         {#if showNames}
@@ -1119,7 +1212,7 @@
 
 {#snippet senderIcon(options:{rounded?:boolean,styleFix?:string} = {})}
     {#if !blankMessage && !$HideIconStore}
-        {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground"}
+        {#if room?.chaId === "§playground"}
         <div class="shadow-lg border-textcolor2 border flex justify-center items-center text-textcolor2" style={options?.styleFix ?? `height:${DBState.db.iconsize * 3.5 / 100}rem;width:${DBState.db.iconsize * 3.5 / 100}rem;min-width:${DBState.db.iconsize * 3.5 / 100}rem`}
             class:rounded-md={options?.rounded} class:rounded-full={options?.rounded}>
                 {#if name === 'assistant'}
@@ -1293,7 +1386,7 @@
 <!-- NodeOnly Standard: 전용 외부 구조 -->
 <div class="flex max-w-full justify-center risu-chat"
      data-chat-index={idx}
-     data-chat-id={DBState.db.characters?.[selIdState.selId]?.chats?.[DBState.db.characters?.[selIdState.selId]?.chatPage]?.message?.[idx]?.chatId ?? ''}
+     data-chat-id={messageId ?? originalMessage?.chatId ?? ''}
      style={isLastMemory ? `border-top:${DBState.db.memoryLimitThickness}px solid rgba(98, 114, 164, 0.7);` : ''}
      onclickcapture={handleButtonTriggerWithin}
      onsubmitcapture={handleFormTriggerWithin}>
@@ -1307,16 +1400,10 @@
                 <!-- Header: icon + name -->
                 <div class="flex items-center gap-3 mb-4">
                     {@render senderIcon({rounded: DBState.db.roundIcons})}
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if room?.chaId === "§playground" && renderedRow?.msg}
                         <span class="text-lg sm:text-xl text-textcolor flex items-center">
-                            <span>{DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'Assistant' : 'User'}</span>
-                            <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
-                                DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'user' : 'char'
-                                ReloadChatPointer.update((v) => {
-                                    v[idx] = (v[idx] ?? 0) + 1
-                                    return v
-                                })
-                            }}><ArrowLeftRightIcon size="18" /></button>
+                            <span>{renderedRow?.msg?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <button class="ml-2 text-textcolor2 hover:text-textcolor" title={busyReason} onclick={switchRole}><ArrowLeftRightIcon size="18" /></button>
                         </span>
                     {:else if !$HideIconStore}
                         <span class="text-lg sm:text-xl text-textcolor">{name}</span>
@@ -1352,7 +1439,7 @@
 <!-- 기존 테마: 공유 외부 구조 -->
 <div class="flex max-w-full justify-center risu-chat"
      data-chat-index={idx}
-     data-chat-id={DBState.db.characters?.[selIdState.selId]?.chats?.[DBState.db.characters?.[selIdState.selId]?.chatPage]?.message?.[idx]?.chatId ?? ''}
+     data-chat-id={messageId ?? originalMessage?.chatId ?? ''}
      style={isLastMemory ? `border-top:${DBState.db.memoryLimitThickness}px solid rgba(98, 114, 164, 0.7);` : ''}
      onclickcapture={handleButtonTriggerWithin}
      onsubmitcapture={handleFormTriggerWithin}>
@@ -1368,7 +1455,7 @@
                     class:rounded-tr-none={role === 'user'}
                 >
                     <p class="text-gray-800">{@render textBox()}</p>
-                    {#if DBState.db.characters?.[selIdState.selId]?.chats?.[DBState.db.characters?.[selIdState.selId]?.chatPage]?.message?.[idx]?.time}
+                    {#if renderedRow?.msg?.time}
                         <span class="text-xs text-textcolor2 mt-1 block">
                             {new Intl.DateTimeFormat(undefined, {
                                 hour: '2-digit',
@@ -1377,7 +1464,7 @@
                                 month: '2-digit',
                                 day: '2-digit',
                                 hour12: false
-                            }).format(DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].time)}
+                            }).format(renderedRow?.msg?.time)}
                         </span>
                     {/if}
                 </div>
@@ -1415,16 +1502,10 @@
             {@render senderIcon({rounded: DBState.db.roundIcons})}
             <span class="flex flex-col ml-4 w-full max-w-full min-w-0 text-black">
                 <div class="flexium items-center chat-width">
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && !blankMessage && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if room?.chaId === "§playground" && !blankMessage && renderedRow?.msg}
                         <span class="chat-width text-xl border-darkborderc flex items-center text-textcolor">
-                            <span>{DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'Assistant' : 'User'}</span>
-                            <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
-                                DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'user' : 'char'
-                                ReloadChatPointer.update((v) => {
-                                    v[idx] = (v[idx] ?? 0) + 1
-                                    return v
-                                })
-                            }}><ArrowLeftRightIcon size="18" /></button>
+                            <span>{renderedRow?.msg?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <button class="ml-2 text-textcolor2 hover:text-textcolor" title={busyReason} onclick={switchRole}><ArrowLeftRightIcon size="18" /></button>
                         </span>
                     {:else if !blankMessage && !$HideIconStore}
                         <div class="chat-width text-xl unmargin text-textcolor flex items-center">
@@ -1440,16 +1521,10 @@
             {@render senderIcon({rounded: DBState.db.roundIcons})}
             <span class="flex flex-col ml-4 w-full max-w-full min-w-0 text-black">
                 <div class="flexium items-center chat-width">
-                    {#if DBState.db.characters[selIdState.selId]?.chaId === "§playground" && !blankMessage && DBState.db.characters[selIdState.selId]?.chats?.[DBState.db.characters[selIdState.selId]?.chatPage]?.message?.[idx]}
+                    {#if room?.chaId === "§playground" && !blankMessage && renderedRow?.msg}
                         <span class="chat-width text-xl border-darkborderc flex items-center text-textcolor">
-                            <span>{DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'Assistant' : 'User'}</span>
-                            <button class="ml-2 text-textcolor2 hover:text-textcolor" onclick={() => {
-                                DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role = DBState.db.characters[selIdState.selId].chats[DBState.db.characters[selIdState.selId].chatPage].message[idx].role === 'char' ? 'user' : 'char'
-                                ReloadChatPointer.update((v) => {
-                                    v[idx] = (v[idx] ?? 0) + 1
-                                    return v
-                                })
-                            }}><ArrowLeftRightIcon size="18" /></button>
+                            <span>{renderedRow?.msg?.role === 'char' ? 'Assistant' : 'User'}</span>
+                            <button class="ml-2 text-textcolor2 hover:text-textcolor" title={busyReason} onclick={switchRole}><ArrowLeftRightIcon size="18" /></button>
                         </span>
                     {:else if !blankMessage && !$HideIconStore}
                         <div class="chat-width text-xl unmargin text-textcolor flex items-center">

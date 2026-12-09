@@ -2,7 +2,7 @@ import fc from 'fast-check'
 import { writable } from 'svelte/store'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { DBState } from '../../stores.svelte'
-import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from '../chatVar.svelte'
+import { getActiveParserContext, getChatVar, getChatVarOf, getGlobalChatVar, runWithParserContext, setChatVar, setChatVarOf } from '../chatVar.svelte'
 import { resetChatVariables } from './cbs/lib'
 
 //#region module mocks
@@ -145,4 +145,36 @@ test('returns "null" for undefined variables', () => {
       expect(getGlobalChatVar(`toggle_${key}`)).toBe('null')
     })
   )
+})
+
+test('nested parsing inherits omitted fields and restores the outer room after an inner exception', () => {
+  const a = { chat: { scriptstate: { $score: 'a' } } as never, toggleSnapshot: { toggle_mode: 'A' }, triggerId: 'trigger-a' }
+  const b = { chat: { scriptstate: { $score: 'b' } } as never, toggleSnapshot: { toggle_mode: 'B' }, triggerId: 'trigger-b' }
+  const read = () => [getChatVar('score'), getGlobalChatVar('toggle_mode'), getActiveParserContext()?.triggerId]
+  runWithParserContext(a, () => {
+    expect(runWithParserContext({}, read)).toEqual(['a', 'A', 'trigger-a'])
+    expect(() => runWithParserContext(b, () => {
+      expect(read()).toEqual(['b', 'B', 'trigger-b'])
+      throw Error('inner parse')
+    })).toThrow('inner parse')
+    expect(read()).toEqual(['a', 'A', 'trigger-a'])
+  })
+  expect(getActiveParserContext()).toBeNull()
+})
+
+test('separate asynchronous continuations reenter their captured contexts only during each parse', async () => {
+  const owners = ['a', 'b'].map(id => ({ chat: { scriptstate: { $score: id } } as never, triggerId: id }))
+  const results = await Promise.all(owners.map(async ctx => {
+    await Promise.resolve()
+    expect(getActiveParserContext()).toBeNull()
+    return runWithParserContext(ctx, () => [getChatVar('score'), getActiveParserContext()?.triggerId])
+  }))
+  expect(results).toEqual([['a', 'a'], ['b', 'b']])
+  expect(getActiveParserContext()).toBeNull()
+})
+
+test('rejects a Promise-returning context callback and unwinds the active room', () => {
+  // @ts-expect-error Parser context is scoped to a synchronous call.
+  expect(() => runWithParserContext({}, async () => 1)).toThrow('Parser contexts must be synchronous')
+  expect(getActiveParserContext()).toBeNull()
 })

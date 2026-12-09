@@ -30,8 +30,7 @@ export function setObjectValue<T>(obj: T, key: string, value: any): T {
     return obj
 }
 
-export function getAdditionalParameters(aiModel?: string): [string, string][] {
-    const db = getDatabase()
+export function getAdditionalParameters(aiModel?: string, db = getDatabase()): [string, string][] {
 
     if (!aiModel) {
         return []
@@ -153,9 +152,10 @@ export function applyParameters(
     arg: {
         ignoreTopKIfZero?: boolean
         modelId:string
+        settings?: ReturnType<typeof getDatabase>
     },
 ): Record<string, any> {
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
 
     function getEffort(effort: number) {
         switch (effort) {

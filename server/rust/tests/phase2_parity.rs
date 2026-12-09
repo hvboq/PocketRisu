@@ -9,6 +9,9 @@ use axum::http::header;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use pocketrisu_server::backup::encode_backup_entry;
+use pocketrisu_server::chat_store::hydrate_database_for_disk;
+use pocketrisu_server::db::DB_BLOB_KEY;
+use pocketrisu_server::plugin_storage;
 use pocketrisu_server::risu_save::{decode_risu_save, encode_risu_save_legacy, normalize_json};
 use pocketrisu_server::{build_router, AppState};
 use serde_json::{json, Value};
@@ -163,14 +166,18 @@ async fn phase2_asset_manifests_and_bulk_assets_e2e() {
     let dir = TempDir::new("manifests");
     let (base, state, _srv) = spawn_test_server(dir.path()).await;
     let client = reqwest::Client::new();
-    let (token, sid, _) = auth_session(&client, &base).await;
+    let (token, sid, cookie) = auth_session(&client, &base).await;
 
     let db = json!({
         "apiType": "openai",
         "characters": [{
             "chaId": "c1",
             "name": "Char 1",
-            "chats": [],
+            "chats": [{
+                "id": "chat-c1",
+                "name": "Main",
+                "message": [{"role": "char", "data": "Keep this conversation."}]
+            }],
             "additionalAssets": [
                 ["happy.png", "assets/h.png", "png"],
                 ["sad.png", "assets/s.png", "png"]
@@ -204,7 +211,7 @@ async fn phase2_asset_manifests_and_bulk_assets_e2e() {
     let (sid, seed_imp) = import_backup(&client, &base, &token, &sid, seed).await;
     assert_eq!(seed_imp["ok"], true);
 
-    let db_hex = hex::encode("database/database.bin");
+    let db_hex = hex::encode(DB_BLOB_KEY);
     let read_res = client
         .get(format!("{base}/api/read"))
         .header("risu-auth", &token)
@@ -213,11 +220,22 @@ async fn phase2_asset_manifests_and_bulk_assets_e2e() {
         .await
         .unwrap();
     assert_eq!(read_res.status(), 200);
-    let read_db =
-        normalize_json(&decode_risu_save(&read_res.bytes().await.unwrap()).unwrap());
+    let read_db = normalize_json(&decode_risu_save(&read_res.bytes().await.unwrap()).unwrap());
     let mod_desc = read_db["modules"][0]["assetManifest"].clone();
     assert!(mod_desc["id"].as_str().is_some());
     assert!(read_db["modules"][0].get("assets").is_none());
+    assert!(read_db["characters"][0]["additionalAssetManifest"]["id"].is_string());
+    assert!(read_db["personas"][0]["embeddedModule"]["assetManifest"]["id"].is_string());
+    assert_eq!(read_db["characters"][0]["chats"][0]["_stub"], true);
+
+    let mut invalid_db = read_db.clone();
+    invalid_db["personas"][0]["embeddedModule"]["assetManifest"]["id"] =
+        json!("missing-persona-manifest");
+    let err = hydrate_database_for_disk(&state, &invalid_db, None).unwrap_err();
+    assert_eq!(
+        err,
+        "Asset manifest is unavailable or corrupt: missing-persona-manifest"
+    );
 
     let stats_res = client
         .get(format!("{base}/api/asset-manifests/stats"))
@@ -335,6 +353,46 @@ async fn phase2_asset_manifests_and_bulk_assets_e2e() {
         .await
         .unwrap();
     assert_eq!(conflict_patch.status(), 409);
+
+    let flush = client
+        .post(format!("{base}/api/db/flush"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(flush.status(), 200);
+    let stored_bytes = state
+        .db
+        .lock()
+        .unwrap()
+        .kv_get(DB_BLOB_KEY)
+        .unwrap()
+        .unwrap();
+    let stored = decode_risu_save(&stored_bytes).unwrap();
+    let mut expected_module_assets = db["modules"][0]["assets"].clone();
+    expected_module_assets
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["b.png", "assets/b.png", "png"]));
+    assert_eq!(stored["modules"][0]["assets"], expected_module_assets);
+    assert!(stored["modules"][0].get("assetManifest").is_none());
+    assert_eq!(
+        stored["characters"][0]["additionalAssets"],
+        db["characters"][0]["additionalAssets"]
+    );
+    assert!(stored["characters"][0]
+        .get("additionalAssetManifest")
+        .is_none());
+    let embedded = &stored["personas"][0]["embeddedModule"];
+    assert_eq!(
+        embedded["assets"],
+        db["personas"][0]["embeddedModule"]["assets"]
+    );
+    assert!(embedded.get("assetManifest").is_none());
+    assert_eq!(
+        stored["characters"][0]["chats"],
+        db["characters"][0]["chats"]
+    );
 
     // Bulk write + read
     let bad_bw = client
@@ -544,6 +602,41 @@ async fn phase2_backup_export_import_and_server_backup_e2e() {
         .unwrap();
     let fname = done_line["filename"].as_str().unwrap().to_string();
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _inlay_lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(state.inlay_dir.join("in1.png"))
+            .expect("lock existing inlay against backup reads");
+        let failed_save = client
+            .post(format!("{base}/api/backup/server/save"))
+            .header("risu-auth", &token)
+            .header("x-session-id", &sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_save.status(), 200);
+        let failure_events: Vec<Value> = failed_save
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let failure = failure_events.last().unwrap();
+        assert_eq!(failure["type"], "error");
+        assert!(failure["message"].as_str().unwrap().contains("inlay/in1.png"));
+        assert!(!failure_events.iter().any(|event| event["type"] == "done"));
+        let files: Vec<_> = fs::read_dir(&safe_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, [std::ffi::OsString::from(fname.as_str())]);
+    }
+
     let list_res = client
         .get(format!("{base}/api/backup/server/list"))
         .header("risu-auth", &token)
@@ -729,6 +822,110 @@ async fn phase2_character_archive_and_inlay_references_e2e() {
         .unwrap();
     assert_eq!(del_arch.status(), 200);
 
+    state.shutdown_flush().await;
+}
+
+#[tokio::test]
+async fn phase2_chat_stubs_without_bodies_report_not_found() {
+    let dir = TempDir::new("missing-chat-body");
+    let (base, state, _srv) = spawn_test_server(dir.path()).await;
+    let client = reqwest::Client::new();
+    let (token, _, _) = auth_session(&client, &base).await;
+    let db = json!({
+        "characters": [{
+            "chaId": "character",
+            "chats": [
+                { "id": "missing", "name": "Missing", "_stub": true },
+                { "id": "empty", "name": "Empty", "message": [] },
+                { "id": "malformed", "name": "Malformed", "message": null }
+            ]
+        }]
+    });
+    let bytes = encode_risu_save_legacy(&db, false).unwrap();
+    state.db.lock().unwrap().kv_set(DB_BLOB_KEY, &bytes).unwrap();
+
+    for (index, expected_id, status) in [
+        (0, Some("missing"), 404),
+        (0, None, 404),
+        (0, Some("wrong"), 409),
+        (1, Some("empty"), 200),
+        (2, Some("malformed"), 500),
+    ] {
+        let request = client
+            .get(format!("{base}/api/chat-content/character/{index}"))
+            .header("risu-auth", &token);
+        let request = match expected_id {
+            Some(id) => request.header("x-chat-id", id),
+            None => request,
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status, "chat {index} with {expected_id:?}");
+        if status == 404 {
+            let error: Value = response.json().await.unwrap();
+            assert_eq!(error["error"], "Chat body not found");
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase2_invalid_snapshot_keeps_live_database_and_plugins() {
+    let dir = TempDir::new("invalid-snapshot");
+    let (base, state, _srv) = spawn_test_server(dir.path()).await;
+    let client = reqwest::Client::new();
+    let (token, sid, _) = auth_session(&client, &base).await;
+
+    let live =
+        encode_risu_save_legacy(&json!({ "characters": [{ "chaId": "live" }] }), false).unwrap();
+    let invalid_snapshots = [
+        ("database/dbbackup-1.bin", vec![0xc1; 5]),
+        (
+            "database/dbbackup-2.bin",
+            encode_risu_save_legacy(&json!("not a database object"), false).unwrap(),
+        ),
+        ("database/dbbackup-3.bin", b"RISUSAVE\0".to_vec()),
+        (
+            "database/dbbackup-4.bin",
+            b"RISUSAVE\0\x01\0\x04root\x02\0\0\0{}\x02\0".to_vec(),
+        ),
+        (
+            "database/dbbackup-5.bin",
+            b"RISUSAVE\0\x01\0\x04root\x02\0\0\0[]".to_vec(),
+        ),
+    ];
+    {
+        let db = state.db.lock().unwrap();
+        db.kv_set(DB_BLOB_KEY, &live).unwrap();
+        plugin_storage::set(&db, "qa/value", &json!("keep")).unwrap();
+        for (key, bytes) in &invalid_snapshots {
+            db.kv_set(key, bytes).unwrap();
+        }
+    }
+
+    for (key, _) in invalid_snapshots {
+        let res = client
+            .post(format!("{base}/api/db/snapshots/restore"))
+            .header("risu-auth", &token)
+            .header("x-session-id", &sid)
+            .json(&json!({ "key": key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 422, "{key}");
+        assert!(res.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid database snapshot"));
+
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            db.kv_get(DB_BLOB_KEY).unwrap().as_deref(),
+            Some(live.as_slice())
+        );
+        assert_eq!(
+            plugin_storage::get(&db, "qa/value").unwrap(),
+            Some(json!("keep"))
+        );
+    }
     state.shutdown_flush().await;
 }
 

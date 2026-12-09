@@ -9,6 +9,7 @@ import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
+import { messageFingerprints, chatMetadataFingerprint } from "./chatFingerprint"
 import type { PatchServerTimings } from "./saveMetrics"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
@@ -48,6 +49,13 @@ export function saveResponseDeadlineMs(uploadBytes: number): number {
 /** A request cut off for getting no answer in time (a save deadline or an auth request). */
 export function isRequestTimeout(error: unknown): boolean {
     return (error instanceof DOMException || error instanceof Error) && error.name === 'TimeoutError'
+}
+
+function assertValidDecodedChatPayload(raw: unknown, context: string): any {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray((raw as any).message)) {
+        throw new Error(`${context} error: malformed chat payload`)
+    }
+    return raw
 }
 
 /**
@@ -684,7 +692,7 @@ export class NodeStorage{
     }
 
     /** saveDeadline: an autosave write, cut off like the other save requests (SAVE_RESPONSE_BASE_MS). */
-    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean }) {
+    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean, createInlay?: boolean }) {
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
@@ -697,9 +705,10 @@ export class NodeStorage{
             body: value as any,
             headers
         }
+        const url = options?.createInlay ? '/api/inlays/create' : '/api/write'
         const da = options?.saveDeadline
-            ? await this.authFetchForSave('/api/write', init, value.byteLength)
-            : await this.authFetch('/api/write', init)
+            ? await this.authFetchForSave(url, init, value.byteLength)
+            : await this.authFetch(url, init)
         if(da.status === 409){
             const data = await da.json()
             throw new ConflictError(data.error, data.currentEtag, typeof data.code === 'string' ? data.code : undefined)
@@ -726,8 +735,7 @@ export class NodeStorage{
         this._lastDbWriteDiagnostics = null
         return diagnostics
     }
-    /** saveDeadline: a read of the autosave cycle, cut off like the save requests (SAVE_RESPONSE_BASE_MS). */
-    async getItem(key:string, options?: { saveDeadline?: boolean }):Promise<Buffer> {
+    private async fetchStoredItem(key: string, options?: { saveDeadline?: boolean }): Promise<Response> {
         const headers: Record<string, string> = {
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
         }
@@ -739,7 +747,12 @@ export class NodeStorage{
         if(da.status < 200 || da.status >= 300){
             throw await this.storageRequestError('getItem', da)
         }
+        return da
+    }
 
+    /** saveDeadline: a read of the autosave cycle, cut off like the save requests (SAVE_RESPONSE_BASE_MS). */
+    async getItem(key:string, options?: { saveDeadline?: boolean }):Promise<Buffer> {
+        const da = await this.fetchStoredItem(key, options)
         const data = Buffer.from(await da.arrayBuffer())
 
         // Capture ETag for database.bin, only once its data has arrived: a
@@ -755,6 +768,13 @@ export class NodeStorage{
 
         return data
     }
+
+    async getItemVersion(key: string): Promise<string | null> {
+        const response = await this.fetchStoredItem(key)
+        await response.arrayBuffer()
+        return response.headers.get('x-kv-etag')
+    }
+
     async keys(prefix: string = ''):Promise<string[]>{
         const headers: Record<string, string> = {
         }
@@ -883,7 +903,7 @@ export class NodeStorage{
      *  in-memory copy is outdated and must reload before writing again. */
     async getWriterLockState(): Promise<'free' | 'active' | 'fresh' | 'stale' | 'unknown'> {
         try {
-            const res = await this.authFetch('/api/session/lock-status')
+            const res = await this.authFetchGetWithFirstByteTimeout('/api/session/lock-status')
             if (!res.ok) return 'unknown'
             const data = await res.json()
             return data?.state ?? 'unknown'
@@ -991,7 +1011,7 @@ export class NodeStorage{
                 'accept': 'application/octet-stream'
             }
         })
-        if (da.status < 200 || da.status >= 300) throw 'getItems Error'
+        if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('getItems', da)
 
         const ct = da.headers.get('content-type') || ''
         if (ct.includes('application/octet-stream')) {
@@ -1499,7 +1519,8 @@ export class NodeStorage{
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const buffer = new Uint8Array(await da.arrayBuffer())
-        return normalizeChat(await decodeRisuSave(buffer))
+        const rawDecoded = assertValidDecodedChatPayload(await decodeRisuSave(buffer), 'fetchChatContent')
+        return normalizeChat(rawDecoded)
     }
 
     /**
@@ -1507,7 +1528,13 @@ export class NodeStorage{
      * answers with only the messages after it when the prefix verifies —
      * `deltaBase` is then set and `chat.message` holds just the rest.
      */
-    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null> {
+    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{
+        chat: any,
+        deltaBase: number | null,
+        rawMessageFingerprints?: string[],
+        rawMetaFp?: string,
+        serverVersion?: { count: number, fp: string, metaFp?: string },
+    } | null> {
         const headers: Record<string, string> = { 'x-chat-id': chatId }
         if (base) {
             headers['x-chat-base-count'] = String(base.count)
@@ -1517,9 +1544,31 @@ export class NodeStorage{
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const deltaHeader = da.headers.get('x-chat-delta-base')
-        const deltaBase = deltaHeader !== null && base && Number(deltaHeader) === base.count ? base.count : null
+        const deltaBase = deltaHeader !== null && base && /^\d+$/.test(deltaHeader.trim()) && Number(deltaHeader.trim()) === base.count ? base.count : null
+        const serverCountHdr = da.headers.get('x-chat-server-count')
+        const serverFpHdr = da.headers.get('x-chat-server-fp')
+        const serverMetaFpHdr = da.headers.get('x-chat-server-meta-fp')?.trim() || ''
+        let serverVersion: { count: number, fp: string, metaFp?: string } | undefined
+        if (typeof serverCountHdr === 'string' && /^\d+$/.test(serverCountHdr.trim()) && typeof serverFpHdr === 'string' && serverFpHdr) {
+            const parsedCount = Number(serverCountHdr.trim())
+            if (Number.isSafeInteger(parsedCount) && parsedCount >= 0) {
+                serverVersion = { count: parsedCount, fp: serverFpHdr }
+            }
+        }
         const buffer = new Uint8Array(await da.arrayBuffer())
-        return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
+        const rawDecoded = assertValidDecodedChatPayload(await decodeRisuSave(buffer), 'fetchChatContentDelta')
+        const rawMessageFingerprints = messageFingerprints(rawDecoded.message)
+        const rawMetaFp = serverMetaFpHdr || chatMetadataFingerprint(rawDecoded)
+        if (serverVersion) {
+            serverVersion.metaFp = rawMetaFp
+        }
+        return {
+            chat: normalizeChat(rawDecoded, deltaBase ?? 0),
+            deltaBase,
+            rawMessageFingerprints,
+            rawMetaFp,
+            serverVersion,
+        }
     }
 
     /**
@@ -1528,7 +1577,13 @@ export class NodeStorage{
      * The body is gzipped when the browser can. Returns 'base-mismatch' when
      * the server could not verify the prefix (the caller then saves in full).
      */
-    async saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'> {
+    async saveChatContentDelta(
+        chaId: string,
+        chatIndex: number,
+        chatId: string,
+        chat: any,
+        base: { count: number, fp: string, totalCount?: number, totalFp?: string, metaFp?: string } | null
+    ): Promise<'ok' | 'base-mismatch'> {
         const encoded = encodeRisuSaveLegacy(chat)
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
@@ -1537,6 +1592,13 @@ export class NodeStorage{
         if (base) {
             headers['x-chat-base-count'] = String(base.count)
             headers['x-chat-base-fp'] = base.fp
+            if (typeof base.totalCount === 'number' && base.totalFp) {
+                headers['x-chat-base-total-count'] = String(base.totalCount)
+                headers['x-chat-base-total-fp'] = base.totalFp
+            }
+            if (typeof base.metaFp === 'string' && base.metaFp) {
+                headers['x-chat-base-meta-fp'] = base.metaFp
+            }
         }
         const gzipped = await gzipForUpload(encoded)
         if (gzipped) headers['content-encoding'] = 'gzip'
@@ -1634,6 +1696,20 @@ export class NodeStorage{
             throw new Error(body?.error ?? `inlay reference scan error: ${da.status}`)
         }
         return await da.json()
+    }
+
+    async removeInlaysWithDraftCheck(ids: string[]): Promise<{ removed: string[]; referenced: string[] }> {
+        const response = await this.authFetch('/api/inlays/remove-with-draft-check', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ids }),
+        })
+        if (!response.ok) throw await this.storageRequestError('removeInlaysWithDraftCheck', response)
+        const result = await response.json()
+        if (!Array.isArray(result.removed) || !Array.isArray(result.referenced)) {
+            throw new Error('Invalid inlay deletion response')
+        }
+        return result
     }
 
     /** Every deactivated character as a full legacy record (partial backup). */

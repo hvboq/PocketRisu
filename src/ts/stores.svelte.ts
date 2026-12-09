@@ -49,6 +49,7 @@ export const botMakerMode = writable(false)
 export const moduleBackgroundEmbedding = writable('')
 export const openPresetList = writable(false)
 // Character manager popup (desktop overlay; mobile mounts it inline).
+export const activityPanelOpen = writable(false)
 export const openCharacterManager = writable(false)
 // Folder settings dialog target: characterOrder folder id, or null when closed.
 export const folderSettingsTarget = writable<string | null>(null)
@@ -309,6 +310,9 @@ $effect.root(() => {
         }
     })
     $effect(() => {
+        if (!Array.isArray(DBState?.db?.modules)) {
+            return
+        }
         try { deepTouch(DBState.db.modules) } catch (e) {
             console.warn('[ModuleUpdate] deepTouch(modules) failed:', e)
             return

@@ -15,7 +15,7 @@ import { reencodeImage } from "./process/files/inlays"
 import { PngChunk } from "./pngChunk"
 import type { OnnxModelFiles } from "./process/transformers"
 import { CharXImporter, CharXSkippableChecker, CharXWriter } from "./process/processzip"
-import { exportModuleLegacy, readModule, type RisuModule } from "./process/modules"
+import { exportModuleLegacy, importLegacyModule, readModule, type RisuModule } from "./process/modules"
 import { filterBlockedRealmCards, isRealmCreatorBlocked } from "./realmBlocking"
 import { normalizeOnboarding } from "./onboarding"
 
@@ -106,6 +106,7 @@ export async function importCharacterProcess<T extends boolean = false>(f:{
         if(importer.moduleData){
             // Asked once from the card after assets are saved; asking here gets hidden by the asset progress alert
             const md = await readModule(Buffer.from(importer.moduleData), {confirmLowLevelAccess: false})
+            if (!md) return null
             card.data.extensions ??= {}
             card.data.extensions.risuai ??= {}
             card.data.extensions.risuai.triggerscript = md.trigger ?? []
@@ -410,16 +411,7 @@ export async function importFileByName(name:string, data:Uint8Array):Promise<boo
         return true
     }
     if(name.endsWith('risum')){
-        // View, not copy: asset modules can be hundreds of MB.
-        const md = await readModule(Buffer.from(data.buffer, data.byteOffset, data.byteLength))
-        // readModule has already told the user why.
-        if(!md){
-            return false
-        }
-        md.id = v4()
-        const db = getDatabase()
-        db.modules.push(md)
-        notifySuccess(language.successImport)
+        if (!await importLegacyModule(data)) return false
         openSettings(SettingsRoute.Module)
         return true
     }
@@ -526,12 +518,7 @@ export async function characterURLImport() {
         if(data.status !== 200){
             return
         }
-        const module = new Uint8Array(await data.arrayBuffer())
-        const md = await readModule(Buffer.from(module))
-        md.id = v4()
-        const db = getDatabase()
-        db.modules.push(md)
-        notifySuccess(language.successImport)
+        if (!await importLegacyModule(new Uint8Array(await data.arrayBuffer()))) return
         openSettings(SettingsRoute.Module)
     }
     if(hash.startsWith('#share_preset')){

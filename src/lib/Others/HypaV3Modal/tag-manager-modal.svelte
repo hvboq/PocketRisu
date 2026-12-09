@@ -6,47 +6,55 @@
     CheckIcon,
   } from "@lucide/svelte";
   import { language } from "src/lang";
-  import { DBState, selectedCharID } from "src/ts/stores.svelte";
+  import type { SerializableHypaV3Data } from "src/ts/process/memory/hypav3";
   import type { TagManagerState } from "./types";
 
   interface Props {
     tagManagerState: TagManagerState;
+    hypaV3Data: SerializableHypaV3Data;
   }
 
   let {
     tagManagerState = $bindable(),
+    hypaV3Data,
   }: Props = $props();
 
-  const hypaV3Data = $derived(
-    DBState.db.characters[$selectedCharID].chats[
-      DBState.db.characters[$selectedCharID].chatPage
-    ].hypaV3Data
-  );
+  const summaryIndex = $derived.by(() => {
+    const target = tagManagerState.target;
+    if (!target || target.memory !== hypaV3Data) return -1;
+    return hypaV3Data.summaries.indexOf(target.summary);
+  });
+  const summary = $derived(summaryIndex >= 0 ? tagManagerState.target?.summary : null);
+  const tags = $derived(summary?.tags ?? []);
+  let newTagInput = $state("");
+  const newTagName = $derived(newTagInput.trim());
+  const editedTagName = $derived(tagManagerState.editingTag.trim());
+  const duplicateNewTag = $derived(!!newTagName && tags.includes(newTagName));
+  const duplicateEditedTag = $derived(!!editedTagName && tags.some(
+    (tag, index) => index !== tagManagerState.editingTagIndex && tag === editedTagName
+  ));
 
   function closeTagManager() {
-    tagManagerState.isOpen = false;
-    tagManagerState.currentSummaryIndex = -1;
-    tagManagerState.editingTag = "";
-    tagManagerState.editingTagIndex = -1;
+    tagManagerState.target = null;
+    newTagInput = "";
+    cancelEditingTag();
   }
 
-  function addTag(summaryIndex: number, tagName: string) {
-    if (!tagName.trim()) return;
+  $effect.pre(() => {
+    if (tagManagerState.target && summaryIndex < 0) closeTagManager();
+  });
 
-    const summary = hypaV3Data.summaries[summaryIndex];
-    if (!summary.tags) {
-      summary.tags = [];
-    }
-
-    if (!summary.tags.includes(tagName.trim())) {
-      summary.tags.push(tagName.trim());
-    }
+  function addTag() {
+    if (!summary || !newTagName || duplicateNewTag) return;
+    summary.tags = [...tags, newTagName];
+    newTagInput = "";
   }
 
-  function removeTag(summaryIndex: number, tagIndex: number) {
-    const summary = hypaV3Data.summaries[summaryIndex];
-    if (summary.tags && tagIndex >= 0 && tagIndex < summary.tags.length) {
-      summary.tags.splice(tagIndex, 1);
+  function removeTag(tagIndex: number) {
+    if (tagIndex < 0 || tagIndex >= tags.length) return;
+    tags.splice(tagIndex, 1);
+    if (tagManagerState.editingTagIndex > tagIndex) {
+      tagManagerState.editingTagIndex--;
     }
   }
 
@@ -56,15 +64,10 @@
   }
 
   function saveEditingTag() {
-    if (tagManagerState.editingTagIndex === -1 || !tagManagerState.editingTag.trim()) return;
-
-    const summary = hypaV3Data.summaries[tagManagerState.currentSummaryIndex];
-    if (summary.tags && tagManagerState.editingTagIndex < summary.tags.length) {
-      summary.tags[tagManagerState.editingTagIndex] = tagManagerState.editingTag.trim();
-    }
-
-    tagManagerState.editingTag = "";
-    tagManagerState.editingTagIndex = -1;
+    const index = tagManagerState.editingTagIndex;
+    if (index < 0 || index >= tags.length || !editedTagName || duplicateEditedTag) return;
+    tags[index] = editedTagName;
+    cancelEditingTag();
   }
 
   function cancelEditingTag() {
@@ -72,12 +75,8 @@
     tagManagerState.editingTagIndex = -1;
   }
 
-  function handleAddTagEnter() {
-    addTag(tagManagerState.currentSummaryIndex, tagManagerState.editingTag);
-    tagManagerState.editingTag = "";
-  }
-
   function handleEditTagKeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
     if (e.key === 'Enter') {
       saveEditingTag();
     } else if (e.key === 'Escape') {
@@ -86,22 +85,23 @@
   }
 
   function handleAddTagKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter') {
-      handleAddTagEnter();
+    if (e.key === 'Enter' && !e.isComposing) {
+      addTag();
     }
   }
 </script>
 
 <!-- Tag Manager Modal -->
-{#if tagManagerState.isOpen && tagManagerState.currentSummaryIndex >= 0}
+{#if summary}
   <div class="fixed inset-0 z-50 p-4 bg-black/70 flex items-center justify-center">
     <div class="bg-zinc-900 rounded-lg p-6 w-full max-w-md">
       <div class="flex justify-between items-center mb-6">
         <h2 class="text-lg font-semibold text-zinc-300">
-          {language.hypaV3Modal.tagManagerTitle.replace("{0}", (tagManagerState.currentSummaryIndex + 1).toString())}
+          {language.hypaV3Modal.tagManagerTitle.replace("{0}", (summaryIndex + 1).toString())}
         </h2>
         <button
           class="p-2 text-zinc-400 hover:text-zinc-200 transition-colors"
+          aria-label={language.close}
           onclick={closeTagManager}
         >
           <XIcon class="w-5 h-5" />
@@ -115,38 +115,53 @@
             type="text"
             class="flex-1 px-3 py-2 text-sm rounded-sm border border-zinc-600 bg-zinc-900 text-zinc-200 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
             placeholder={language.hypaV3Modal.newTagName}
-            bind:value={tagManagerState.editingTag}
+            aria-invalid={duplicateNewTag}
+            bind:value={newTagInput}
             onkeydown={handleAddTagKeydown}
           />
           <button
-            class="px-4 py-2 rounded-sm bg-primary hover:bg-primary/90 text-white text-sm transition-colors"
-            onclick={handleAddTagEnter}
+            class="px-4 py-2 rounded-sm bg-primary hover:bg-primary/90 text-white text-sm transition-colors disabled:opacity-50"
+            onclick={addTag}
+            disabled={!newTagName || duplicateNewTag}
           >
             {language.add}
           </button>
         </div>
+        {#if duplicateNewTag}
+          <p class="mt-1 text-xs text-red-300" role="status">{language.hypaV3Modal.duplicateTag}</p>
+        {/if}
       </div>
 
       <!-- Tag List -->
       <div class="space-y-2 max-h-60 overflow-y-auto">
-        {#if hypaV3Data.summaries[tagManagerState.currentSummaryIndex].tags && hypaV3Data.summaries[tagManagerState.currentSummaryIndex].tags.length > 0}
-          {#each hypaV3Data.summaries[tagManagerState.currentSummaryIndex].tags as tag, tagIndex}
+        {#if tags.length > 0}
+          {#each tags as tag, tagIndex}
             <div class="flex items-center gap-2 px-3 py-2 rounded-sm bg-zinc-800">
               {#if tagManagerState.editingTagIndex === tagIndex}
-                <input
-                  type="text"
-                  class="flex-1 px-2 py-1 text-sm rounded-sm border border-zinc-600 bg-zinc-900 text-zinc-200 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
-                  bind:value={tagManagerState.editingTag}
-                  onkeydown={handleEditTagKeydown}
-                />
+                <div class="flex min-w-0 flex-1 flex-col gap-1">
+                  <input
+                    type="text"
+                    class="px-2 py-1 text-sm rounded-sm border border-zinc-600 bg-zinc-900 text-zinc-200 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    aria-label={language.hypaV3Modal.tag}
+                    aria-invalid={duplicateEditedTag}
+                    bind:value={tagManagerState.editingTag}
+                    onkeydown={handleEditTagKeydown}
+                  />
+                  {#if duplicateEditedTag}
+                    <p class="text-xs text-red-300" role="status">{language.hypaV3Modal.duplicateTag}</p>
+                  {/if}
+                </div>
                 <button
-                  class="p-1.5 text-green-400 hover:text-green-300 transition-colors"
+                  class="p-1.5 text-green-400 hover:text-green-300 transition-colors disabled:opacity-50"
+                  aria-label={language.apply}
                   onclick={saveEditingTag}
+                  disabled={!editedTagName || duplicateEditedTag}
                 >
                   <CheckIcon class="w-4 h-4" />
                 </button>
                 <button
                   class="p-1.5 text-zinc-400 hover:text-zinc-200 transition-colors"
+                  aria-label={language.cancel}
                   onclick={cancelEditingTag}
                 >
                   <XIcon class="w-4 h-4" />
@@ -161,7 +176,7 @@
                 </button>
                 <button
                   class="p-1.5 text-red-400 hover:text-red-300 transition-colors"
-                  onclick={() => removeTag(tagManagerState.currentSummaryIndex, tagIndex)}
+                  onclick={() => removeTag(tagIndex)}
                 >
                   <Trash2Icon class="w-4 h-4" />
                 </button>

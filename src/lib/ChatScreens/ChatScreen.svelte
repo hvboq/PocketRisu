@@ -3,6 +3,14 @@
     
     import { DBState } from 'src/ts/stores.svelte';
     import { CharEmotion, selectedCharID, openModuleListStore, chatEditorOverlay } from "../../ts/stores.svelte";
+    import ConversationActivityButton from '../UI/GUI/ConversationActivityButton.svelte'
+    import { DynamicGUI, MobileGUI, sideBarStore } from '../../ts/stores.svelte'
+    import { onMount } from 'svelte'
+    onMount(() => {
+        const reveal = () => { openChatList = false; openModuleList = false }
+        window.addEventListener('reveal-conversation', reveal)
+        return () => window.removeEventListener('reveal-conversation', reveal)
+    })
     import ResizeBox from './ResizeBox.svelte'
     import DefaultChatScreen from "./DefaultChatScreen.svelte";
     import defaultWallpaper from '../../etc/bg.jpg'
@@ -47,6 +55,10 @@
     // style, so a z-index a plugin sets on this element is left alone.
     const chatLayerLifted = $derived(chatEditorOverlay.count > 0)
 </script>
+
+{#if $DynamicGUI && !$MobileGUI && !$sideBarStore}
+    <div class="absolute top-1 right-2 z-20"><ConversationActivityButton /></div>
+{/if}
 
 <!-- `isolate` keeps bot HTML/CSS z-index (panels, tooltips) inside the chat layer so app popups and alerts stay on top. -->
 {#if DBState.db.theme === 'waifu'}

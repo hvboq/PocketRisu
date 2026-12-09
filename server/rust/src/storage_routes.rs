@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,16 +14,23 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use crate::archive_guards::{
-    find_archive_conflicts, find_unmerged_archived_chats, restore_archived_chats_for_disk,
+    find_archive_conflicts, find_unmerged_archived_chats, patch_touches_character_lists,
+    restore_archived_chats_for_disk,
 };
+use crate::archive_routes::scan_chat_inlay_references;
 use crate::asset_manifests::find_asset_manifest_loss_owners;
 use crate::auth::{check_active_session, check_auth, header_str};
 use crate::chat_store::{
-    clear_persist_failure, compute_buffer_etag, compute_database_etag_from_object,
-    current_persist_warning, db_hex_key, flush_pending_db, forget_listed_chat_posts,
-    hydrate_database_for_disk, init_chat_store_with_cache, invalidate_db_cache,
+    assign_missing_chat_ids, clear_persist_failure, compute_buffer_etag,
+    compute_database_etag_from_object, current_persist_warning, db_hex_key,
+    ensure_committed_chat_ids_loaded, ensure_obligations_loaded, find_removed_unlisted_chats,
+    flush_pending_db,
+    hydrate_database_for_disk, init_chat_store_with_cache_with_fallbacks, invalidate_db_cache,
     load_db_cache_if_missing, record_persist_failure, schedule_database_persist,
-    schedule_generic_key_persist, strip_database_for_client, SAVE_INTERVAL_MS,
+    schedule_generic_key_persist, stage_root_commit_obligations,
+    strip_database_for_client_staged, sync_deleted_chat_ids_with_db,
+    sync_unlisted_chat_posts_with_db, write_pending_db, DELETED_CHAT_IDS_KEY, SAVE_INTERVAL_MS,
+    UNLISTED_CHAT_BODY_PREFIX, UNLISTED_CHAT_POSTS_KEY,
 };
 use crate::db::{is_hex_str, KvDb, DB_BLOB_KEY};
 use crate::hash::{calculate_hash_hex, HashDiagnostics};
@@ -32,7 +40,7 @@ use crate::http_utils::{
 };
 use crate::inlays::{
     decode_data_uri, delete_inlay_file, encode_image_webp, get_inlay_sidecar_path,
-    get_or_build_inlay_thumbnail, inlay_source_version, list_inlay_file_ids, list_inlay_files,
+    get_or_build_inlay_thumbnail, inlay_source_version, is_safe_inlay_id, list_inlay_file_ids, list_inlay_files,
     normalize_inlay_ext, read_inlay_asset_payload, read_inlay_file, read_inlay_info_payload,
     read_inlay_sidecar, resolve_asset_payload, resolve_inlay_file_path, safe_asset_mime,
     write_inlay_file, write_inlay_sidecar, ALLOWED_ASSET_KEY_PREFIXES, COMPRESS_IMAGE_EXTS,
@@ -82,6 +90,7 @@ pub async fn get_read(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     };
 
     if key == DB_BLOB_KEY {
+        let _queue = state.storage_queue.lock().await;
         if let Err(e) = flush_pending_db(&state, "read").await {
             eprintln!("[Read] Flush failed before read: {e}");
             return (
@@ -90,29 +99,19 @@ pub async fn get_read(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             )
                 .into_response();
         }
-        let has_cache = state
-            .cache
-            .lock()
-            .expect("cache lock")
-            .db_cache
-            .contains_key(&file_path);
-        if !has_cache {
-            let _q = state.storage_queue.lock().await;
-            if let Err(e) = load_db_cache_if_missing(&state, true).await {
-                eprintln!("[Read] Failed to load database cache: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Failed to load database: {e}") })),
-                )
-                    .into_response();
-            }
+        if let Err(e) = load_db_cache_if_missing(&state, true).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to load database: {e}") })),
+            )
+                .into_response();
         }
         let cached_opt = state
             .cache
             .lock()
             .expect("cache lock")
             .db_cache
-            .get(&file_path)
+            .get(&db_hex_key())
             .cloned();
         let Some(cached_db) = cached_opt else {
             return (StatusCode::OK, Body::empty()).into_response();
@@ -160,13 +159,22 @@ pub async fn get_read(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     };
 
     match value_res {
-        Ok(None) => (StatusCode::OK, Body::empty()).into_response(),
-        Ok(Some(bytes)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            Body::from(bytes),
-        )
-            .into_response(),
+        Ok(value) => {
+            let mut response_headers = HeaderMap::new();
+            if value.is_some() {
+                response_headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+            }
+            if key.starts_with("cache/llm-translate/") {
+                let etag = translation_cache_etag(value.as_deref());
+                if let Ok(header) = HeaderValue::from_str(&etag) {
+                    response_headers.insert(HeaderName::from_static("x-kv-etag"), header);
+                }
+            }
+            (StatusCode::OK, response_headers, Body::from(value.unwrap_or_default())).into_response()
+        }
         Err(e) => {
             eprintln!("[Read] Failed to read stored data: {e}");
             (
@@ -178,10 +186,31 @@ pub async fn get_read(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     }
 }
 
+fn translation_cache_etag(value: Option<&[u8]>) -> String {
+    value.map(compute_buffer_etag).unwrap_or_else(|| "missing".to_string())
+}
+
 pub async fn post_write(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Body,
+) -> Response {
+    write_storage(state, headers, body, false).await
+}
+
+pub async fn post_create_inlay(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    write_storage(state, headers, body, true).await
+}
+
+async fn write_storage(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Body,
+    create_inlay: bool,
 ) -> Response {
     let ct = header_str(&headers, "content-type")
         .unwrap_or("")
@@ -247,6 +276,25 @@ pub async fn post_write(
             )
                 .into_response();
         }
+        if create_inlay {
+            let Some(id) = key.strip_prefix("inlay/").filter(|id| is_safe_inlay_id(id)) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid inlay ID" }))).into_response();
+            };
+            let exists = if resolve_inlay_file_path(&state_task.inlay_dir, id).is_some() {
+                Ok(true)
+            } else {
+                state_task.db.lock().expect("db lock").kv_size(&key).map(|size| size.is_some())
+            };
+            match exists {
+                Ok(true) => {
+                    return (StatusCode::PRECONDITION_FAILED, Json(json!({ "error": "Inlay already exists" }))).into_response();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response();
+                }
+            }
+        }
         execute_post_write(&state_task, &file_path, &key, raw_bytes, if_match).await
     });
 
@@ -260,6 +308,21 @@ pub async fn post_write(
     }
 }
 
+fn root_write_failure_response(
+    state: &Arc<AppState>,
+    source: &str,
+    msg: &str,
+    attempted_size: Option<usize>,
+    client_error: impl Into<String>,
+) -> Response {
+    record_persist_failure(state, msg, attempted_size, source);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": client_error.into() })),
+    )
+        .into_response()
+}
+
 async fn execute_post_write(
     state: &Arc<AppState>,
     file_path: &str,
@@ -270,16 +333,31 @@ async fn execute_post_write(
     if key == DB_BLOB_KEY {
         if let Some(ref im) = if_match {
             let needs_etag = state.cache.lock().expect("cache lock").db_etag.is_none();
-            if needs_etag && load_db_cache_if_missing(state, false).await.unwrap_or(false) {
-                let etag_opt = state
-                    .cache
-                    .lock()
-                    .expect("cache lock")
-                    .db_cache
-                    .get(&db_hex_key())
-                    .and_then(|v| compute_database_etag_from_object(v).ok());
-                if let Some(e) = etag_opt {
-                    state.cache.lock().expect("cache lock").db_etag = Some(e);
+            if needs_etag {
+                match load_db_cache_if_missing(state, false).await {
+                    Ok(true) => {
+                        let etag_opt = state
+                            .cache
+                            .lock()
+                            .expect("cache lock")
+                            .db_cache
+                            .get(&db_hex_key())
+                            .and_then(|v| compute_database_etag_from_object(v).ok());
+                        if let Some(e) = etag_opt {
+                            state.cache.lock().expect("cache lock").db_etag = Some(e);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("[Write] Failed to load existing database for ETag check: {e}");
+                        return root_write_failure_response(
+                            state,
+                            "/api/write:load-cache",
+                            &e,
+                            None,
+                            "Database merge failed",
+                        );
+                    }
                 }
             }
             let current_etag = state.cache.lock().expect("cache lock").db_etag.clone();
@@ -379,63 +457,112 @@ async fn execute_post_write(
             Ok(v) => normalize_json(&v),
             Err(e) => {
                 eprintln!("[Write] Failed to decode incoming database.bin: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Database merge failed" })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:decode",
+                    &e,
+                    Some(file_content.len()),
+                    "Database merge failed",
+                );
             }
         };
-
-        let _ = load_db_cache_if_missing(state, false).await;
-        if let Err(e) = crate::chat_store::ensure_chat_store(state) {
-            eprintln!("[Write] Failed to ensure chat store: {e}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Database merge failed" })),
-            )
-                .into_response();
+        if !incoming_db.is_object() {
+            eprintln!("[Write] Incoming database.bin did not decode to an object");
+            return root_write_failure_response(
+                state,
+                "/api/write:decode",
+                "Decoded database is not an object",
+                Some(file_content.len()),
+                "Database merge failed",
+            );
         }
 
-        let (prev_cache, store_clone, current_etag) = {
+        if let Err(e) = load_db_cache_if_missing(state, false).await {
+            eprintln!("[Write] Failed to load existing database cache: {e}");
+            return root_write_failure_response(
+                state,
+                "/api/write:load-cache",
+                &e,
+                None,
+                "Database merge failed",
+            );
+        }
+        if let Err(e) = crate::chat_store::ensure_chat_store(state) {
+            eprintln!("[Write] Failed to ensure chat store: {e}");
+            return root_write_failure_response(
+                state,
+                "/api/write:ensure-chat-store",
+                &e,
+                None,
+                "Database merge failed",
+            );
+        }
+        if let Err(e) = ensure_obligations_loaded(state) {
+            return root_write_failure_response(
+                state,
+                "/api/write:obligations",
+                &e,
+                None,
+                format!("Database merge failed: {e}"),
+            );
+        }
+        if let Err(e) = ensure_committed_chat_ids_loaded(state) {
+            return root_write_failure_response(
+                state,
+                "/api/write:committed-chats",
+                &e,
+                None,
+                format!("Database merge failed: {e}"),
+            );
+        }
+
+        let (prev_cache, store_clone, stored_cha_ids, current_etag) = {
             let cache = state.cache.lock().expect("cache lock");
+            let cha_ids: Option<HashSet<String>> = cache
+                .full_chat_store
+                .as_ref()
+                .map(|s| s.keys().cloned().collect());
             (
                 cache.db_cache.get(&db_hex_key()).cloned(),
                 cache.full_chat_store.clone(),
+                cha_ids,
                 cache.db_etag.clone(),
             )
         };
 
-        {
+        let archive_conflict = {
             let db = state.db.lock().expect("db lock");
-            match find_archive_conflicts(
+            find_archive_conflicts(
                 &db,
                 prev_cache.as_ref(),
                 &incoming_db,
                 None,
-                store_clone.as_ref(),
-            ) {
-                Ok(Some(conflict)) => {
-                    eprintln!("[Write] Rejected: {conflict}");
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({
-                            "error": format!("Write rejected: {conflict}"),
-                            "code": "ARCHIVE_GUARD_REJECTED",
-                            "currentEtag": current_etag,
-                        })),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e })),
-                    )
-                        .into_response();
-                }
-                Ok(None) => {}
+                stored_cha_ids.as_ref(),
+            )
+        };
+        match archive_conflict {
+            Ok(Some(conflict)) => {
+                eprintln!("[Write] Rejected: {conflict}");
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!("Write rejected: {conflict}"),
+                        "code": "ARCHIVE_GUARD_REJECTED",
+                        "currentEtag": current_etag,
+                    })),
+                )
+                    .into_response();
             }
+            Err(e) => {
+                return root_write_failure_response(
+                    state,
+                    "/api/write:archive-check",
+                    &e,
+                    None,
+                    e.clone(),
+                );
+            }
+            Ok(None) => {}
         }
 
         let mut full_db = match hydrate_database_for_disk(state, &incoming_db, store_clone.as_ref())
@@ -443,40 +570,45 @@ async fn execute_post_write(
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[Write] Failed to hydrate database: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Database merge failed" })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:hydrate",
+                    &e,
+                    None,
+                    "Database merge failed",
+                );
             }
         };
+        drop(store_clone);
 
         let has_unmerged = {
             let db = state.db.lock().expect("db lock");
             !find_unmerged_archived_chats(&db, &full_db).is_empty()
         };
         if has_unmerged {
-            let db = state.db.lock().expect("db lock");
-            let mut cache = state.cache.lock().expect("cache lock");
-            match restore_archived_chats_for_disk(
-                &db,
-                &full_db,
-                "/api/write",
-                &mut cache.reported_unresolved_archive_chats,
-            ) {
+            let restore_res = {
+                let db = state.db.lock().expect("db lock");
+                let mut cache = state.cache.lock().expect("cache lock");
+                restore_archived_chats_for_disk(
+                    &db,
+                    &full_db,
+                    "/api/write",
+                    &mut cache.reported_unresolved_archive_chats,
+                )
+            };
+            match restore_res {
                 Ok(restored) => full_db = restored,
                 Err(e) => {
                     let msg = format!(
                         "write aborted: a deactivated character's archive row is unreadable — {e}"
                     );
-                    drop(cache);
-                    drop(db);
-                    record_persist_failure(state, &msg, None, "/api/write:archive-unreadable");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": "Write aborted: archive row unreadable" })),
-                    )
-                        .into_response();
+                    return root_write_failure_response(
+                        state,
+                        "/api/write:archive-unreadable",
+                        &msg,
+                        None,
+                        "Write aborted: archive row unreadable",
+                    );
                 }
             }
         }
@@ -501,12 +633,13 @@ async fn execute_post_write(
                 losses.len(),
                 sample.join(", ")
             );
-            record_persist_failure(state, &msg, None, "/api/write:stub-flag-loss");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Write aborted: chat data integrity check failed" })),
-            )
-                .into_response();
+            return root_write_failure_response(
+                state,
+                "/api/write:stub-flag-loss",
+                &msg,
+                None,
+                "Write aborted: chat data integrity check failed",
+            );
         }
 
         if let Some(ref prev) = prev_cache {
@@ -522,114 +655,163 @@ async fn execute_post_write(
                     manifest_losses.len(),
                     sample.join(", ")
                 );
-                record_persist_failure(state, &msg, None, "/api/write:asset-manifest-loss");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Write aborted: asset manifest integrity check failed" })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:asset-manifest-loss",
+                    &msg,
+                    None,
+                    "Write aborted: asset manifest integrity check failed",
+                );
             }
         }
 
-        {
-            let mut db = state.db.lock().expect("db lock");
-            let mut cache = state.cache.lock().expect("cache lock");
-            let mut bt = cache.last_backup_time;
-            let mut st = cache.last_snapshot_stamp;
-            let rk = cache.restoring_snapshot_key.clone();
-            let pk = cache.pre_import_snapshot_key.clone();
+        let legacy_plugin_storage = full_db
+            .get_mut("pluginCustomStorage")
+            .and_then(Value::as_object_mut)
+            .filter(|storage| !storage.is_empty())
+            .map(std::mem::take);
 
-            match plugin_storage::migrate_from_db(
-                &mut db,
-                &full_db,
-                false,
-                Some(|tx_db: &mut KvDb| {
-                    let _ = create_backup_and_rotate(
-                        tx_db,
-                        true,
-                        &mut bt,
-                        &mut st,
-                        rk.as_deref(),
-                        pk.as_deref(),
-                    )?;
-                    Ok(())
-                }),
-            ) {
-                Ok(mig) if mig.migrated => {
-                    if let Some(root) = full_db.as_object_mut() {
-                        root.insert("pluginCustomStorage".to_string(), Value::Object(Map::new()));
-                    }
-                    println!(
-                        "[PluginStorage] Split {} key(s) from a full database.bin write into kv",
-                        mig.keys
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    cache.last_backup_time = bt;
-                    cache.last_snapshot_stamp = st;
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": format!("Database merge failed: {e}") })),
-                    )
-                        .into_response();
-                }
-            }
-            cache.last_backup_time = bt;
-            cache.last_snapshot_stamp = st;
-        }
-
+        assign_missing_chat_ids(&mut full_db);
         let merged_content = match encode_risu_save_legacy(&full_db, false) {
             Ok(b) => b,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Database merge failed: {e}") })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:encode",
+                    &e,
+                    None,
+                    format!("Database merge failed: {e}"),
+                );
             }
         };
 
-        {
-            let mut cache = state.cache.lock().expect("cache lock");
-            init_chat_store_with_cache(&mut cache, &mut full_db);
-        }
-        if let Err(e) = state
-            .db
-            .lock()
-            .expect("db lock")
-            .kv_set(key, &merged_content)
-        {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Database merge failed: {e}") })),
-            )
-                .into_response();
-        }
-
-        let persisted_view = match strip_database_for_client(state, &full_db, true) {
-            Ok(v) => normalize_json(&v),
+        let removed_unlisted = find_removed_unlisted_chats(state, prev_cache.as_ref(), &full_db);
+        let staged = match stage_root_commit_obligations(state, &full_db, Some(&removed_unlisted)) {
+            Ok(s) => s,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Database strip failed: {e}") })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:unlisted-snapshots",
+                    &e,
+                    Some(merged_content.len()),
+                    format!("Database merge failed: {e}"),
+                );
+            }
+        };
+
+        let (persisted_view, staged_manifest_ops) = match strip_database_for_client_staged(state, &full_db, true) {
+            Ok((v, ops)) => (normalize_json(&v), ops),
+            Err(e) => {
+                return root_write_failure_response(
+                    state,
+                    "/api/write:strip",
+                    &e,
+                    Some(merged_content.len()),
+                    format!("Database strip failed: {e}"),
+                );
             }
         };
         let persisted_etag = match compute_database_etag_from_object(&persisted_view) {
             Ok(e) => e,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("ETag encode failed: {e}") })),
-                )
-                    .into_response();
+                return root_write_failure_response(
+                    state,
+                    "/api/write:etag",
+                    &e,
+                    Some(merged_content.len()),
+                    format!("ETag encode failed: {e}"),
+                );
             }
         };
 
+        let mut plugin_migration_failed = false;
+        let tx_res = {
+            let mut db = state.db.lock().expect("db lock");
+            db.with_transaction(|tx_db| {
+                // An older client sends plugin values together with its root write.
+                // Commit them together so a failed write can be retried unchanged.
+                let plugin_migration = if let Some(storage) = &legacy_plugin_storage {
+                    let (mut backup_time, mut snapshot_stamp, restoring_key, pre_import_key) = {
+                        let cache = state.cache.lock().expect("cache lock");
+                        (
+                            cache.last_backup_time,
+                            cache.last_snapshot_stamp,
+                            cache.restoring_snapshot_key.clone(),
+                            cache.pre_import_snapshot_key.clone(),
+                        )
+                    };
+                    let migration = plugin_storage::migrate_legacy_storage(
+                        tx_db,
+                        storage,
+                        false,
+                        Some(|tx_db: &mut KvDb| {
+                            create_backup_and_rotate(
+                                tx_db,
+                                true,
+                                &mut backup_time,
+                                &mut snapshot_stamp,
+                                restoring_key.as_deref(),
+                                pre_import_key.as_deref(),
+                            )?;
+                            Ok(())
+                        }),
+                    )
+                    .inspect_err(|_| {
+                        plugin_migration_failed = true;
+                    })?;
+                    Some((migration.keys, backup_time, snapshot_stamp))
+                } else {
+                    None
+                };
+                let updates = crate::asset_manifests::AssetManifestStore::apply_staged_ops_in_tx(
+                    tx_db,
+                    &staged_manifest_ops,
+                )?;
+                tx_db.kv_set(key, &merged_content)?;
+                sync_unlisted_chat_posts_with_db(tx_db, &staged.next_unlisted)?;
+                for body_key in &staged.retired_unlisted_keys {
+                    tx_db.kv_del(body_key)?;
+                }
+                sync_deleted_chat_ids_with_db(tx_db, &staged.next_deleted)?;
+                Ok((updates, plugin_migration))
+            })
+        };
+        let (manifest_updates, plugin_migration) = match tx_res {
+            Ok(committed) => committed,
+            Err(e) => {
+                let (source, attempted_size) = if plugin_migration_failed {
+                    ("/api/write:plugin-migration", None)
+                } else {
+                    ("/api/write:kv-set", Some(merged_content.len()))
+                };
+                return root_write_failure_response(
+                    state,
+                    source,
+                    &e,
+                    attempted_size,
+                    format!("Database merge failed: {e}"),
+                );
+            }
+        };
+        drop(merged_content);
+        if !manifest_updates.is_empty() {
+            let mut manifests = state.asset_manifests.lock().expect("manifests lock");
+            manifests.commit_staged_cache_updates(manifest_updates);
+        }
         let (server_hash, diag) = {
             let mut cache = state.cache.lock().expect("cache lock");
+            if let Some((keys, backup_time, snapshot_stamp)) = plugin_migration {
+                cache.last_backup_time = backup_time;
+                cache.last_snapshot_stamp = snapshot_stamp;
+                println!("[PluginStorage] Split {keys} key(s) from a full database.bin write into kv");
+            }
+            cache.unlisted_chat_posts = staged.next_unlisted;
+            cache.deleted_chat_ids = staged.next_deleted;
+            cache.unlisted_posts_state = crate::state::ObligationLoadState::Loaded;
+            cache.deleted_chats_state = crate::state::ObligationLoadState::Loaded;
+            init_chat_store_with_cache_with_fallbacks(&mut cache, full_db, Some(&staged.fallback_bodies));
+            cache.committed_chat_ids = staged.next_committed;
+            cache.committed_chats_loaded = true;
             cache.patch_hash_cache.build(&persisted_view);
             let diag = cache.patch_hash_cache.diagnostics(&persisted_view);
             let h = format!("{:x}", cache.patch_hash_cache.hash(&persisted_view));
@@ -640,7 +822,8 @@ async fn execute_post_write(
         };
         clear_persist_failure(state);
 
-        // Rotate backup on /api/write without swallowing errors.
+        // Rotate backup on /api/write: post-commit backup rotation errors are logged
+        // as non-fatal warnings so the client always receives the committed ETag.
         {
             let mut db = state.db.lock().expect("db lock");
             let mut cache = state.cache.lock().expect("cache lock");
@@ -659,11 +842,7 @@ async fn execute_post_write(
             cache.last_backup_time = bt;
             cache.last_snapshot_stamp = st;
             if let Err(e) = rot_res {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e })),
-                )
-                    .into_response();
+                eprintln!("[Write] Post-commit backup rotation failed (non-fatal): {e}");
             }
         }
 
@@ -682,12 +861,26 @@ async fn execute_post_write(
     }
 
     // Generic key write
-    if let Err(e) = state
-        .db
-        .lock()
-        .expect("db lock")
-        .kv_set(key, &file_content)
-    {
+    let written = {
+        let db = state.db.lock().expect("db lock");
+        if let Some(expected) = if_match.as_deref().filter(|_| key.starts_with("cache/llm-translate/")) {
+            match db.kv_get(key) {
+                Ok(value) => {
+                    let current = translation_cache_etag(value.as_deref());
+                    if expected != current {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "error": "Translation cache entry changed", "code": "KV_ETAG_MISMATCH", "currentEtag": current })),
+                        )
+                            .into_response();
+                    }
+                }
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+            }
+        }
+        db.kv_set(key, &file_content)
+    };
+    if let Err(e) = written {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -700,6 +893,83 @@ async fn execute_post_write(
         cache.db_cache.remove(file_path);
     }
     (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+}
+
+pub async fn post_remove_inlays_with_draft_check(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err((code, err)) = check_auth(&state, &headers) {
+        return (code, err).into_response();
+    }
+    let body = match read_json_body(&headers, body).await {
+        Ok(body) => body,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+    let Ok(ids) = serde_json::from_value::<Vec<String>>(body["ids"].clone()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Inlay IDs required" }))).into_response();
+    };
+    if ids.iter().any(|id| !is_safe_inlay_id(id)) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid inlay ID" }))).into_response();
+    }
+    let write_guard = match check_active_session(&state, &headers, true, false) {
+        Ok(guard) => guard,
+        Err((code, err)) => return (code, err).into_response(),
+    };
+    let handle = tokio::spawn(async move {
+        let _guard = write_guard;
+        let _q = state.storage_queue.lock().await;
+        if state.cache.lock().expect("cache lock").import_in_progress {
+            return (StatusCode::CONFLICT, Json(json!({ "error": "Another import is already in progress" }))).into_response();
+        }
+        let result = (|| -> Result<Value, String> {
+            let chat_refs = scan_chat_inlay_references(&state, true)?;
+            let mut db = state.db.lock().expect("db lock");
+            let mut attached = std::collections::HashSet::new();
+            for key in db.kv_list(Some("drafts/"))? {
+                if let Some(bytes) = db.kv_get(&key)? {
+                    let draft: Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("Could not read draft attachments: {e}"))?;
+                    if let Some(files) = draft.get("files").and_then(Value::as_array) {
+                        attached.extend(files.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+            }
+            let mut removed = Vec::new();
+            let mut referenced = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if attached.contains(&id) || chat_refs.counts.contains_key(&id) {
+                    referenced.push(id);
+                    continue;
+                }
+                db.with_transaction(|db| {
+                    for prefix in ["inlay", "inlay_info", "inlay_thumb", "inlay_meta"] {
+                        db.kv_del(&format!("{prefix}/{id}"))?;
+                    }
+                    Ok(())
+                })?;
+                delete_inlay_file(&state.inlay_dir, &id);
+                if resolve_inlay_file_path(&state.inlay_dir, &id).is_some() {
+                    return Err(format!("Could not remove inlay {id}"));
+                }
+                removed.push(id);
+            }
+            Ok(json!({ "removed": removed, "referenced": referenced }))
+        })();
+        match result {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
+        }
+    });
+    match handle.await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error.to_string() }))).into_response(),
+    }
 }
 
 pub async fn get_remove(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -755,8 +1025,29 @@ pub async fn get_remove(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .into_response();
         }
         if key == DB_BLOB_KEY {
-            invalidate_db_cache(&state_task);
-        } else {
+            let res = {
+                let mut db = state_task.db.lock().expect("db lock");
+                db.with_transaction(|tx_db| {
+                    tx_db.kv_del(DB_BLOB_KEY)?;
+                    tx_db.kv_del(UNLISTED_CHAT_POSTS_KEY)?;
+                    tx_db.kv_del_prefix(UNLISTED_CHAT_BODY_PREFIX)?;
+                    tx_db.kv_del(DELETED_CHAT_IDS_KEY)?;
+                    Ok(())
+                })
+            };
+            return match res {
+                Ok(()) => {
+                    invalidate_db_cache(&state_task);
+                    (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response(),
+            };
+        }
+        {
             let mut cache = state_task.cache.lock().expect("cache lock");
             cache.save_timer_gens.remove(&file_path);
             cache.db_cache.remove(&file_path);
@@ -1178,48 +1469,47 @@ async fn execute_post_patch(
                 .into_response();
         }
 
-        let store_clone = state.cache.lock().expect("cache lock").full_chat_store.clone();
-        let conflict = {
-            let db = state.db.lock().expect("db lock");
-            find_archive_conflicts(
-                &db,
-                Some(&prev_doc),
-                &next,
-                Some(&patch),
-                store_clone.as_ref(),
-            )
-        };
-        match conflict {
-            Ok(Some(msg)) => {
-                let current_etag = refresh_cached_db_etag(state, file_path);
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "error": format!("Patch rejected: {msg}"),
-                        "code": "ARCHIVE_GUARD_REJECTED",
-                        "currentEtag": current_etag,
-                    })),
+        if patch_touches_character_lists(Some(&patch)) {
+            let stored_cha_ids: Option<HashSet<String>> = {
+                let cache = state.cache.lock().expect("cache lock");
+                cache
+                    .full_chat_store
+                    .as_ref()
+                    .map(|s| s.keys().cloned().collect())
+            };
+            let conflict = {
+                let db = state.db.lock().expect("db lock");
+                find_archive_conflicts(
+                    &db,
+                    Some(&prev_doc),
+                    &next,
+                    Some(&patch),
+                    stored_cha_ids.as_ref(),
                 )
-                    .into_response();
+            };
+            match conflict {
+                Ok(Some(msg)) => {
+                    let current_etag = refresh_cached_db_etag(state, file_path);
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": format!("Patch rejected: {msg}"),
+                            "code": "ARCHIVE_GUARD_REJECTED",
+                            "currentEtag": current_etag,
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Patch application failed: {e}") })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {}
             }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Patch application failed: {e}") })),
-                )
-                    .into_response();
-            }
-            Ok(None) => {}
         }
-    }
-
-    {
-        let mut cache = state.cache.lock().expect("cache lock");
-        if is_main_db {
-            cache.patch_hash_cache.update(&next, &patch);
-            forget_listed_chat_posts(&mut cache, &next);
-        }
-        cache.db_cache.insert(file_path.to_string(), next);
     }
 
     if let Err(e) = apply_plugin_kv_ops(state, &plugin_kv_ops) {
@@ -1230,8 +1520,34 @@ async fn execute_post_patch(
             .into_response();
     }
 
+    let mut persisted_removal = false;
     if is_main_db {
-        schedule_database_persist(state, "patch".to_string(), SAVE_INTERVAL_MS);
+        let removed_unlisted = find_removed_unlisted_chats(state, Some(&prev_doc), &next);
+        if !removed_unlisted.is_empty() {
+            // Retire pending bodies in the same transaction as the root deletion.
+            if let Err(e) = write_pending_db(state, "patch", Some((&next, &removed_unlisted))).await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Patch persist failed: {e}") })),
+                )
+                    .into_response();
+            }
+            persisted_removal = true;
+        }
+    }
+
+    {
+        let mut cache = state.cache.lock().expect("cache lock");
+        if is_main_db {
+            cache.patch_hash_cache.update(&next, &patch);
+        }
+        cache.db_cache.insert(file_path.to_string(), next);
+    }
+
+    if is_main_db {
+        if !persisted_removal {
+            schedule_database_persist(state, "patch".to_string(), SAVE_INTERVAL_MS);
+        }
     } else {
         schedule_generic_key_persist(
             state,
@@ -1345,10 +1661,17 @@ pub async fn post_db_flush(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     }
-    let etag = state.cache.lock().expect("cache lock").db_etag.clone();
+    let cache = state.cache.lock().expect("cache lock");
+    if let Some(failure) = &cache.root_persist_failure {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": failure.message })),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
-        Json(json!({ "success": true, "etag": etag })),
+        Json(json!({ "success": true, "etag": cache.db_etag })),
     )
         .into_response()
 }

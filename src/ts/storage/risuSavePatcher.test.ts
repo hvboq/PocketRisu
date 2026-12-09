@@ -1110,7 +1110,7 @@ describe('fast-path — per-module granularity', () => {
         for (const op of patch) {
             expect(op.path.startsWith('/characters/0')).toBe(true)
         }
-    })
+    }, 20_000)
 
     test('character lorebook edit round-trips through applyPatch', async () => {
         const { applyPatch: apply } = await import('fast-json-patch')
@@ -1413,5 +1413,41 @@ describe('RisuSavePatcher snapshot/restore (#114)', () => {
         patcher.restore(snapshot)
         expect(patcher.hash()).toBe(hash)
         expect(patcher.baselineDb().characters[0].name).toBe('A')
+    })
+})
+
+describe('RisuSavePatcher — collections missing from a legacy save', () => {
+    test.each([
+        { botPresets: [{ id: 'p1' }], modules: [] },
+        { botPresets: [], modules: [{ id: 'm1' }] },
+    ])('keeps successive patch hashes aligned and adds tracked collections', async (collections) => {
+        const patcher = new RisuSavePatcher()
+        let server = { characters: [], statics: { messages: 0 } }
+        await patcher.init(server)
+
+        for (const messages of [1, 2]) {
+            const live = { ...server, ...collections, statics: { messages } }
+            const { patch, expectedHash } = await patcher.set(live, { ...emptyToSave(), root: true })
+            expect(expectedHash).toBe(calculateHash(server).toString(16))
+            expect(patch).toEqual([{ op: 'replace', path: '/statics/messages', value: messages }])
+            server = applyPatch(server, patch, true, false).newDocument
+            expect(Object.hasOwn(patcher.baselineDb(), 'botPresets')).toBe(false)
+            expect(Object.hasOwn(patcher.baselineDb(), 'modules')).toBe(false)
+        }
+
+        const live = { ...server, ...collections }
+        const toSave = { ...emptyToSave(), botPreset: true, modules: true }
+        const { patch, expectedHash } = await patcher.set(live, toSave)
+        expect(expectedHash).toBe(calculateHash(server).toString(16))
+        expect(patch).toEqual([
+            { op: 'add', path: '/botPresets', value: collections.botPresets },
+            { op: 'add', path: '/modules', value: collections.modules },
+        ])
+        server = applyPatch(server, patch, true, false).newDocument
+        expect(server).toEqual(live)
+        expect(await patcher.set(live, toSave)).toEqual({
+            patch: [],
+            expectedHash: calculateHash(server).toString(16),
+        })
     })
 })

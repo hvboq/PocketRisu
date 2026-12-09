@@ -1,4 +1,8 @@
+import type { SerializableHypaV3Data, SerializableSummary } from "src/ts/process/memory/hypav3";
+import type { Message } from "src/ts/storage/database.svelte";
+
 export interface SummaryItemState {
+  containerRef: HTMLDivElement;
   originalRef: HTMLTextAreaElement;
   translationRef: HTMLTextAreaElement;
   rerolledTranslationRef: HTMLTextAreaElement;
@@ -7,16 +11,16 @@ export interface SummaryItemState {
 
 export interface ExpandedMessageState {
   summaryIndex: number;
-  selectedChatMemo: string;
-  isTranslating: boolean;
+  selectedChatMemo: string | null;
+  translationRequest: AbortController | null;
   translation: string | null;
+  translationSource: Promise<Message | null> | null;
   translationRef: HTMLTextAreaElement;
 }
 
 export interface SearchState {
   ref: HTMLInputElement;
   query: string;
-  results: SearchResult[];
   currentResultIndex: number;
   requestedSearchFromIndex: number;
   isNavigating: boolean;
@@ -38,10 +42,10 @@ export interface ChatMemoSearchResult {
 }
 
 export interface BulkResummaryState {
+    request: AbortController;
     isProcessing: boolean;
     result: string | null;
-    selectedIndices: number[];
-    mergedChatMemos: string[];
+    sources: { summary: SerializableSummary; text: string; chatMemos: string[] }[];
     isTranslating: boolean;
     translation: string | null;
 }
@@ -53,15 +57,14 @@ export interface Category {
 }
 
 export interface CategoryManagerState {
-    isOpen: boolean;
+    target: SerializableHypaV3Data | null;
     editingCategory: Category | null;
     selectedCategoryFilter: string;
 }
 
 // Tag Management Types
 export interface TagManagerState {
-    isOpen: boolean;
-    currentSummaryIndex: number;
+    target: { memory: SerializableHypaV3Data; summary: SerializableSummary } | null;
     editingTag: string;
     editingTagIndex: number;
 }
@@ -69,7 +72,7 @@ export interface TagManagerState {
 // Bulk Edit Types
 export interface BulkEditState {
     isEnabled: boolean;
-    selectedSummaries: Set<number>;
+    selectedSummaries: Set<SerializableSummary>;
     selectedCategory: string;
     bulkSelectInput: string;
 }
@@ -78,7 +81,6 @@ export interface BulkEditState {
 export interface FilterState {
     showImportantOnly: boolean;
     selectedCategoryFilter: string;
-    isManualImportantToggle: boolean;
 }
 
 // UI States

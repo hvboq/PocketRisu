@@ -330,14 +330,11 @@ pub async fn reverse_proxy_handler(
                 .into_response();
         }
         Err(_) => {
-            let msg = if timeout_ms.is_some()
-                && total_deadline
-                    .map(|td| Instant::now() >= td)
-                    .unwrap_or(false)
-            {
-                format!("Proxy request timed out after {}ms", timeout_ms.unwrap())
-            } else {
-                format!("Proxy upstream sent nothing for {idle_ms}ms")
+            let msg = match (timeout_ms, total_deadline) {
+                (Some(ms), Some(deadline)) if Instant::now() >= deadline => {
+                    format!("Proxy request timed out after {ms}ms")
+                }
+                _ => format!("Proxy upstream sent nothing for {idle_ms}ms"),
             };
             return (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": msg }))).into_response();
         }
@@ -377,7 +374,8 @@ pub async fn reverse_proxy_handler(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    (status, resp_headers, Body::from_stream(stream)).into_response()
+    // Compression may poll the body again after the upstream has ended.
+    (status, resp_headers, Body::from_stream(stream.fuse())).into_response()
 }
 
 async fn get_sionyw_access_token(state: &AppState) -> Result<String, String> {
@@ -667,5 +665,5 @@ pub async fn hub_proxy_handler(
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    (status, rh, Body::from_stream(stream)).into_response()
+    (status, rh, Body::from_stream(stream.fuse())).into_response()
 }

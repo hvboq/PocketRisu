@@ -104,8 +104,39 @@ export const runImageEmbedding = async (dataurl: string) => {
     return output as ImageToTextOutput
 }
 
-let synthesizer: TextToAudioPipeline = null
-let lastSynth: string = null
+const MAX_IDLE_SYNTHESIZERS = 2
+
+interface CachedSynthesizer {
+    promise: Promise<TextToAudioPipeline>
+    pipeline?: TextToAudioPipeline
+    active: number
+    disposed: boolean
+}
+
+const synthesizerCache = new Map<string, CachedSynthesizer>()
+
+function disposeSynthesizerEntry(entry: CachedSynthesizer): void {
+    if (entry.disposed || !entry.pipeline) return
+    entry.disposed = true
+    const disposable = entry.pipeline as { dispose?: () => Promise<void> | void }
+    if (typeof disposable.dispose === 'function') {
+        void Promise.resolve(disposable.dispose()).catch(() => {})
+    }
+}
+
+function evictIdleSynthesizers(): void {
+    const idleKeys: string[] = []
+    for (const [key, entry] of synthesizerCache) {
+        if (entry.active === 0) idleKeys.push(key)
+    }
+    while (idleKeys.length > MAX_IDLE_SYNTHESIZERS) {
+        const oldestIdleKey = idleKeys.shift()
+        if (oldestIdleKey === undefined) break
+        const victim = synthesizerCache.get(oldestIdleKey)
+        synthesizerCache.delete(oldestIdleKey)
+        if (victim) disposeSynthesizerEntry(victim)
+    }
+}
 
 export interface OnnxModelFiles {
     files: { [key: string]: string },
@@ -113,37 +144,79 @@ export interface OnnxModelFiles {
     name?: string
 }
 
-export const runVITS = async (text: string, modelData: string | OnnxModelFiles = 'Xenova/mms-tts-eng') => {
+export const runVITS = async (text: string, modelData: string | OnnxModelFiles = 'Xenova/mms-tts-eng', signal?: AbortSignal) => {
+    if (signal?.aborted) {
+        return
+    }
     await initTransformers()
+    if (signal?.aborted) {
+        return
+    }
     const { WaveFile } = await import('wavefile')
     const { pipeline, env } = await import('@huggingface/transformers');
+    if (signal?.aborted) {
+        return
+    }
     if (modelData === null) {
         return
     }
-    if (typeof modelData === 'string') {
-        if ((!synthesizer) || (lastSynth !== modelData)) {
-            lastSynth = modelData
-            synthesizer = await pipeline<"text-to-speech">('text-to-speech', modelData);
+    const modelId = typeof modelData === 'string' ? modelData : modelData.id
+    if (typeof modelData !== 'string') {
+        const files = modelData.files
+        const keys = Object.keys(files)
+        for (const key of keys) {
+            const fileURL = env.localModelPath + modelData.id + '/' + key
+            tfMap[fileURL] = files[key]
+            tfMap[location.origin + fileURL] = files[key]
         }
     }
-    else {
-        if ((!synthesizer) || (lastSynth !== modelData.id)) {
-            const files = modelData.files
-            const keys = Object.keys(files)
-            for (const key of keys) {
-                const fileURL = env.localModelPath + modelData.id + '/' + key
-                tfMap[fileURL] = files[key]
-                tfMap[location.origin + fileURL] = files[key]
-            }
-            lastSynth = modelData.id
-            synthesizer = await pipeline<"text-to-speech">('text-to-speech', modelData.id);
+    let entry = synthesizerCache.get(modelId)
+    if (entry) {
+        synthesizerCache.delete(modelId)
+        synthesizerCache.set(modelId, entry)
+    } else {
+        const created: CachedSynthesizer = {
+            promise: Promise.resolve(undefined as unknown as TextToAudioPipeline),
+            active: 0,
+            disposed: false,
         }
+        created.promise = pipeline<"text-to-speech">('text-to-speech', modelId)
+            .then((loaded) => {
+                created.pipeline = loaded
+                return loaded
+            })
+            .catch((err) => {
+                if (synthesizerCache.get(modelId) === created) {
+                    synthesizerCache.delete(modelId)
+                }
+                throw err
+            })
+        synthesizerCache.set(modelId, created)
+        entry = created
     }
-    let out = await synthesizer(text, {});
+    entry.active += 1
+    let out: Awaited<ReturnType<TextToAudioPipeline>>
+    try {
+        const synth = await entry.promise
+        if (signal?.aborted) {
+            return
+        }
+        out = await synth(text, {});
+    } finally {
+        entry.active -= 1
+        evictIdleSynthesizers()
+    }
+    if (signal?.aborted) {
+        return
+    }
     const wav = new WaveFile();
     wav.fromScratch(1, out.sampling_rate, '32f', out.audio);
     const audioContext = new AudioContext();
     audioContext.decodeAudioData(asBuffer(wav.toBuffer().buffer), (decodedData) => {
+        if (signal?.aborted) {
+            void audioContext.close();
+            return;
+        }
         const sourceNode = audioContext.createBufferSource();
         sourceNode.buffer = decodedData;
         sourceNode.connect(audioContext.destination);

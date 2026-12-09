@@ -1,17 +1,29 @@
+import { recordReplyReady } from '../../status/replyActivity'
 import { get } from 'svelte/store'
+import { forageStorage } from 'src/ts/globalApi.svelte'
 import { v4 as uuidv4 } from 'uuid'
 import { getDatabase, type Chat, type Database, type Message } from 'src/ts/storage/database.svelte'
-import { ensureChatHydrated, saveChatToServer } from 'src/ts/storage/chatStorage'
-import { notifyError, notifyInfo } from 'src/ts/alert'
+import { ensureChatHydrated, fetchChatFromServer, updateChatFromServer } from 'src/ts/storage/chatStorage'
+import {
+    captureChatStubMetadata,
+    chatStubMetadataEqual,
+    computeClientChatBodyDigest,
+    getSyncedChatBodyDigest,
+    preserveChatStubMetadata,
+    recordSyncedChatBody,
+} from 'src/ts/storage/chatBodyDigest'
+import { notifyError, notifyInfo, notifyWarning } from 'src/ts/alert'
 import { addLog } from 'src/ts/log'
 import { recordRequestLog } from 'src/ts/requestLog'
 import { language } from 'src/lang'
-import { chatGenKey, endGeneration, generationStates, registerAbort, startGeneration } from 'src/ts/process/generationState'
+import { isCharacterInMaintenance, isCharacterPreparing, chatGenKey, endGeneration, generationStates, markStopFailed, registerAbort, startGeneration } from 'src/ts/process/generationState'
 import { getGenerationModelString } from 'src/ts/process/models/modelString'
 import { clearStatus, endStatus, startStatus } from 'src/ts/status/requestStatus'
-import { authHeader } from './jobFetch'
-import { clearPendingSend, listPendingSends, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
-import { parseSseStream } from 'src/ts/preset/adapter/sse'
+import { authHeader, cancelModelJob, matchesJournalLength } from './jobFetch'
+import { findPendingContinuation, markPendingContinuationApplied, removePendingContinuation, replyFingerprint, syncSelectedSwipe } from '../continueMessage'
+import { CLASSIC_OPENAI_JOB_ADAPTER, createClassicOpenAiStream } from './openAI/classicOpenAiStream'
+import { clearPendingSend, hasResumable, listPendingSendsStrict, markResumable, resumableSends, type PendingSendRecord } from './pendingSends'
+import { drainResponseBody, parseSseStream } from 'src/ts/preset/adapter/sse'
 import { parseChatCompletion, parseChatStreamDelta } from 'src/ts/preset/adapter/openaiCompatible'
 import { parseAnthropicMessage, parseAnthropicStreamDelta } from 'src/ts/preset/adapter/anthropicMessages'
 import { parseGeminiResponse, parseGeminiStreamDelta } from 'src/ts/preset/adapter/googleGemini'
@@ -48,6 +60,9 @@ export interface ModelJobRecord {
     id: string
     chatId: string
     generationId?: string | null
+    ownerCharId?: string | null
+    claimed?: boolean
+    kind?: string
     adapterKind?: string | null
     /** Model id, recorded at job creation (absent on jobs from older builds). */
     model?: string | null
@@ -63,6 +78,7 @@ export interface ModelJobRecord {
     streaming?: boolean
     status: 'running' | 'done' | 'failed' | 'aborted'
     upstreamStatus?: number | null
+    bytes?: number
     error?: string
 }
 
@@ -135,6 +151,19 @@ export async function decodeStreamingJournalDetailed(
     kind: string | null | undefined,
     body: ReadableStream<Uint8Array>,
 ): Promise<DecodedJournal> {
+    if (kind === CLASSIC_OPENAI_JOB_ADAPTER) {
+        const reader = body.pipeThrough(createClassicOpenAiStream({ textOnly: true })).getReader()
+        let text = ''
+        try {
+            while (true) {
+                const { done, value } = await reader.read()
+                if (done) return { text }
+                text = value['0'] ?? text
+            }
+        } finally {
+            reader.releaseLock()
+        }
+    }
     let fullText = ''
     let reasoningText = ''
     let usage: AdapterUsage | undefined
@@ -197,29 +226,21 @@ interface LocatedChat {
 // Placeholder chats (lazy loading) are hydrated first — both the idempotency
 // scan and the insert need the real message array. A failed hydration throws
 // so the job stays unclaimed and the next boot retries.
-async function locateChat(chatId: string): Promise<LocatedChat | null> {
-    const characters = getDatabase()?.characters ?? []
-    for (const char of characters) {
-        const idx = char?.chats?.findIndex((c) => c?.id === chatId) ?? -1
-        if (idx === -1) continue
-        let chat = char.chats[idx]
-        if (chat._placeholder) {
-            const hydrated = await ensureChatHydrated(char.chats, idx, char.chaId)
-            if (!hydrated) throw new Error(`chat ${chatId} could not be hydrated`)
-            // Re-read through the $state proxy, do NOT use the returned object:
-            // ensureChatHydrated hands back the RAW object it assigned into the
-            // array, and Svelte 5 only tracks writes made through the proxy.
-            // Mutating the raw object fills the message invisibly — no UI
-            // update, no save-tracker signal, text lost on reload (field bug
-            // 2026-07-28: recovered fill stayed empty on screen and on disk).
-            const reIdx = char.chats.findIndex((c) => c?.id === chatId)
-            if (reIdx === -1) throw new Error(`chat ${chatId} vanished during hydration`)
-            chat = char.chats[reIdx]
-        }
-        if (!Array.isArray(chat.message)) chat.message = []
-        return { char, chat }
-    }
-    return null
+function findJobChat(chatId: string, ownerCharId?: string | null): LocatedChat | null {
+    const matches = (getDatabase()?.characters ?? [])
+        .filter(c => !ownerCharId || c?.chaId === ownerCharId)
+        .flatMap(char => (char?.chats ?? []).filter(chat => chat?.id === chatId).map(chat => ({ char, chat })))
+    if (matches.length > 1) throw new Error('Ambiguous recovery target: ' + chatId)
+    return matches[0] ?? null
+}
+
+async function locateChat(chatId: string, ownerCharId?: string | null): Promise<LocatedChat | null> {
+    const loc = findJobChat(chatId, ownerCharId)
+    if (!loc || !loc.chat._placeholder) return loc
+    await ensureChatHydrated(loc.char.chats, loc.char.chats.indexOf(loc.chat), loc.char.chaId)
+    const live = findJobChat(chatId, loc.char.chaId)
+    if (live?.chat._placeholder) throw new Error('Chat could not be hydrated: ' + chatId)
+    return live
 }
 
 // Same out-of-band refresh other DB writes use (index.svelte.ts write loop).
@@ -227,59 +248,389 @@ function bumpReload(loc: LocatedChat): void {
     loc.char.reloadKeys = (loc.char.reloadKeys ?? 0) + 1
 }
 
-// Does this chat need saving after the slot-in?
-//
-// Save when this pass wrote something — and ALSO when a message for this job
-// is already in the chat. A retry within the same session (discovery re-runs on
-// every tab return) finds the message a FAILED save left behind, so the fill
-// becomes a no-op while the text is still memory-only; without this it would
-// claim the job and lose the response for good. A redundant chat save costs one
-// request; a skipped one costs the message.
-function needsSave(mutated: boolean, existingIdx: number): boolean {
-    return mutated || existingIdx !== -1
-}
+const editingChats = new Map<string, { count: number; deferred: boolean }>()
 
-// Persist a chat a slot-in touched.
-//
-// The save loop only marks the chat that is ON SCREEN dirty (globalApi
-// .svelte.ts activeChat effect) — chat bodies are excluded from database.bin
-// entirely, so a chat nobody is looking at has nothing watching it. Recovery
-// runs at boot/return and fills chats the user is not on, so its writes were
-// reactive but never saved: the text appeared on return and was gone after the
-// next reload, and every boot re-filled the same message from the journal
-// (field bug 2026-07-29, `before=0` on every recovery in logs.db).
-//
-// Same call shape and placeholder guard as the tracked path
-// (globalApi.svelte.ts:843). Returns false when the save failed — the caller
-// then leaves the job UNCLAIMED so the next discovery retries the whole
-// slot-in, which is idempotent (generationId match → fill, and a fill no
-// longer than the current text is a no-op).
-async function persistRecoveredChat(loc: LocatedChat, job: ModelJobRecord): Promise<boolean> {
-    try {
-        const chaId = loc.char.chaId
-        if (!chaId) throw new Error('character has no chaId')
-        // Re-resolve the index instead of caching it: hydration and preceding
-        // slot-ins can reorder the chats array between locate and save.
-        const index = loc.char.chats.findIndex((c) => c?.id === job.chatId)
-        if (index === -1) throw new Error('chat vanished before save')
-        const chat = loc.char.chats[index]
-        if (!chat || chat._placeholder) throw new Error('chat is a placeholder')
-        await saveChatToServer(chaId, index, job.chatId, chat)
-        diag(`recover ${job.id.slice(0, 8)}: chat saved idx=${index}`)
-        return true
-    } catch (err) {
-        console.warn('[ModelJobRecovery] chat save after slot-in failed', job.id, err)
-        diag(`recover ${job.id.slice(0, 8)}: chat save failed -> left unclaimed`, String(err))
-        return false
+export function holdRecoveryWhileEditing({ chaId, chatId }: { chaId: string; chatId: string }): () => void {
+    if (!chaId || !chatId) return () => {}
+    const key = recoveryTargetKey(chatId, chaId)
+    const editor = editingChats.get(key) ?? { count: 0, deferred: false }
+    editor.count++
+    editingChats.set(key, editor)
+    let released = false
+    return () => {
+        if (released) return
+        released = true
+        if (--editor.count > 0) return
+        editingChats.delete(key)
+        if (editor.deferred) {
+            discoveryRetries = 0
+            requestDiscoveryRerun()
+        }
     }
 }
 
-async function claimJob(jobId: string): Promise<void> {
+export function shouldDeferForEditor(chaId: string, chatId: string): boolean {
+    const editor = editingChats.get(recoveryTargetKey(chatId, chaId))
+    if (!editor) return false
+    editor.deferred = true
+    return true
+}
+
+async function persistRecoveryUpdate(
+    loc: LocatedChat,
+    job: ModelJobRecord,
+    update: (chat: Chat, original: Chat) => boolean,
+    savedBeforeCleanup?: Chat,
+): Promise<Chat | null> {
+    const { char, chat } = loc
+    const chaId = char.chaId
+    const chatIndex = char.chats.findIndex(c => c?.id === job.chatId)
+    if (!chaId || chatIndex < 0) return null
+    const canApply = () => findJobChat(job.chatId, chaId)?.chat === chat &&
+        !chat._placeholder && get(generationStates).get(chatGenKey(job.chatId))?.kind !== 'live' &&
+        !isCharacterPreparing(chaId) && !isCharacterInMaintenance(chaId) &&
+        !shouldDeferForEditor(chaId, job.chatId)
     try {
-        await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
+        return await updateChatFromServer(chaId, chatIndex, job.chatId, chat, update, canApply, savedBeforeCleanup)
+    } catch (err) {
+        console.warn('[ModelJobRecovery] chat update failed', job.id, err)
+        diag(`recover ${job.id.slice(0, 8)}: chat update failed`, String(err))
+        return null
+    }
+}
+
+const PENDING_DELETED_CHATS_KEY = 'pocketrisu.pendingDeletedChats.v1'
+
+interface PendingDeletedChat {
+    chatId: string
+    ownerCharId?: string
+    at: number
+}
+
+const memoryPendingDeletedChats = new Map<string, PendingDeletedChat>()
+let pendingDeletedStorageDirty = false
+let refreshDatabaseHook: (() => Promise<boolean>) | null = null
+
+export function registerRecoveryDatabaseRefresher(fn: (() => Promise<boolean>) | null): void {
+    refreshDatabaseHook = fn
+}
+
+function recoveryTargetKey(chatId: string, ownerCharId?: string): string {
+    return `${ownerCharId ?? ''}\0${chatId}`
+}
+
+function readPendingDeletedMap(): Map<string, PendingDeletedChat> {
+    if (pendingDeletedStorageDirty) {
+        return new Map(memoryPendingDeletedChats)
+    }
+    try {
+        if (typeof globalThis.localStorage !== 'undefined') {
+            const raw = globalThis.localStorage.getItem(PENDING_DELETED_CHATS_KEY)
+            if (!raw) {
+                memoryPendingDeletedChats.clear()
+                return new Map()
+            }
+            const parsed = JSON.parse(raw)
+            if (!Array.isArray(parsed)) {
+                memoryPendingDeletedChats.clear()
+                return new Map()
+            }
+            const out = new Map<string, PendingDeletedChat>()
+            for (const item of parsed) {
+                if (item && typeof item.chatId === 'string' && item.chatId) {
+                    const entry: PendingDeletedChat = {
+                        chatId: item.chatId,
+                        ...(typeof item.ownerCharId === 'string' && item.ownerCharId ? { ownerCharId: item.ownerCharId } : {}),
+                        at: typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : Date.now(),
+                    }
+                    out.set(recoveryTargetKey(entry.chatId, entry.ownerCharId), entry)
+                }
+            }
+            memoryPendingDeletedChats.clear()
+            for (const [k, v] of out) memoryPendingDeletedChats.set(k, v)
+            return out
+        }
+    } catch { /* fall through to memory map */ }
+    return new Map(memoryPendingDeletedChats)
+}
+
+function writePendingDeletedMap(map: Map<string, PendingDeletedChat>): void {
+    memoryPendingDeletedChats.clear()
+    for (const [k, v] of map) memoryPendingDeletedChats.set(k, v)
+    try {
+        if (typeof globalThis.localStorage !== 'undefined') {
+            if (map.size === 0) {
+                globalThis.localStorage.removeItem(PENDING_DELETED_CHATS_KEY)
+            } else {
+                globalThis.localStorage.setItem(PENDING_DELETED_CHATS_KEY, JSON.stringify([...map.values()]))
+            }
+            pendingDeletedStorageDirty = false
+        }
+    } catch {
+        pendingDeletedStorageDirty = true
+    }
+}
+
+function recordPendingDeletedChat(chatId: string, ownerCharId?: string): PendingDeletedChat {
+    const map = readPendingDeletedMap()
+    const entry: PendingDeletedChat = {
+        chatId,
+        ...(ownerCharId ? { ownerCharId } : {}),
+        at: Date.now(),
+    }
+    map.set(recoveryTargetKey(chatId, ownerCharId), entry)
+    writePendingDeletedMap(map)
+    return entry
+}
+
+const pendingDeleteWatchers = new Map<string, { job: ModelJobRecord; cancel: () => void }>()
+
+function prunePendingDeleteWatchers(): void {
+    if (pendingDeleteWatchers.size === 0) return
+    const remaining = [...readPendingDeletedMap().values()]
+    for (const [jobId, watcher] of pendingDeleteWatchers) {
+        if (!remaining.some(entry => matchesDeletedEntry(watcher.job, entry))) {
+            pendingDeleteWatchers.delete(jobId)
+            watcher.cancel()
+        }
+    }
+}
+
+function removePendingDeletedChat(key: string): void {
+    const map = readPendingDeletedMap()
+    if (map.delete(key)) {
+        writePendingDeletedMap(map)
+        prunePendingDeleteWatchers()
+    }
+}
+
+function findPendingDeletedChat(chatId: string, ownerCharId?: string | null): PendingDeletedChat | undefined {
+    const map = readPendingDeletedMap()
+    if (ownerCharId) {
+        const exact = map.get(recoveryTargetKey(chatId, ownerCharId))
+        if (exact) return exact
+    }
+    const wildcard = map.get(recoveryTargetKey(chatId, undefined))
+    if (wildcard) return wildcard
+    if (!ownerCharId) {
+        for (const entry of map.values()) {
+            if (entry.chatId === chatId) return entry
+        }
+    }
+    return undefined
+}
+
+export function resetPendingDeletedChats(): void {
+    pendingDeletedStorageDirty = false
+    memoryPendingDeletedChats.clear()
+    for (const watcher of pendingDeleteWatchers.values()) watcher.cancel()
+    pendingDeleteWatchers.clear()
+    try {
+        if (typeof globalThis.localStorage !== 'undefined') {
+            globalThis.localStorage.removeItem(PENDING_DELETED_CHATS_KEY)
+        }
+    } catch { /* ignore storage errors */ }
+}
+
+function matchesDeletedEntry(job: ModelJobRecord, entry: PendingDeletedChat): boolean {
+    if (!job || job.kind === 'aux' || job.chatId !== entry.chatId) return false
+    if (entry.ownerCharId && job.ownerCharId) return job.ownerCharId === entry.ownerCharId
+    if (!job.ownerCharId && entry.ownerCharId) {
+        try {
+            const chars = getDatabase()?.characters ?? []
+            const localOwners = chars
+                .filter((c) => c?.chats?.some((ch) => ch?.id === job.chatId))
+                .map((c) => c?.chaId)
+                .filter((id): id is string => typeof id === 'string' && id.length > 0)
+            if (localOwners.length > 0 && !localOwners.includes(entry.ownerCharId)) return false
+        } catch { /* test mocks may omit full db */ }
+    }
+    return true
+}
+
+async function listJobsStrict(filter: 'unclaimed' | 'active'): Promise<{ rows: ModelJobRecord[]; authoritative: boolean }> {
+    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader() })
+    if (res.status === 404) return { rows: [], authoritative: false }
+    if (!res.ok) throw new Error('Job discovery failed: ' + res.status)
+    const parsed = await res.json().catch(() => null)
+    if (!parsed || !Array.isArray(parsed.jobs)) {
+        throw new Error('Job discovery returned malformed payload')
+    }
+    return { rows: parsed.jobs, authoritative: true }
+}
+
+async function fetchRecoveryJobRows(): Promise<{ rows: ModelJobRecord[]; authoritative: boolean }> {
+    const headers = await authHeader()
+    const snapshot = await fetch('/api/model-jobs?snapshot=1', { headers }).catch(() => null)
+    if (!snapshot) throw new Error('Job snapshot failed: network error')
+    if (snapshot.status !== 404 && snapshot.status !== 400 && !snapshot.ok) {
+        throw new Error('Job snapshot failed: ' + snapshot.status)
+    }
+    const data = snapshot.ok ? await snapshot.json().catch(() => null) : null
+    if (snapshot.ok && Array.isArray(data?.active) && Array.isArray(data?.unclaimed)) {
+        return { rows: [...data.active, ...data.unclaimed], authoritative: true }
+    }
+    if (snapshot.ok && Array.isArray(data?.jobs)) {
+        return { rows: data.jobs, authoritative: true }
+    }
+    // Fallback only when snapshot endpoint is absent (404 / older server).
+    let activeError: unknown
+    let activeAuth = false
+    const active = await listJobsStrict('active')
+        .then((r) => { activeAuth = r.authoritative; return r.rows })
+        .catch((error) => { activeError = error; return [] as ModelJobRecord[] })
+    const unclaimedRes = await listJobsStrict('unclaimed')
+    if (activeError) throw activeError
+    return { rows: [...active, ...unclaimedRes.rows], authoritative: activeAuth && unclaimedRes.authoritative }
+}
+
+async function claimJobDetailed(
+    jobId: string,
+    reason?: 'missing-chat' | 'chat-deleted',
+    ownerCharId?: string,
+): Promise<{ ok: boolean; ownerMismatch?: boolean }> {
+    try {
+        const headers = await authHeader()
+        const init: RequestInit = reason
+            ? {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', ...headers },
+                body: JSON.stringify({
+                    reason,
+                    ...(ownerCharId ? { ownerCharId } : {}),
+                }),
+            }
+            : { method: 'POST', headers }
+        const res = await fetch(`/api/model-jobs/${jobId}/claim`, init)
+        if (res.ok) return { ok: true }
+        if (res.status === 409) {
+            const payload = await res.json().catch(() => null)
+            if (payload?.code === 'CLAIM_OWNER_MISMATCH') {
+                return { ok: false, ownerMismatch: true }
+            }
+        }
+        return { ok: false }
     } catch {
         // Best effort: a missed claim is covered by generationId idempotency
         // on the next discovery pass.
+        return { ok: false }
+    }
+}
+
+async function claimJob(
+    jobId: string,
+    reason?: 'missing-chat' | 'chat-deleted',
+    ownerCharId?: string,
+): Promise<boolean> {
+    return (await claimJobDetailed(jobId, reason, ownerCharId)).ok
+}
+
+function watchPendingDeletedJob(job: ModelJobRecord): void {
+    if (!job?.id || pendingDeleteWatchers.has(job.id)) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let wake: (() => void) | undefined
+    const cancel = () => {
+        cancelled = true
+        if (timer !== null) {
+            clearTimeout(timer)
+            timer = null
+        }
+        wake?.()
+    }
+    pendingDeleteWatchers.set(job.id, { job, cancel })
+    void (async () => {
+        const deadline = Date.now() + JOB_POLL_DEADLINE_MS
+        let interval = JOB_POLL_INITIAL_MS
+        try {
+            while (!cancelled && Date.now() < deadline) {
+                const activeEntries = [...readPendingDeletedMap().values()]
+                if (!activeEntries.some(e => matchesDeletedEntry(job, e))) return
+                await new Promise<void>(resolve => {
+                    wake = resolve
+                    timer = setTimeout(() => {
+                        timer = null
+                        resolve()
+                    }, interval)
+                })
+                wake = undefined
+                if (cancelled) return
+                const currentEntries = [...readPendingDeletedMap().values()]
+                if (!currentEntries.some(e => matchesDeletedEntry(job, e))) return
+                interval = Math.min(JOB_POLL_MAX_MS, Math.round(interval * 1.5))
+                let res: Response
+                try {
+                    res = await fetch(`/api/model-jobs/${job.id}`, { headers: await authHeader() })
+                } catch {
+                    continue
+                }
+                if (cancelled) return
+                if (res.status === 404) {
+                    if (pendingDeleteWatchers.get(job.id)?.cancel === cancel) pendingDeleteWatchers.delete(job.id)
+                    requestDiscoveryRerun()
+                    return
+                }
+                if (!res.ok) continue
+                const current: ModelJobRecord | null = await res.json().catch(() => null)
+                if (!current || current.status === 'running') continue
+                if (pendingDeleteWatchers.get(job.id)?.cancel === cancel) pendingDeleteWatchers.delete(job.id)
+                requestDiscoveryRerun()
+                return
+            }
+        } finally {
+            if (pendingDeleteWatchers.get(job.id)?.cancel === cancel) pendingDeleteWatchers.delete(job.id)
+        }
+    })()
+}
+
+async function drainPendingDeletedEntries(
+    entries: PendingDeletedChat[],
+    rows: ModelJobRecord[],
+    authoritative: boolean,
+): Promise<{ claimedIds: Set<string>; mismatchedIds: Set<string>; anyFailed: boolean; activeMatchedJobs: ModelJobRecord[] }> {
+    const claimedIds = new Set<string>()
+    const mismatchedIds = new Set<string>()
+    const activeMatchedById = new Map<string, ModelJobRecord>()
+    let anyFailed = false
+    for (const entry of entries) {
+        const key = recoveryTargetKey(entry.chatId, entry.ownerCharId)
+        const activeMatches = rows.filter(job => !job.claimed && job.status === 'running' && matchesDeletedEntry(job, entry))
+        for (const job of activeMatches) activeMatchedById.set(job.id, job)
+        const unclaimedMatches = rows.filter(job =>
+            !job.claimed
+            && job.status !== 'running'
+            && job.status !== 'aborted'
+            && matchesDeletedEntry(job, entry)
+        )
+        let allAcked = true
+        for (const job of unclaimedMatches) {
+            if (claimedIds.has(job.id)) continue
+            const res = await claimJobDetailed(job.id, 'chat-deleted', entry.ownerCharId)
+            if (res.ok) claimedIds.add(job.id)
+            else if (res.ownerMismatch) mismatchedIds.add(job.id)
+            else {
+                allAcked = false
+                anyFailed = true
+            }
+        }
+        if (authoritative && activeMatches.length === 0 && allAcked) {
+            removePendingDeletedChat(key)
+        }
+    }
+    return { claimedIds, mismatchedIds, anyFailed, activeMatchedJobs: [...activeMatchedById.values()] }
+}
+
+export async function releaseJobsForDeletedChat(chatId: string, ownerCharId?: string): Promise<void> {
+    if (!chatId) return
+    const entry = recordPendingDeletedChat(chatId, ownerCharId)
+    try {
+        const { rows, authoritative } = await fetchRecoveryJobRows()
+        const { anyFailed, activeMatchedJobs } = await drainPendingDeletedEntries([entry], rows, authoritative)
+        for (const job of activeMatchedJobs) watchPendingDeletedJob(job)
+        if (!authoritative || anyFailed) scheduleRetryIfBudgeted()
+    } catch {
+        // Persist deletion intent across transient failures so discovery retries.
+        scheduleRetryIfBudgeted()
     }
 }
 
@@ -316,45 +667,29 @@ function mergeRecoveredGenerationInfo(message: Message, job: ModelJobRecord, usa
     return changed
 }
 
-function insertRecoveredMessage(loc: LocatedChat, job: ModelJobRecord, text: string, usage?: AdapterUsage): void {
+function insertRecoveredMessage(chat: Chat, chaId: string, job: ModelJobRecord, text: string, usage?: AdapterUsage): Message {
     const message: Message = {
         role: 'char',
         data: text,
         time: Date.now(),
-        chatId: job.generationId ?? uuidv4(),
+        chatId: job.generationId ?? job.id,
         generationInfo: recoveredGenerationInfo(job, usage),
     }
-    if (loc.char.chaId) message.saying = loc.char.chaId
-    loc.chat.message.push(message)
-    bumpReload(loc)
+    if (chaId) message.saying = chaId
+    chat.message.push(message)
+    return message
 }
 
-// Failed job → the existing ```risuerror``` inline pattern (mirrors the push
-// branch of index.svelte.ts throwError, targeted at the job's chat instead of
-// the selected one). ALWAYS pushed as a new 'char' message: at boot the last
-// message is an unrelated completed reply, so appending would corrupt it. The
-// generationInfo lets future idempotency scans match this insert. With
-// inlayErrorResponse off, a toast naming the character.
-//
-// Returns whether the chat was mutated (false on the toast-only branch, which
-// needs no save).
-function insertJobError(loc: LocatedChat, job: ModelJobRecord, error: string): boolean {
-    if (!getDatabase()?.inlayErrorResponse) {
-        const charName = (loc.char as { name?: string }).name || loc.chat.name || 'chat'
-        notifyError(language.errors.backgroundGenerationFailed
-            .replace('{char}', charName).replace('{error}', error), { source: 'model-job' })
-        return false
-    }
+// Keep background failures in their originating chat when inline errors are enabled.
+function insertJobError(chat: Chat, chaId: string, job: ModelJobRecord, error: string): void {
     const message: Message = {
         role: 'char',
+        chatId: job.generationId ?? job.id,
         data: `\`\`\`risuerror\n${error}\n\`\`\``,
-        time: Date.now(),
     }
-    if (loc.char.chaId) message.saying = loc.char.chaId
+    if (chaId) message.saying = chaId
     if (job.generationId || job.model || job.modelLabel) message.generationInfo = recoveredGenerationInfo(job)
-    loc.chat.message.push(message)
-    bumpReload(loc)
-    return true
+    chat.message.push(message)
 }
 
 // Read a done job's journal and decode it to the final text. Non-2xx upstream
@@ -407,24 +742,48 @@ async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: str
     }
     const headerStatus = Number(res.headers.get('x-model-job-upstream-status'))
     const upstreamStatus = job.upstreamStatus ?? (Number.isFinite(headerStatus) ? headerStatus : null)
-    if (upstreamStatus === null || upstreamStatus < 200 || upstreamStatus >= 300) {
-        let bodyText = ''
+    const upstreamOk = upstreamStatus !== null && upstreamStatus >= 200 && upstreamStatus < 300
+    let receivedBytes = 0
+    let reachedEof = false
+    const body = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+            receivedBytes += chunk.byteLength
+            controller.enqueue(chunk)
+        },
+        flush() { reachedEof = true },
+    }))
+
+    let decoded: DecodedJournal | undefined
+    let decodeError: unknown
+    if (upstreamOk && job.streaming) {
         try {
-            bodyText = await res.text()
-        } catch { /* status alone is enough */ }
-        return { ok: false, error: extractErrorMessage(bodyText) ?? `HTTP ${upstreamStatus ?? 'error'}` }
-    }
-    try {
-        const decoded = job.streaming
-            ? await decodeStreamingJournalDetailed(job.adapterKind, res.body)
-            : decodeJsonJournalDetailed(job.adapterKind, await res.text())
-        if (decoded.text.trim().length === 0) {
-            return { ok: false, error: 'Recovered response was empty' }
+            decoded = await decodeStreamingJournalDetailed(job.adapterKind, body)
+        } catch (error) {
+            decodeError = error
         }
-        return { ok: true, text: decoded.text, usage: decoded.usage }
-    } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        // SSE can finish before the HTTP body. Replay errors must leave the job unclaimed.
+        if (!reachedEof) {
+            if (body.locked && decodeError) throw decodeError
+            await drainResponseBody(body)
+        }
+    } else {
+        const raw = await new Response(body).text()
+        if (upstreamOk) {
+            try {
+                decoded = decodeJsonJournalDetailed(job.adapterKind, raw)
+            } catch (error) {
+                decodeError = error
+            }
+        } else {
+            decodeError = extractErrorMessage(raw) ?? `HTTP ${upstreamStatus ?? 'error'}`
+        }
     }
+    if (!matchesJournalLength(job.bytes, receivedBytes)) {
+        throw new Error(`Incomplete model job journal: expected ${job.bytes} bytes, received ${receivedBytes}`)
+    }
+    if (decodeError !== undefined) return { ok: false, error: decodeError instanceof Error ? decodeError.message : String(decodeError) }
+    if (!decoded?.text.trim()) return { ok: false, error: 'Recovered response was empty' }
+    return { ok: true, text: decoded.text, usage: decoded.usage }
 }
 
 // A message carrying the job's generationId already exists, so the slot-in
@@ -445,92 +804,190 @@ async function readJobResult(job: ModelJobRecord): Promise<{ ok: true, text: str
 //
 // Returns whether the message was actually filled (false on the leave-alone
 // path, which needs no save).
-function fillPartialMessage(loc: LocatedChat, index: number, text: string): boolean {
-    const message = loc.chat.message[index]
-    if (!message || (message.data?.length ?? 0) >= text.length) return false
+function fillPartialMessage(message: Message, text: string): boolean {
+    const prefix = message?.generationInfo?.continuationPrefix
+    if (prefix) text = prefix + text
+    if ((message.data?.length ?? 0) >= text.length) return false
     message.data = text
-    bumpReload(loc)
+    syncSelectedSwipe(message)
     return true
 }
 
 // Slot one terminal job into its chat. Idempotent (design §4 safety rule 2):
 // an existing message with this generationId is never duplicated — it is either
 // left alone or filled in from the journal (see fillPartialMessage).
+const inFlightRecoveries = new Map<string, Promise<boolean>>()
+
+async function claimIfPendingDeleted(job: ModelJobRecord): Promise<{ handled: boolean; acked: boolean }> {
+    const entry = findPendingDeletedChat(job.chatId, job.ownerCharId)
+    if (!entry) {
+        return { handled: false, acked: true }
+    }
+    const res = await claimJobDetailed(job.id, 'chat-deleted', entry.ownerCharId ?? job.ownerCharId ?? undefined)
+    if (res.ownerMismatch) {
+        return { handled: false, acked: true }
+    }
+    return { handled: true, acked: res.ok }
+}
+
+function recoverTerminalQueued(job: ModelJobRecord): Promise<boolean> {
+    const pending = inFlightRecoveries.get(job.id)
+    if (pending) return pending
+    const recovery = recoverTerminal(job).finally(() => inFlightRecoveries.delete(job.id))
+    inFlightRecoveries.set(job.id, recovery)
+    return recovery
+}
+
 export async function recoverTerminalJob(job: ModelJobRecord): Promise<void> {
-    // A LIVE send still owns this chat: the job finished server-side while the
-    // tab was frozen and its stream is still replaying/reattaching (discovery
-    // fires on tab-return mid-send). The live path fills the message, runs the
-    // full post-processing and claims the job itself — slotting in here would
-    // race it with a raw fill, a redundant save and a duplicate request-log
-    // entry. Same guard as attachRunningJob / evaluatePendingSend; if the live
-    // send dies instead, its guard is released and the next pass recovers.
+    await recoverTerminalQueued(job)
+}
+
+async function recoverTerminal(job: ModelJobRecord): Promise<boolean> {
     if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') {
         diag(`recover ${job.id.slice(0, 8)}: live send owns chat -> skipped`)
-        return
+        return true
     }
-    const loc = await locateChat(job.chatId)
+    const delInitial = await claimIfPendingDeleted(job)
+    if (delInitial.handled) return delInitial.acked
+
+    let initial = await locateChat(job.chatId, job.ownerCharId)
+    if (initial && shouldDeferForEditor(initial.char.chaId, job.chatId)) return false
+    const recoveredBeforeRead = initial?.chat.unclaimedRecoveredJobIds?.includes(job.id)
+    const result = job.status === 'done' && !recoveredBeforeRead ? await readJobResult(job) : null
+    if (await forageStorage.getWriterLockState() === 'stale') {
+        // Another writer has saved since this page loaded. Leave the job for a fresh page.
+        diag(`recover ${job.id.slice(0, 8)}: stale writer -> deferred`)
+        return false
+    }
+    let loc = findJobChat(job.chatId, initial?.char.chaId ?? job.ownerCharId)
+    if (loc?.chat._placeholder) throw new Error('Recovery target changed during hydration')
+    if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') return true
+    if (loc && (isCharacterPreparing(loc.char.chaId) || isCharacterInMaintenance(loc.char.chaId))) return true
+
+    const delAfterRead = await claimIfPendingDeleted(job)
+    if (delAfterRead.handled) return delAfterRead.acked
+
+    if (!loc) {
+        if (!refreshDatabaseHook) {
+            throw new Error('No database refresher registered before missing-chat claim')
+        }
+        const refreshed = await refreshDatabaseHook().catch(() => false)
+        if (!refreshed) {
+            throw new Error('Database refresh failed before missing-chat claim')
+        }
+        initial = await locateChat(job.chatId, job.ownerCharId)
+        loc = findJobChat(job.chatId, initial?.char.chaId ?? job.ownerCharId)
+        if (loc?.chat._placeholder) throw new Error('Recovery target changed during hydration')
+        if (get(generationStates).get(chatGenKey(job.chatId))?.kind === 'live') return true
+        if (loc && (isCharacterPreparing(loc.char.chaId) || isCharacterInMaintenance(loc.char.chaId))) return true
+
+        const delAfterRefresh = await claimIfPendingDeleted(job)
+        if (delAfterRefresh.handled) return delAfterRefresh.acked
+    }
     if (!loc) {
         // Chat was deleted while the job ran — nothing to slot into.
         console.warn('[ModelJobRecovery] chat missing for job', job.id, '- claiming without slot-in')
         diag(`recover ${job.id.slice(0, 8)}: chat missing -> claim only`, `chatId=${job.chatId}`)
-        await claimJob(job.id)
-        return
+        return await claimJob(job.id, 'missing-chat')
     }
-    // Secondary match on the message-level chatId (the live push stamps it
-    // with the generationId and it is never rewritten): a continue restamps
-    // generationInfo to the NEW generation, which would otherwise orphan an
-    // unclaimed job of the ORIGINAL one and insert its full response as a
-    // duplicate message.
-    const existingIdx = job.generationId
-        ? loc.chat.message.findIndex((m) => m?.generationInfo?.generationId === job.generationId
-            || m?.chatId === job.generationId)
-        : -1
-    if (job.status === 'failed') {
-        // With the live message already in the chat the user saw this failure as
-        // it happened; an error block on top would only duplicate it.
-        diag(`recover ${job.id.slice(0, 8)}: failed job, existingIdx=${existingIdx}`)
-        const mutated = existingIdx === -1 && insertJobError(loc, job, job.error ?? 'Model request failed')
-        if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
-        await claimJob(job.id)
-        return
-    }
-    if (job.status !== 'done') return
-    const result = await readJobResult(job)
-    // A job recovered at boot never reached the live path's log flush (the tab
-    // died mid-request), so record it here. The request body is absent by
-    // design — the server never persists it, since it carries the provider
-    // credential — so the entry holds the response and the outcome only.
-    recordJobRecoveryLog(job, result)
-    let mutated = false
-    if (result.ok === true) {
-        if (existingIdx === -1) {
-            insertRecoveredMessage(loc, job, result.text, result.usage)
-            mutated = true
-            diag(`recover ${job.id.slice(0, 8)}: inserted len=${result.text.length}`)
-        } else {
-            const before = loc.chat.message[existingIdx]?.data?.length ?? 0
-            const metadataChanged = mergeRecoveredGenerationInfo(loc.chat.message[existingIdx], job, result.usage)
-            const textChanged = fillPartialMessage(loc, existingIdx, result.text)
-            mutated = metadataChanged || textChanged
-            const after = loc.chat.message[existingIdx]?.data?.length ?? 0
-            // Independent read-back through a FRESH proxied lookup: proves the
-            // write is visible to the reactive graph, not only to our local
-            // reference (the exact failure mode of the raw-object field bug).
-            let fresh = -1
-            try {
-                for (const c of getDatabase()?.characters ?? []) {
-                    const ch = c?.chats?.find((x) => x?.id === job.chatId)
-                    if (ch) { fresh = ch.message?.[existingIdx]?.data?.length ?? -1; break }
+    if (job.status !== 'done' && job.status !== 'failed') return true
+    const ownerCharId = loc.char.chaId
+    const identity = job.generationId ?? job.id
+    // A continuation reuses the original message id with new generation metadata.
+    const matchesReply = (message: Message) => findPendingContinuation(message, identity) ||
+        message?.generationInfo?.generationId === identity || message?.chatId === identity
+    const outcome: { delivered?: Message, showError?: string, changedText?: boolean, hasResult?: boolean } = {}
+    const saved = await persistRecoveryUpdate(loc, job, (chat, original) => {
+        outcome.delivered = undefined
+        outcome.showError = undefined
+        outcome.changedText = false
+        const receipts = chat.unclaimedRecoveredJobIds ?? []
+        outcome.hasResult = receipts.includes(job.id) || result !== null || job.status === 'failed'
+        if (!outcome.hasResult || receipts.includes(job.id)) return false
+
+        const existing = chat.message.find(matchesReply)
+        const oldReply = original.message.find(matchesReply)
+        const remoteTextChanged = oldReply && existing && replyFingerprint(existing) !== replyFingerprint(oldReply)
+        const pending = findPendingContinuation(existing, identity)
+        if (job.status === 'failed' || result?.ok === false) {
+            if (!existing && !oldReply) {
+                const error = result?.ok === false ? result.error : job.error ?? 'Model request failed'
+                if (!getDatabase()?.inlayErrorResponse) {
+                    outcome.showError = error
+                    return false
                 }
-            } catch { /* diagnostics only */ }
-            diag(`recover ${job.id.slice(0, 8)}: fill idx=${existingIdx} before=${before} decoded=${result.text.length} after=${after} fresh=${fresh}`)
+                insertJobError(chat, ownerCharId, job, error)
+                outcome.changedText = true
+            }
+        } else if (result?.ok === true) {
+            if (!existing && !oldReply) {
+                outcome.delivered = insertRecoveredMessage(chat, ownerCharId, job, result.text, result.usage)
+                outcome.changedText = true
+            } else if (existing && pending && !pending.discarded && !pending.applied && existing.generationInfo?.generationId !== identity) {
+                if (!remoteTextChanged && existing.data === pending.prefix) {
+                    existing.generationInfo = { ...recoveredGenerationInfo(job, result.usage), continuationPrefix: pending.prefix }
+                    outcome.changedText = fillPartialMessage(existing, result.text)
+                    markPendingContinuationApplied(existing, identity)
+                }
+            } else if (existing && !pending?.discarded &&
+                (existing.generationInfo?.generationId === identity || (!pending && !existing.generationInfo?.generationId))) {
+                const ordinary = !pending && existing.chatId === identity
+                const fingerprint = pending?.appliedFingerprint ?? (ordinary ? existing.generatedReplyFingerprint : undefined)
+                if (fingerprint === undefined ? !remoteTextChanged : fingerprint === replyFingerprint(existing)) {
+                    mergeRecoveredGenerationInfo(existing, job, result.usage)
+                    outcome.changedText = fillPartialMessage(existing, result.text)
+                    if (outcome.changedText) {
+                        if (pending) markPendingContinuationApplied(existing, identity)
+                        else if (ordinary && fingerprint !== undefined) existing.generatedReplyFingerprint = replyFingerprint(existing)
+                    }
+                }
+            }
+            if (outcome.changedText && existing) outcome.delivered = existing
         }
-    } else {
-        diag(`recover ${job.id.slice(0, 8)}: journal decode failed, existingIdx=${existingIdx}`, result.error)
-        if (existingIdx === -1) mutated = insertJobError(loc, job, result.error)
+        // Deleting the reply before a claim retry must never replay the job.
+        chat.unclaimedRecoveredJobIds = [...receipts, job.id]
+        return true
+    })
+    if (!saved || !outcome.hasResult) return false
+    if (result) recordJobRecoveryLog(job, result)
+
+    const shown = findJobChat(job.chatId, ownerCharId)
+    if (outcome.changedText && shown?.chat === loc.chat) bumpReload(shown)
+    const reply = outcome.delivered
+    if (reply?.role === 'char' && reply.chatId && reply.data &&
+        shown?.chat.message.some(message => message.chatId === reply.chatId && replyFingerprint(message) === replyFingerprint(reply))) {
+        recordReplyReady({
+            chaId: ownerCharId, chatId: job.chatId, messageId: reply.chatId,
+            runId: (reply.generationInfo as { runId?: string })?.runId ?? identity,
+            completedAt: job.endedAt ?? Date.now(),
+        })
     }
-    if (needsSave(mutated, existingIdx) && !(await persistRecoveredChat(loc, job))) return
-    await claimJob(job.id)
+
+    const claimed = await claimJob(job.id)
+    if (!claimed) return false
+    if (outcome.showError) {
+        const charName = (loc.char as { name?: string }).name || loc.chat.name || 'chat'
+        notifyError(language.errors.backgroundGenerationFailed
+            .replace('{char}', charName).replace('{error}', outcome.showError), { source: 'model-job' })
+    }
+    if (saved.unclaimedRecoveredJobIds?.includes(job.id) || saved.message.some(message => findPendingContinuation(message, identity))) {
+        const current = findJobChat(job.chatId, ownerCharId)
+        if (current && !current.chat._placeholder) {
+            await persistRecoveryUpdate(current, job, chat => {
+                const ids = chat.unclaimedRecoveredJobIds
+                const marked = ids?.includes(job.id)
+                if (marked) {
+                    const remaining = ids.filter(id => id !== job.id)
+                    if (remaining.length) chat.unclaimedRecoveredJobIds = remaining
+                    else delete chat.unclaimedRecoveredJobIds
+                }
+                const reply = chat.message.find(message => findPendingContinuation(message, identity))
+                const removedLink = reply && removePendingContinuation(reply, identity)
+                return Boolean(marked || removedLink)
+            }, saved)
+        }
+    }
+    return true
 }
 
 // --- running jobs -----------------------------------------------------------
@@ -545,32 +1002,45 @@ const attachedJobs = new Set<string>()
 // status entry, and poll until terminal → same slot-in as discovery.
 export function attachRunningJob(job: ModelJobRecord): void {
     const genKey = chatGenKey(job.chatId)
-    const registeredGenId = job.generationId ?? uuidv4()
+    const registeredGenId = job.generationId ?? job.id
     if (attachedJobs.has(job.id)) return
+    if (findPendingDeletedChat(job.chatId, job.ownerCharId)) return
     // A LIVE send still owns this chat — the job is this tab's own in-flight
     // request (a mid-generation return to the tab), not an orphan. Taking it
     // over would end the live generation's guard out from under it when the
     // poll finishes. The live path claims the job itself on completion.
     if (get(generationStates).get(genKey)?.kind === 'live') return
-    attachedJobs.add(job.id)
     diag(`attach ${job.id.slice(0, 8)}: running job reattached`, `chatId=${job.chatId}`)
     // 'background' kind: holds the per-chat send guard without flipping the
     // global doingChat (which would lock every send UI for up to the poll
     // deadline). Survives endAllGenerations cleanup writes for the same reason.
+    let ownerChar: DbCharacter | undefined
+    try {
+        ownerChar = getDatabase()?.characters?.find((c) => (!job.ownerCharId || c?.chaId === job.ownerCharId) && c?.chats?.some((ch) => ch?.id === job.chatId))
+    } catch { /* test mocks may omit full db */ }
+
+    const ownerId = job.ownerCharId ?? ownerChar?.chaId
+    if (ownerId && (isCharacterInMaintenance(ownerId) || isCharacterPreparing(ownerId) ||
+        shouldDeferForEditor(ownerId, job.chatId))) return
+    attachedJobs.add(job.id)
     let controller: AbortController | undefined
     if (!get(generationStates).has(genKey)) {
-        startGeneration(genKey, registeredGenId, 'background')
+        startGeneration(genKey, registeredGenId, 'background', job.ownerCharId ?? ownerChar?.chaId)
         // Wire the Stop button: aborting DELETEs the job (server aborts the
         // upstream), stops the poll loop, and releases guard + status.
         controller = new AbortController()
         registerAbort(genKey, controller)
     }
-    const statusId = statusEnabled() && job.generationId ? job.generationId : undefined
+    const statusId = statusEnabled() ? registeredGenId : undefined
     if (statusId) {
         safeStatus(() => startStatus(statusId, {
             kind: 'main',
             label: job.adapterKind ?? 'model',
             chatId: job.chatId,
+            chaId: job.ownerCharId ?? ownerChar?.chaId,
+            chatName: ownerChar?.chats.find(c => c?.id === job.chatId)?.name,
+            runId: registeredGenId,
+            charName: ownerChar?.name || undefined,
             phase: 'background',
             now: Date.now(),
         }))
@@ -592,55 +1062,122 @@ async function pollRunningJob(
         // Only release the guard if it is still OUR registration (a completed
         // recovery must not end a generation the user started afterwards).
         if (get(generationStates).get(genKey)?.generationId === registeredGenId) {
-            endGeneration(genKey)
+            endGeneration(genKey, { generationId: registeredGenId })
         }
         if (statusId) {
             safeStatus(() => endStatus(statusId, outcome, { now: Date.now(), error }))
         }
     }
-    abortSignal?.addEventListener('abort', () => {
-        // Stop pressed on the reattached job: DELETE the job fire-and-forget
-        // (abort must never hang on cleanup); the loop exit below stops the
-        // polling.
-        void (async () => {
-            await fetch(`/api/model-jobs/${job.id}`, { method: 'DELETE', headers: await authHeader() })
-        })().catch(() => {})
-        finish('aborted')
-    }, { once: true })
-    while (Date.now() < deadline) {
-        await sleep(interval)
-        if (abortSignal?.aborted) return // finished by the abort listener
-        interval = Math.min(JOB_POLL_MAX_MS, Math.round(interval * 1.5))
-        let res: Response
-        try {
-            res = await fetch(`/api/model-jobs/${job.id}`, { headers: await authHeader() })
-        } catch {
-            continue // transient network failure — keep polling
+    let wake: (() => void) | undefined
+    const onAbort = () => wake?.()
+    abortSignal?.addEventListener('abort', onAbort, { once: true })
+    let cancelConfirmed = false
+    let lastAttemptedStopRequestedAt: number | undefined
+    const getStopAttemptToken = (): number | undefined => {
+        const cur = get(generationStates).get(genKey)
+        if (cur?.generationId === registeredGenId && cur.stopRequestedAt !== undefined) {
+            return cur.stopRequestedAt
         }
-        if (res.status === 404) {
-            // Job deleted out from under us (aborted/cleaned elsewhere).
-            finish('aborted')
+        return abortSignal?.aborted ? -1 : undefined
+    }
+    const hasPendingStop = (): boolean => {
+        if (cancelConfirmed) return false
+        const token = getStopAttemptToken()
+        return token !== undefined && token !== lastAttemptedStopRequestedAt
+    }
+    const unsubGen = generationStates.subscribe((m) => {
+        const cur = m.get(genKey)
+        if (
+            !cancelConfirmed
+            && cur?.generationId === registeredGenId
+            && cur.stopRequestedAt !== undefined
+            && cur.stopRequestedAt !== lastAttemptedStopRequestedAt
+        ) {
+            wake?.()
+        }
+    })
+    try {
+        while (Date.now() < deadline) {
+            if (!hasPendingStop()) {
+                await new Promise<void>(resolve => {
+                    const timer = setTimeout(() => {
+                        wake = undefined
+                        resolve()
+                    }, interval)
+                    wake = () => {
+                        wake = undefined
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                })
+            }
+            const stopToken = getStopAttemptToken()
+            if (!cancelConfirmed && stopToken !== undefined && stopToken !== lastAttemptedStopRequestedAt) {
+                lastAttemptedStopRequestedAt = stopToken
+                let cancelFailed = false
+                try {
+                    const cancelled = await cancelModelJob(job.id)
+                    if (cancelled.status === 404 || cancelled.status === 405) {
+                        cancelConfirmed = true
+                    } else if (cancelled.ok) {
+                        const record = await cancelled.json().catch(() => ({}))
+                        if (record.aborted || record.status === 'aborted' || record.job?.status === 'aborted') { finish('aborted'); return }
+                        cancelConfirmed = true
+                    } else {
+                        cancelFailed = true
+                    }
+                } catch {
+                    cancelFailed = true
+                }
+                if (cancelFailed) {
+                    markStopFailed(genKey, registeredGenId)
+                    notifyWarning(language.requestStatus.stopFailed)
+                }
+            }
+            interval = Math.min(JOB_POLL_MAX_MS, Math.round(interval * 1.5))
+            let res: Response
+            try {
+                res = await fetch(`/api/model-jobs/${job.id}`, { headers: await authHeader() })
+            } catch {
+                continue // transient network failure — keep polling
+            }
+            if (res.status === 404) {
+                // Job deleted out from under us (aborted/cleaned elsewhere).
+                finish('aborted')
+                return
+            }
+            if (!res.ok) continue
+            let current: ModelJobRecord
+            try {
+                current = await res.json()
+            } catch {
+                continue
+            }
+            if (current.status === 'running') {
+                if (findPendingDeletedChat(job.chatId, job.ownerCharId)) {
+                    finish('aborted')
+                    watchPendingDeletedJob({ ...job, ...current })
+                    return
+                }
+                continue
+            }
+            diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
+            if (current.status !== 'aborted') {
+                try {
+                    const settled = await recoverTerminalQueued({ ...job, ...current })
+                    if (!settled) scheduleRetryIfBudgeted()
+                } catch (err) {
+                    console.warn('[ModelJobRecovery] slot-in after poll failed', job.id, err)
+                    diag(`poll ${job.id.slice(0, 8)}: slot-in threw`, String(err))
+                    scheduleRetryIfBudgeted()
+                }
+            }
+            finish(current.status, current.status === 'failed' ? current.error : undefined)
             return
         }
-        if (!res.ok) continue
-        let current: ModelJobRecord
-        try {
-            current = await res.json()
-        } catch {
-            continue
-        }
-        if (current.status === 'running') continue
-        diag(`poll ${job.id.slice(0, 8)}: terminal status=${current.status}`)
-        if (current.status !== 'aborted') {
-            try {
-                await recoverTerminalJob({ ...job, ...current })
-            } catch (err) {
-                console.warn('[ModelJobRecovery] slot-in after poll failed', job.id, err)
-                diag(`poll ${job.id.slice(0, 8)}: slot-in threw`, String(err))
-            }
-        }
-        finish(current.status, current.status === 'failed' ? current.error : undefined)
-        return
+    } finally {
+        unsubGen()
+        abortSignal?.removeEventListener('abort', onAbort)
     }
     // Deadline can only expire when the status endpoint was unreachable the
     // whole window — the job itself may well have finished fine. Give up
@@ -648,20 +1185,11 @@ async function pollRunningJob(
     // so the next boot's discovery slots the result in.
     console.warn('[ModelJobRecovery] poll deadline exceeded for job', job.id, '- giving up (next boot recovers)')
     if (get(generationStates).get(genKey)?.generationId === registeredGenId) {
-        endGeneration(genKey)
+        endGeneration(genKey, { generationId: registeredGenId })
     }
     if (statusId) {
         safeStatus(() => clearStatus(statusId))
     }
-}
-
-// --- discovery entry point --------------------------------------------------
-
-async function listJobs(filter: 'unclaimed' | 'active'): Promise<ModelJobRecord[]> {
-    const res = await fetch(`/api/model-jobs?${filter}=1`, { headers: await authHeader() })
-    if (!res.ok) return [] // older server without the job API — recovery is a no-op
-    const parsed = await res.json()
-    return Array.isArray(parsed?.jobs) ? parsed.jobs : []
 }
 
 // --- pending sends (resumable-send evaluation) ------------------------------
@@ -672,6 +1200,50 @@ async function listJobs(filter: 'unclaimed' | 'active'): Promise<ModelJobRecord[
 // own ids), possibly on ANOTHER device. Past this age any real pipeline has
 // long since either fired its main job or died.
 export const PENDING_SEND_MIN_AGE_MS = 3 * 60 * 1000
+
+export interface PendingSendJobEvidence {
+    id?: string
+    chatId: string
+    ownerCharId?: string | null
+    generationId?: string | null
+    status: string
+    settled?: boolean
+}
+
+export interface EvaluatePendingSendOptions {
+    refreshDb?: () => Promise<boolean>
+    onDeferred?: () => void
+}
+
+async function locateChatWithHydrationFlag(
+    chatId: string,
+    ownerCharId?: string | null,
+): Promise<{ loc: LocatedChat | null; hydratedFresh: boolean }> {
+    const initial = findJobChat(chatId, ownerCharId)
+    const wasPlaceholder = Boolean(initial?.chat?._placeholder)
+    const loc = await locateChat(chatId, ownerCharId)
+    return {
+        loc,
+        hydratedFresh: wasPlaceholder && Boolean(loc && !loc.chat._placeholder),
+    }
+}
+
+function classifyChatForPendingSend(
+    messages: readonly any[],
+    record: PendingSendRecord,
+): 'concluded' | 'resumable' | 'mismatch' {
+    if (
+        record.generationId
+        && messages.some((m) => m?.generationInfo?.generationId === record.generationId || m?.chatId === record.generationId)
+    ) {
+        return 'concluded'
+    }
+    const last = messages.length > 0 ? messages[messages.length - 1] : undefined
+    if (last && last.role === 'user' && last.chatId === record.userMessageId) {
+        return 'resumable'
+    }
+    return 'mismatch'
+}
 
 // Decide what an interrupted send's tombstone means, AFTER the job passes of
 // the same discovery ran (their slot-ins feed the checks below).
@@ -684,9 +1256,29 @@ export const PENDING_SEND_MIN_AGE_MS = 3 * 60 * 1000
 //
 // Returns the chat's display name when it was NEWLY flagged (for the notice),
 // null otherwise.
+// Stub metadata helpers are shared in src/ts/storage/chatBodyDigest.ts so both
+// placeholder hydration and pending-send recovery preserve concurrent metadata edits.
+
+function isLocatedChatLocallyDirty(loc: LocatedChat | null): boolean {
+    if (!loc) return false
+    const knownDigest = getSyncedChatBodyDigest(loc.char.chaId, loc.chat.id)
+    return Boolean(knownDigest && computeClientChatBodyDigest(loc.chat) !== knownDigest)
+}
+
+function clearPendingSendForRecord(record: PendingSendRecord): void {
+    clearPendingSend(
+        record.chatId,
+        record.generationId ?? '',
+        record.ownerCharId ?? '',
+        record.userMessageId ?? '',
+        record.createdAt,
+    )
+}
+
 export async function evaluatePendingSend(
     record: PendingSendRecord,
-    jobChatIds: Set<string>,
+    jobs: readonly PendingSendJobEvidence[] = [],
+    options?: EvaluatePendingSendOptions,
 ): Promise<string | null> {
     // A LIVE send in this tab still owns the chat: the record is protecting an
     // in-flight send (discovery fires on tab-return mid-send). Touch nothing.
@@ -695,64 +1287,201 @@ export async function evaluatePendingSend(
         && Date.now() - record.createdAt < PENDING_SEND_MIN_AGE_MS) {
         return null // possibly still running (maybe on another device) — let it age
     }
-    const loc = await locateChat(record.chatId)
-    if (!loc) {
-        clearPendingSend(record.chatId) // chat deleted — nothing to resume
+    if (!record.ownerCharId || !record.userMessageId) {
+        clearPendingSendForRecord(record)
         return null
     }
-    // Concluded: the send's message made it into the chat (live save or job
-    // recovery slot-in — the fill path also stamps this generationId; the
-    // message-level chatId covers a continue that restamped generationInfo).
-    if (record.generationId
-        && loc.chat.message.some((m) => m?.generationInfo?.generationId === record.generationId
-            || m?.chatId === record.generationId)) {
-        clearPendingSend(record.chatId)
+    const recordOwner = record.ownerCharId
+    const matchingJobs = jobs.filter((job) =>
+        job?.chatId === record.chatId && (!job.ownerCharId || job.ownerCharId === recordOwner)
+    )
+    // Exact generation match on the same owner proves THIS send's main request fired.
+    if (
+        record.generationId
+        && matchingJobs.some((job) => job.ownerCharId === recordOwner && job.generationId === record.generationId)
+    ) {
+        clearPendingSendForRecord(record)
         return null
     }
-    // A job for this chat exists (running or awaiting recovery): the main
-    // request DID fire, so job recovery owns the outcome — a re-run here would
-    // double-generate.
-    if (jobChatIds.has(record.chatId)) {
-        clearPendingSend(record.chatId)
+    // Defer when an unsettled/running job for this chat has ambiguous provenance
+    // (legacy ownerless/generationless row) or is actively running — an older
+    // finished g1 for the same chat must NEVER delete a newer valid g2 send.
+    if (matchingJobs.some((job) =>
+        job.status === 'running'
+        || (!job.settled && (!job.ownerCharId || !job.generationId || !record.generationId))
+    )) {
+        options?.onDeferred?.()
         return null
     }
-    // Resumable only while the chat still ends with the user's turn. Anything
-    // after it (a reply, an error block, an edit) means the send concluded or
-    // the user moved on — never resend over their changes.
-    const last = loc.chat.message.length > 0 ? loc.chat.message[loc.chat.message.length - 1] : undefined
-    if (!last || last.role !== 'user') {
-        clearPendingSend(record.chatId)
+
+    if (shouldDeferForEditor(recordOwner, record.chatId)) return null
+    let { loc, hydratedFresh } = await locateChatWithHydrationFlag(record.chatId, recordOwner)
+    if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live' ||
+        shouldDeferForEditor(recordOwner, record.chatId)) return null
+    let localOutcome = loc ? classifyChatForPendingSend(loc.chat.message ?? [], record) : null
+    if (loc && localOutcome === 'concluded') {
+        const liveLoc = findJobChat(record.chatId, recordOwner)
+        if (!liveLoc || liveLoc.chat !== loc.chat || isLocatedChatLocallyDirty(liveLoc)) {
+            options?.onDeferred?.()
+            return null
+        }
+        clearPendingSendForRecord(record)
         return null
     }
-    const alreadyFlagged = get(resumableSends).has(record.chatId)
-    markResumable(record.chatId, record.generationId ?? undefined)
+    if (!loc || localOutcome === 'mismatch') {
+        const refreshFn = options?.refreshDb
+            ?? (refreshDatabaseHook ? () => refreshDatabaseHook!().catch(() => false) : null)
+        if (!refreshFn || !(await refreshFn().catch(() => false))) {
+            options?.onDeferred?.()
+            return null
+        }
+        if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live') return null
+        const postRefresh = await locateChatWithHydrationFlag(record.chatId, recordOwner)
+        if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live') return null
+        loc = postRefresh.loc
+        hydratedFresh = postRefresh.hydratedFresh
+        if (!loc) {
+            if (typeof fetchChatFromServer === 'function') {
+                let unlistedBody: Chat | null
+                try {
+                    unlistedBody = await fetchChatFromServer(recordOwner, -1, record.chatId)
+                } catch {
+                    options?.onDeferred?.()
+                    return null
+                }
+                if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live') return null
+                const liveAfterFetch = findJobChat(record.chatId, recordOwner)
+                if (liveAfterFetch) {
+                    options?.onDeferred?.()
+                    return null
+                }
+                if (unlistedBody) {
+                    if (!Array.isArray(unlistedBody.message)) {
+                        options?.onDeferred?.()
+                        return null
+                    }
+                    if (classifyChatForPendingSend(unlistedBody.message, record) === 'resumable') {
+                        options?.onDeferred?.()
+                        return null
+                    }
+                }
+            }
+            clearPendingSendForRecord(record)
+            return null
+        }
+        localOutcome = classifyChatForPendingSend(loc.chat.message ?? [], record)
+        if (localOutcome === 'concluded') {
+            const liveLoc = findJobChat(record.chatId, recordOwner)
+            if (!liveLoc || liveLoc.chat !== loc.chat || isLocatedChatLocallyDirty(liveLoc)) {
+                options?.onDeferred?.()
+                return null
+            }
+            clearPendingSendForRecord(record)
+            return null
+        }
+        if (localOutcome === 'mismatch') {
+            if (isLocatedChatLocallyDirty(loc)) {
+                options?.onDeferred?.()
+                return null
+            }
+            if (!hydratedFresh && typeof fetchChatFromServer === 'function') {
+                const chatIdx = loc.char.chats.indexOf(loc.chat)
+                const preFetchChat = loc.chat
+                const preFetchDigest = computeClientChatBodyDigest(preFetchChat)
+                const preFetchMeta = captureChatStubMetadata(preFetchChat)
+                let freshChat: Chat | null
+                try {
+                    freshChat = chatIdx >= 0 ? await fetchChatFromServer(loc.char.chaId, chatIdx, loc.chat.id) : null
+                } catch {
+                    options?.onDeferred?.()
+                    return null
+                }
+                if (get(generationStates).get(chatGenKey(record.chatId))?.kind === 'live' ||
+                    shouldDeferForEditor(recordOwner, record.chatId)) return null
+                const liveLoc = findJobChat(record.chatId, recordOwner)
+                const liveIdx = liveLoc ? liveLoc.char.chats.indexOf(liveLoc.chat) : -1
+                if (
+                    !liveLoc
+                    || liveIdx === -1
+                    || liveLoc.chat !== preFetchChat
+                    || isLocatedChatLocallyDirty(liveLoc)
+                    || computeClientChatBodyDigest(liveLoc.chat) !== preFetchDigest
+                ) {
+                    options?.onDeferred?.()
+                    return null
+                }
+                if (!freshChat) {
+                    if (!chatStubMetadataEqual(preFetchMeta, liveLoc.chat)) {
+                        options?.onDeferred?.()
+                        return null
+                    }
+                    clearPendingSendForRecord(record)
+                    return null
+                }
+                if (!Array.isArray(freshChat.message)) {
+                    options?.onDeferred?.()
+                    return null
+                }
+                const freshMsgs = freshChat.message
+                const freshOutcome = classifyChatForPendingSend(freshMsgs, record)
+                if (freshOutcome !== 'resumable') {
+                    if (!chatStubMetadataEqual(preFetchMeta, liveLoc.chat)) {
+                        options?.onDeferred?.()
+                        return null
+                    }
+                    clearPendingSendForRecord(record)
+                    return null
+                }
+                freshChat.isStreaming = false
+                freshChat.activeStreamingDisplayOptimizationMode = undefined
+                preserveChatStubMetadata(preFetchMeta, liveLoc.chat, freshChat)
+                recordSyncedChatBody(liveLoc.char.chaId, freshChat.id || record.chatId, freshChat)
+                liveLoc.char.chats[liveIdx] = freshChat
+                loc = { char: liveLoc.char, chat: freshChat }
+                bumpReload(loc)
+            } else {
+                const liveLoc = findJobChat(record.chatId, recordOwner)
+                if (!liveLoc || liveLoc.chat !== loc.chat || isLocatedChatLocallyDirty(liveLoc)) {
+                    options?.onDeferred?.()
+                    return null
+                }
+                clearPendingSendForRecord(record)
+                return null
+            }
+        }
+    }
+
+    if (shouldDeferForEditor(recordOwner, record.chatId)) return null
+    const alreadyFlagged = hasResumable(get(resumableSends), record.chatId, recordOwner)
+    markResumable(record.chatId, record.generationId ?? '', recordOwner, record.userMessageId, record.createdAt)
     if (alreadyFlagged) return null
     return (loc.char as { name?: string }).name || loc.chat.name || record.chatId
 }
 
-// A record deferred by the min-age gate gets exactly one scheduled re-check
-// when it comes of age — without this, a desktop tab that stays visible would
-// never re-run discovery and the resume would be missed for the session.
-//
-// Deliberately a SEPARATE timer from the failure-retry backoff below: sharing
-// one slot would let a retry schedule erase the pending-send "comes of age"
-// guarantee (or vice versa). Both timers just re-run discovery, so an extra
-// firing is harmless; a lost one is not.
 let deferredDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
 function scheduleDeferredDiscovery(delayMs: number): void {
     if (deferredDiscoveryTimer !== null) clearTimeout(deferredDiscoveryTimer)
     deferredDiscoveryTimer = setTimeout(() => {
         deferredDiscoveryTimer = null
-        void recoverModelJobs()
+        requestDiscoveryRerun()
     }, delayMs)
 }
 
 let retryDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
+let retryGeneration = 0
+let rerunDiscoveryRequested = false
+function requestDiscoveryRerun(): void {
+    if (recoveryInFlight) {
+        rerunDiscoveryRequested = true
+        return
+    }
+    void recoverModelJobs()
+}
 function scheduleDiscoveryRetry(delayMs: number): void {
     if (retryDiscoveryTimer !== null) clearTimeout(retryDiscoveryTimer)
     retryDiscoveryTimer = setTimeout(() => {
         retryDiscoveryTimer = null
-        void recoverModelJobs()
+        requestDiscoveryRerun()
     }, delayMs)
 }
 function clearDiscoveryRetry(): void {
@@ -760,14 +1489,36 @@ function clearDiscoveryRetry(): void {
     retryDiscoveryTimer = null
 }
 
-async function discoverPendingSends(jobChatIds: Set<string>): Promise<string[]> {
-    const records = await listPendingSends()
+async function discoverPendingSends(jobEvidence: readonly PendingSendJobEvidence[]): Promise<{ newNames: string[]; failed: boolean }> {
+    let listRes: { records: PendingSendRecord[]; authoritative: boolean }
+    try {
+        listRes = await listPendingSendsStrict()
+    } catch (err) {
+        console.warn('[ModelJobRecovery] pending-sends list failed', err)
+        return { newNames: [], failed: true }
+    }
+    if (!listRes.authoritative) return { newNames: [], failed: false }
+    const records = listRes.records
     const newNames: string[] = []
+    let failed = false
+    let refreshAttempted = false
+    let refreshResult = false
+    const refreshDbOnce = async (): Promise<boolean> => {
+        if (refreshAttempted) return refreshResult
+        refreshAttempted = true
+        if (!refreshDatabaseHook) return false
+        refreshResult = await refreshDatabaseHook().catch(() => false)
+        return refreshResult
+    }
     for (const record of records) {
         try {
-            const name = await evaluatePendingSend(record, jobChatIds)
+            const name = await evaluatePendingSend(record, jobEvidence, {
+                refreshDb: refreshDbOnce,
+                onDeferred: () => { failed = true },
+            })
             if (name !== null) newNames.push(name)
         } catch (err) {
+            failed = true
             console.warn('[ModelJobRecovery] pending-send evaluation failed', record?.chatId, err)
         }
     }
@@ -781,7 +1532,7 @@ async function discoverPendingSends(jobChatIds: Set<string>): Promise<string[]> 
     if (remaining.length > 0) {
         scheduleDeferredDiscovery(Math.min(...remaining) + 5_000)
     }
-    return newNames
+    return { newNames, failed }
 }
 
 let recoveryInFlight: Promise<void> | null = null
@@ -806,13 +1557,39 @@ let discoveryRetries = 0
 // (matching on generationId), and attachRunningJob is guarded per job id.
 export async function recoverModelJobs(): Promise<void> {
     if (recoveryInFlight) return recoveryInFlight
-    recoveryInFlight = runDiscovery().finally(() => { recoveryInFlight = null })
+    recoveryInFlight = runDiscovery().finally(() => {
+        recoveryInFlight = null
+        if (rerunDiscoveryRequested) {
+            rerunDiscoveryRequested = false
+            void recoverModelJobs()
+        }
+    })
     return recoveryInFlight
 }
 
 async function runDiscovery(): Promise<void> {
+    const retryGenAtStart = retryGeneration
     try {
-        const [unclaimedJobs, activeJobs] = await Promise.all([listJobs('unclaimed'), listJobs('active')])
+        const { rows, authoritative } = await fetchRecoveryJobRows()
+        const jobs = new Map<string, ModelJobRecord>()
+        for (const row of rows) {
+            if (row.kind === 'aux' || row.claimed || row.status === 'aborted') continue
+            if (row.status !== 'running' || !jobs.has(row.id)) jobs.set(row.id, row)
+        }
+        let activeJobs = [...jobs.values()].filter(job => job.status === 'running')
+        let unclaimedJobs = [...jobs.values()].filter(job => job.status !== 'running')
+        let jobFailures = false
+        const pendingDeletes = [...readPendingDeletedMap().values()]
+        if (pendingDeletes.length > 0) {
+            const { claimedIds, mismatchedIds, anyFailed, activeMatchedJobs } = await drainPendingDeletedEntries(pendingDeletes, [...activeJobs, ...unclaimedJobs], authoritative)
+            for (const job of activeMatchedJobs) watchPendingDeletedJob(job)
+            if (anyFailed || !authoritative) jobFailures = true
+            activeJobs = activeJobs.filter(job => !pendingDeletes.some(entry => matchesDeletedEntry(job, entry)))
+            unclaimedJobs = unclaimedJobs.filter(job =>
+                !claimedIds.has(job.id)
+                && (mismatchedIds.has(job.id) || !pendingDeletes.some(entry => matchesDeletedEntry(job, entry)))
+            )
+        }
         if (unclaimedJobs.length > 0 || activeJobs.length > 0) {
             diag(`discovery: unclaimed=${unclaimedJobs.length} active=${activeJobs.length}`)
         }
@@ -822,16 +1599,19 @@ async function runDiscovery(): Promise<void> {
         // the journal read dies (network came back mid-pass) must not strand
         // the job until the next return — the exact failure mode the retry
         // exists for. Genuinely broken jobs cannot loop: the budget is bounded.
-        let jobFailures = false
+        const settledJobIds = new Set<string>()
         for (const job of unclaimedJobs) {
             try {
-                await recoverTerminalJob(job)
+                const settled = await recoverTerminalQueued(job)
+                if (settled) settledJobIds.add(job.id)
+                else jobFailures = true
             } catch (err) {
                 jobFailures = true
                 console.warn('[ModelJobRecovery] recovery failed for job', job?.id, err)
             }
         }
         for (const job of activeJobs) {
+            if (findPendingDeletedChat(job.chatId, job.ownerCharId)) continue
             try {
                 attachRunningJob(job)
             } catch (err) {
@@ -841,21 +1621,42 @@ async function runDiscovery(): Promise<void> {
         }
         // Pending sends AFTER the job passes: their slot-ins/attachments feed
         // the concluded-checks in evaluatePendingSend.
-        const jobChatIds = new Set([...unclaimedJobs, ...activeJobs]
-            .map((job) => job?.chatId).filter((id): id is string => typeof id === 'string'))
-        const newNames = await discoverPendingSends(jobChatIds)
-        if (newNames.length > 0) {
-            // NEWLY flagged only — repeated discovery passes (every tab
-            // return) must not re-toast flags the user already saw. Not gated
-            // on showRequestStatus: this explains a generation that will start
-            // by itself, which is functional, not cosmetic. The flagged chat
-            // resumes when opened (DefaultChatScreen's effect).
-            safeStatus(() => notifyInfo(
-                language.pendingSendNotice.replace('{chars}', newNames.join(', '))))
+        const jobEvidence: PendingSendJobEvidence[] = [
+            ...unclaimedJobs.map((job) => ({
+                id: job.id,
+                chatId: job.chatId,
+                ownerCharId: job.ownerCharId,
+                generationId: job.generationId,
+                status: job.status,
+                settled: settledJobIds.has(job.id),
+            })),
+            ...activeJobs.map((job) => ({
+                id: job.id,
+                chatId: job.chatId,
+                ownerCharId: job.ownerCharId,
+                generationId: job.generationId,
+                status: job.status,
+                settled: false,
+            })),
+        ]
+        if (authoritative) {
+            const { newNames, failed: pendingFailed } = await discoverPendingSends(jobEvidence)
+            if (pendingFailed) jobFailures = true
+            if (newNames.length > 0) {
+                // NEWLY flagged only — repeated discovery passes (every tab
+                // return) must not re-toast flags the user already saw. Not gated
+                // on showRequestStatus: this explains a generation that will start
+                // by itself, which is functional, not cosmetic. The flagged chat
+                // resumes when opened (DefaultChatScreen's effect).
+                safeStatus(() => notifyInfo(
+                    language.pendingSendNotice.replace('{chars}', newNames.join(', '))))
+            }
+        } else {
+            jobFailures = true
         }
         if (jobFailures) {
             scheduleRetryIfBudgeted()
-        } else {
+        } else if (retryGeneration === retryGenAtStart) {
             discoveryRetries = 0
             clearDiscoveryRetry()
         }
@@ -867,6 +1668,7 @@ async function runDiscovery(): Promise<void> {
 
 function scheduleRetryIfBudgeted(): void {
     if (discoveryRetries >= DISCOVERY_RETRY_MAX) return
+    retryGeneration += 1
     scheduleDiscoveryRetry(DISCOVERY_RETRY_BASE_MS * 2 ** discoveryRetries)
     discoveryRetries += 1
 }

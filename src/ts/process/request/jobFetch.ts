@@ -1,5 +1,6 @@
 import { forageStorage } from 'src/ts/globalApi.svelte'
 import { language } from 'src/lang'
+import { MODEL_JOB_ID_HEADER } from '../../preset/adapter/sse'
 
 // Server-side model-preset requests — job-based fetchImpl (Stage 3 of
 // .agent/notes/model-preset-server-side-requests.md).
@@ -42,10 +43,37 @@ export class ModelJobConnectionLostError extends Error {
     }
 }
 
+export class ModelJobIncompleteJournalError extends Error {
+    constructor() {
+        super('The completed model reply could not be read in full.')
+        this.name = 'ModelJobIncompleteJournalError'
+    }
+}
+
+export function matchesJournalLength(expected: unknown, received: number): boolean {
+    return typeof expected !== 'number' || !Number.isSafeInteger(expected) || expected < 0 || expected === received
+}
+
+/** True when err (or any wrapped cause) is a non-retryable server-job error. */
+export function isNoRetryJobError(err: unknown): boolean {
+    const seen = new Set<unknown>()
+    let cur: unknown = err
+    while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        if (cur instanceof ModelJobBusyError || cur instanceof ModelJobConnectionLostError || cur instanceof ModelJobIncompleteJournalError) {
+            return true
+        }
+        cur = typeof cur === 'object' && 'cause' in cur ? (cur as { cause?: unknown }).cause : null
+    }
+    return false
+}
+
 export interface JobFetchOptions {
     /** Job key: the real chat.id for main generations (server enforces one
      *  running main job per chat on it). Aux side requests pass their unique
      *  per-request genId here instead — the guard never applies to them. */
+    ownerCharId?: string
+    deferClaim?: (claim: () => Promise<void>) => void
     realChatId: string
     /** Per-request generationId (idempotency key for Stage 4 slot-in). */
     generationId: string
@@ -68,9 +96,9 @@ export interface JobFetchOptions {
     /** Base delay of the stream-reattach backoff (default 1000ms). Injectable
      *  so tests do not sleep for real. */
     reconnectBaseDelayMs?: number
-    /** Used when job creation fails for infra reasons (network error / 404 /
-     *  5xx — older or misbehaving server): the request transparently falls
-     *  back to the direct proxied path. NOT used after the job exists. */
+    /** Commit the chat state that journal recovery needs before creating the job. */
+    saveChatBeforeStart?: () => Promise<boolean>
+    /** Used only if the server confirms it does not support job creation (404 or 405). */
     fallbackFetch: typeof fetch
 }
 
@@ -87,85 +115,245 @@ export async function authHeader(): Promise<Record<string, string>> {
     return { 'risu-auth': await forageStorage.createAuth() }
 }
 
+export async function cancelModelJob(id: string): Promise<Response> {
+    const path = '/api/model-jobs/' + encodeURIComponent(id)
+    return fetch(path + '/cancel', { method: 'POST', headers: await authHeader() })
+}
+
 export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
     return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = typeof input === 'string' ? input : input.toString()
         const signal = init?.signal ?? undefined
-
-        // 1. Create the job. Infra failures fall back to the direct path;
-        //    409 (chat already generating) must surface, never fall back.
-        let created: Response
-        try {
-            created = await fetch('/api/model-jobs', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json', ...await authHeader() },
-                body: JSON.stringify({
-                    targetUrl: url,
-                    method: init?.method ?? 'POST',
-                    headers: (init?.headers as Record<string, string>) ?? {},
-                    body: typeof init?.body === 'string' ? init.body : undefined,
-                    chatId: opts.realChatId,
-                    generationId: opts.generationId,
-                    adapterKind: opts.adapterKind,
-                    model: opts.model,
-                    modelLabel: opts.modelLabel,
-                    inputTokens: opts.inputTokens,
-                    outputTokens: opts.outputTokens,
-                    maxContext: opts.maxContext,
-                    kind: opts.jobKind ?? 'main',
-                    streaming: opts.streaming,
-                    timeoutMs: opts.timeoutMs,
-                }),
-                signal,
-            })
-        } catch (err) {
-            if (signal?.aborted) throw err
-            console.warn('[ModelJob] job creation failed, falling back to direct request path', err)
-            return opts.fallbackFetch(input, init)
+        const abortError = () => new DOMException('The operation was aborted.', 'AbortError')
+        if (signal?.aborted) throw abortError()
+        if (opts.saveChatBeforeStart) {
+            const saved = await opts.saveChatBeforeStart()
+            if (signal?.aborted) throw abortError()
+            if (!saved) return new Response(language.errors.persistFailureTitle, { status: 503 })
         }
+
+        const matchOwnJob = (job?: { id?: string, chatId?: string, generationId?: string }) =>
+            Boolean(job?.id && job.generationId === opts.generationId && (!job.chatId || job.chatId === opts.realChatId))
+
+        function cancelUnidentifiedJob() {
+            if (!opts.generationId) return
+            void (async () => {
+                const headers = await authHeader()
+                const cancelled = await fetch('/api/model-jobs/cancel', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...headers },
+                    body: JSON.stringify({
+                        generationId: opts.generationId,
+                        chatId: opts.realChatId,
+                        ownerCharId: opts.ownerCharId,
+                    }),
+                })
+                if (cancelled.status !== 404 && cancelled.status !== 405) return
+
+                const byGen = await fetch(
+                    `/api/model-jobs?generationId=${encodeURIComponent(opts.generationId)}&chatId=${encodeURIComponent(opts.realChatId)}`,
+                    { headers },
+                )
+                if (byGen.ok) {
+                    const { jobs } = await byGen.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
+                    const own = jobs?.find(matchOwnJob)
+                    if (own) await cancelModelJob(own.id)
+                    return
+                }
+                if (byGen.status === 400 && (opts.jobKind ?? 'main') !== 'aux') {
+                    const listed = await fetch('/api/model-jobs?active=1', { headers })
+                    if (!listed.ok) return
+                    const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
+                    const own = jobs?.find(matchOwnJob)
+                    if (own) await cancelModelJob(own.id)
+                }
+            })().catch(() => {})
+        }
+
+        type ReconcileResult =
+            | { state: 'found', jobId: string }
+            | { state: 'not_found' }
+            | { state: 'unavailable' }
+
+        async function reconcileOwnJob(): Promise<ReconcileResult> {
+            if (!opts.generationId) return { state: 'unavailable' }
+            try {
+                const headers = await authHeader()
+                const byGen = await fetch(
+                    `/api/model-jobs?generationId=${encodeURIComponent(opts.generationId)}&chatId=${encodeURIComponent(opts.realChatId)}`,
+                    { headers },
+                )
+                if (byGen.status === 404 || byGen.status === 405) return { state: 'unavailable' }
+                if (byGen.ok) {
+                    const data = await byGen.json().catch(() => null) as { jobs?: { id?: string, chatId?: string, generationId?: string }[] } | null
+                    if (!data) return { state: 'unavailable' }
+                    const own = data.jobs?.find(matchOwnJob)
+                    return own?.id ? { state: 'found', jobId: own.id } : { state: 'not_found' }
+                }
+                if (byGen.status === 400 && (opts.jobKind ?? 'main') !== 'aux') {
+                    const snap = await fetch('/api/model-jobs?snapshot=1', { headers })
+                    if (snap.ok) {
+                        const data = await snap.json().catch(() => null) as {
+                            active?: { id?: string, chatId?: string, generationId?: string }[]
+                            unclaimed?: { id?: string, chatId?: string, generationId?: string }[]
+                        } | null
+                        if (!data) return { state: 'unavailable' }
+                        const own = data.active?.find(matchOwnJob) ?? data.unclaimed?.find(matchOwnJob)
+                        return own?.id ? { state: 'found', jobId: own.id } : { state: 'not_found' }
+                    }
+                    if (snap.status === 400) {
+                        const [actRes, uncRes] = await Promise.all([
+                            fetch('/api/model-jobs?active=1', { headers }),
+                            fetch('/api/model-jobs?unclaimed=1', { headers }),
+                        ])
+                        if (!actRes.ok || !uncRes.ok) return { state: 'unavailable' }
+                        const actData = await actRes.json().catch(() => null) as { jobs?: { id?: string, chatId?: string, generationId?: string }[] } | null
+                        const uncData = await uncRes.json().catch(() => null) as { jobs?: { id?: string, chatId?: string, generationId?: string }[] } | null
+                        if (!actData || !uncData) return { state: 'unavailable' }
+                        const own = actData.jobs?.find(matchOwnJob) ?? uncData.jobs?.find(matchOwnJob)
+                        return own?.id ? { state: 'found', jobId: own.id } : { state: 'not_found' }
+                    }
+                }
+                return { state: 'unavailable' }
+            } catch {
+                return { state: 'unavailable' }
+            }
+        }
+
+        // 1. Create the job WITHOUT wiring browser abort onto the POST fetch so
+        //    we keep the returned { jobId } alive to cancel it even if Stop
+        //    lands in-flight; reserve fallbackFetch for known 404/405.
+        type CreateOutcome =
+            | { kind: 'ok', jobId: string }
+            | { kind: 'conflict', busy: { jobId?: string, generationId?: string } }
+            | { kind: 'unsupported' }
+            | { kind: 'http_error', status: number }
+            | { kind: 'network_error' }
+
+        const createOutcomePromise: Promise<CreateOutcome> = (async () => {
+            let created: Response
+            try {
+                created = await fetch('/api/model-jobs', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...await authHeader() },
+                    body: JSON.stringify({
+                        targetUrl: url,
+                        method: init?.method ?? 'POST',
+                        headers: (init?.headers as Record<string, string>) ?? {},
+                        body: typeof init?.body === 'string' ? init.body : undefined,
+                        chatId: opts.realChatId,
+                        ownerCharId: opts.ownerCharId,
+                        generationId: opts.generationId,
+                        adapterKind: opts.adapterKind,
+                        model: opts.model,
+                        modelLabel: opts.modelLabel,
+                        inputTokens: opts.inputTokens,
+                        outputTokens: opts.outputTokens,
+                        maxContext: opts.maxContext,
+                        kind: opts.jobKind ?? 'main',
+                        streaming: opts.streaming,
+                        timeoutMs: opts.timeoutMs,
+                    }),
+                })
+            } catch {
+                return { kind: 'network_error' }
+            }
+            if (created.status === 404 || created.status === 405) {
+                return { kind: 'unsupported' }
+            }
+            if (created.status === 409) {
+                let busy: { jobId?: string, generationId?: string } = {}
+                try { busy = await created.json() } catch { /* body optional */ }
+                return { kind: 'conflict', busy }
+            }
+            if (!created.ok) {
+                return { kind: 'http_error', status: created.status }
+            }
+            try {
+                const payload = await created.json() as { jobId?: string }
+                return payload?.jobId ? { kind: 'ok', jobId: payload.jobId } : { kind: 'network_error' }
+            } catch {
+                return { kind: 'network_error' }
+            }
+        })()
+
+        const outcome = await new Promise<CreateOutcome>((resolve, reject) => {
+            let settled = false
+            const onAbort = () => {
+                if (settled) return
+                settled = true
+                cancelUnidentifiedJob()
+                void createOutcomePromise.then((delayed) => {
+                    if (delayed.kind === 'ok') return cancelModelJob(delayed.jobId)
+                    if (delayed.kind === 'conflict' && delayed.busy.jobId && delayed.busy.generationId === opts.generationId) {
+                        return cancelModelJob(delayed.busy.jobId)
+                    }
+                    if (delayed.kind === 'network_error' || delayed.kind === 'http_error') {
+                        cancelUnidentifiedJob()
+                    }
+                    return undefined
+                }).catch(() => {})
+                reject(abortError())
+            }
+            if (signal?.aborted) { onAbort(); return }
+            signal?.addEventListener('abort', onAbort, { once: true })
+            void createOutcomePromise.then((res) => {
+                signal?.removeEventListener('abort', onAbort)
+                if (settled) return
+                settled = true
+                resolve(res)
+            })
+        })
+
         let jobId: string
-        if (created.status === 409) {
-            // The chat already has a running job. If it is THIS generation's
-            // own job (the previous attempt lost its stream before the
-            // upstream answered — a gateway 504 in front of a slow-first-byte
-            // model, or a killed tab — and the send pipeline retried), attach
-            // to it instead of failing: the journal replays from byte 0, so
-            // the retry resumes the generation in place. A job of another
-            // generation is a genuine conflict and must surface (issue #87).
-            let busy: { jobId?: string, generationId?: string } = {}
-            try { busy = await created.json() } catch { /* body optional */ }
-            if (!busy.jobId || busy.generationId !== opts.generationId) {
+        if (outcome.kind === 'unsupported') {
+            return opts.fallbackFetch(input, init)
+        } else if (outcome.kind === 'conflict') {
+            if (!outcome.busy.jobId || outcome.busy.generationId !== opts.generationId) {
                 throw new ModelJobBusyError()
             }
-            console.warn('[ModelJob] chat busy with this generation\'s own job, reattaching', busy.jobId)
-            jobId = busy.jobId
-        } else if (!created.ok) {
-            console.warn('[ModelJob] job creation rejected (', created.status, '), falling back to direct request path')
-            return opts.fallbackFetch(input, init)
-        } else {
-            try {
-                jobId = (await created.json()).jobId
-            } catch (err) {
-                // Aborted while the create response was read: the job runs,
-                // but its id never arrived. Find it by this generation's id.
-                if (signal?.aborted && opts.generationId) {
-                    void (async () => {
-                        const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
-                        const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
-                        const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
-                        if (own) await fetch(`/api/model-jobs/${own.id}`, { method: 'DELETE', headers: await authHeader() })
-                    })().catch(() => {})
+            console.warn('[ModelJob] chat busy with this generation\'s own job, reattaching', outcome.busy.jobId)
+            jobId = outcome.busy.jobId
+        } else if (outcome.kind === 'network_error' || outcome.kind === 'http_error') {
+            const recPromise = reconcileOwnJob()
+            const rec = await new Promise<ReconcileResult>((resolve, reject) => {
+                let settled = false
+                const onRecAbort = () => {
+                    if (settled) return
+                    settled = true
+                    cancelUnidentifiedJob()
+                    void recPromise.then((late) => {
+                        if (late.state === 'found') return cancelModelJob(late.jobId)
+                        return undefined
+                    }).catch(() => {})
+                    reject(abortError())
                 }
-                throw err
+                if (signal?.aborted) { onRecAbort(); return }
+                signal?.addEventListener('abort', onRecAbort, { once: true })
+                void recPromise.then((res) => {
+                    signal?.removeEventListener('abort', onRecAbort)
+                    if (settled) return
+                    settled = true
+                    resolve(res)
+                })
+            })
+            if (rec.state === 'found') {
+                jobId = rec.jobId
+            } else if (rec.state === 'unavailable' || outcome.kind === 'network_error' || outcome.status === 408 || outcome.status >= 502) {
+                throw new ModelJobConnectionLostError()
+            } else {
+                throw new TypeError(`model job creation failed (${outcome.status})`)
             }
+        } else {
+            jobId = outcome.jobId
         }
 
-        // Abort propagation: aborting the request DELETEs the job (server
+        // Abort propagation: cancelling the job stops the upstream request (server
         // aborts the upstream) and cancels the local stream fetch (same
         // signal). Fire-and-forget — abort must never hang on cleanup.
         const abortJob = () => {
             void (async () => {
-                await fetch(`/api/model-jobs/${jobId}`, { method: 'DELETE', headers: await authHeader() })
+                await cancelModelJob(jobId)
             })().catch(() => {})
         }
         signal?.addEventListener('abort', abortJob, { once: true })
@@ -193,7 +381,6 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         // ModelJobConnectionLostError the mid-stream path uses (recovery picks
         // the job up at the next return), never the raw TypeError.
         const baseDelay = opts.reconnectBaseDelayMs ?? 1000
-        const abortError = () => new DOMException('The operation was aborted.', 'AbortError')
         const sleepAbortable = (ms: number) => new Promise<void>((resolve, reject) => {
             const cleanup = () => {
                 clearTimeout(timer)
@@ -215,7 +402,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 // Gateway-shaped statuses only (502/503/504, Cloudflare 52x,
                 // 408): a headerless 4xx/500 can also be the server's own
                 // auth/handler error and must stay definitive.
-                if (!res.headers.has('x-model-job-id') && (res.status === 408 || res.status >= 502)) {
+                if (!res.headers.has(MODEL_JOB_ID_HEADER) && (res.status === 408 || res.status >= 502)) {
                     console.warn('[ModelJob] stream attach answered by an intermediary (', res.status, '), retrying')
                     continue
                 }
@@ -286,10 +473,9 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             return false
         }
 
-        const claim = () => {
-            void (async () => {
-                await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
-            })().catch(() => {})
+        const claim = async () => {
+            const response = await fetch('/api/model-jobs/' + jobId + '/claim', { method: 'POST', headers: await authHeader() })
+            if (!response.ok) throw new Error(`Model job claim failed (HTTP ${response.status})`)
         }
 
         const wrapped = new ReadableStream<Uint8Array>({
@@ -329,7 +515,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         detach()
                         throw abortError()
                     }
-                    let job: { status?: string, error?: string } | null = null
+                    let job: { status?: string, error?: string, bytes?: unknown } | null = null
                     try {
                         const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
                         if (res.ok) job = await res.json()
@@ -338,12 +524,21 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         // reattach path below covers it.
                     }
                     if (job?.status === 'done') {
+                        if (!matchesJournalLength(job.bytes, bytesDelivered)) {
+                            // A replay can fill missing bytes, but cannot retract bytes already delivered.
+                            if (typeof job.bytes === 'number' && bytesDelivered < job.bytes && await tryReattach()) continue
+                            detach()
+                            if (signal?.aborted) throw abortError()
+                            controller.error(new ModelJobIncompleteJournalError())
+                            return
+                        }
                         detach()
                         controller.close()
                         // Claim fire-and-forget: marks the job as collected so
                         // Stage 4's discovery skips it. The tiny crash window
                         // before the claim lands is covered by genId idempotency.
-                        claim()
+                        if (opts.deferClaim) opts.deferClaim(claim)
+                        else void claim().catch(() => {})
                         return
                     }
                     if (job?.status === 'failed' || job?.status === 'aborted') {
@@ -353,7 +548,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                             // next boot's discovery doesn't insert a duplicate
                             // error into the chat. ('aborted' is excluded from
                             // the unclaimed list; nothing to do.)
-                            claim()
+                            void claim().catch(() => {})
                         }
                         controller.error(new Error(job.error ?? `model job ${job.status}`))
                         return
@@ -374,7 +569,10 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         })
         return new Response(wrapped, {
             status: Number(upstreamStatus),
-            headers: { 'content-type': streamRes.headers.get('content-type') ?? 'application/octet-stream' },
+            headers: {
+                'content-type': streamRes.headers.get('content-type') ?? 'application/octet-stream',
+                [MODEL_JOB_ID_HEADER]: jobId,
+            },
         })
     }) as typeof fetch
 }

@@ -15,9 +15,11 @@ export type MCPToolWithURL = MCPTool & {
 
 export const MCPs:Record<string,MCPClient|MCPClientLike> = {};
 
-export async function initializeMCPs(additionalMCPs?:string[]) {
+type RequestTarget = Parameters<typeof getModuleMcps>[0]
+
+export async function initializeMCPs(additionalMCPs?:string[], target?: RequestTarget) {
     const db = getDatabase()
-    const mcpUrls = getModuleMcps()
+    const mcpUrls = getModuleMcps(target)
     if(additionalMCPs && additionalMCPs.length > 0) {
         for(const mcp of additionalMCPs) {
             if(!mcpUrls.includes(mcp)) {
@@ -126,18 +128,13 @@ export async function initializeMCPs(additionalMCPs?:string[]) {
         }
     }
 
-    for(const key of Object.keys(MCPs)) {
-        if(!mcpUrls.includes(key)) {
-            MCPs[key].destroy()
-            delete MCPs[key];
-        }
-    }
+    return mcpUrls.filter(key => MCPs[key])
 }
 
-export async function getMCPTools(additionalMCPs?:string[]) {
-    await initializeMCPs(additionalMCPs);
+export async function getMCPTools(additionalMCPs?:string[], target?: RequestTarget) {
+    const keys = await initializeMCPs(additionalMCPs, target);
     const tools:MCPToolWithURL[] = [];
-    for(const key of Object.keys(MCPs)) {
+    for(const key of keys) {
         const t = (await MCPs[key].getToolList()).map(tool => {
             return {
                 ...tool,
@@ -151,20 +148,24 @@ export async function getMCPTools(additionalMCPs?:string[]) {
 }
 
 export async function getMCPMeta(additionalMCPs?:string[]) {
-    await initializeMCPs(additionalMCPs);
+    const keys = await initializeMCPs(additionalMCPs);
     const meta:Record<string, typeof MCPClient.prototype.serverInfo> = {};
-    for(const key of Object.keys(MCPs)) {
+    for(const key of keys) {
         meta[key] = MCPs[key].serverInfo
     }
     return meta;
 }
 
-export async function callMCPTool(methodName:string, args:any):Promise<RPCToolCallContent[]> {
-    await initializeMCPs();
-    for(const key of Object.keys(MCPs)) {
+export async function callMCPTool(methodName:string, args:any, target?: RequestTarget):Promise<RPCToolCallContent[]> {
+    const keys = await initializeMCPs(undefined, target);
+    for(const key of keys) {
         const tools = await MCPs[key].getToolList();
         const tool = tools.find(t => t.name === methodName);
         if(tool) {
+            if (key === 'internal:risuai' && methodName === 'risu-get-chat-history' && target?.char) {
+                const { ChatHandler } = await import('./risuaccess/chats')
+                return new ChatHandler().getChatHistory(args?.id, args?.count, args?.offset, { chaId: target.char.chaId, chatId: target.chat?.id })
+            }
             return await MCPs[key].callTool(methodName, args);
         }
     }
@@ -175,13 +176,13 @@ export async function callMCPTool(methodName:string, args:any):Promise<RPCToolCa
 }
 
 //Currently just a wrapper for getMCPTools, but can be extended later for more than MCPs
-export async function getTools(){
-    return await getMCPTools();
+export async function getTools(target?: RequestTarget){
+    return await getMCPTools(undefined, target);
 }
 
 //Currently just a wrapper for callMCPTool, but can be extended later for more than MCPs
-export async function callTool(methodName:string, args:any) {
-    return await callMCPTool(methodName, args);
+export async function callTool(methodName:string, args:any, target?: RequestTarget) {
+    return await callMCPTool(methodName, args, target);
 }
 
 export async function importMCPModule(){

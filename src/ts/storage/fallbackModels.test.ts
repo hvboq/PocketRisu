@@ -30,6 +30,17 @@ const { DBState } = (await import('../stores.svelte')) as any
 
 const empty = { model: [], memory: [], emotion: [], translate: [], otherAx: [] }
 
+test('removes empty legacy module entries before publishing the database', () => {
+    const module = { id: 'legacy', name: 'Valid module', description: '' }
+    setDatabase({ modules: [null, module, undefined] } as any)
+    expect(DBState.db.modules).toEqual([module])
+    expect(DBState.db.modules[0]).toBe(module)
+
+    const modules = [module]
+    setDatabase({ modules } as any)
+    expect(DBState.db.modules).toBe(modules)
+})
+
 describe('fallback models', () => {
     test('a database with only some slots loads instead of throwing', () => {
         // Selecting a hand-made preset left this shape; boot then threw and

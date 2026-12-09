@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -21,6 +21,7 @@ let child: ChildProcessWithoutNullStreams
 let upstream: http.Server
 let upstreamBase: string
 let lastUpstreamHeaders: http.IncomingHttpHeaders = {}
+let stalledUpstreamClosed = false
 let stdout = ''
 let stderr = ''
 
@@ -69,6 +70,12 @@ beforeAll(async () => {
         if (req.url === '/no-content') {
             res.writeHead(204)
             res.end()
+            return
+        }
+        if (req.url === '/stalled-stream') {
+            res.once('close', () => { stalledUpstreamClosed = true })
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write('data: first\n\n')
             return
         }
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -259,6 +266,72 @@ describe('auth, proxy, and backup import validation', () => {
                 expect(badUrlRes.status).toBe(400)
             }
         }
+    })
+
+    it('DELETE closes the upstream socket of a stalled proxy stream after headers', async () => {
+        const authToken = await ensureToken()
+        const res = await fetch(`${base}/proxy-stream-jobs`, {
+            method: 'POST',
+            headers: { 'risu-auth': authToken, 'content-type': 'application/json' },
+            body: JSON.stringify({ url: `${upstreamBase}/stalled-stream`, timeoutMs: 12_000 }),
+        })
+        expect(res.status).toBe(200)
+        const { jobId } = await res.json() as { jobId: string }
+        const jobPath = `/proxy-stream-jobs/${encodeURIComponent(jobId)}`
+        const ws = new WebSocket(`${base.replace('http:', 'ws:')}${jobPath}/ws?risu-auth=${encodeURIComponent(authToken)}`)
+        try {
+            let upstreamStatus: number | undefined
+            ws.addEventListener('message', ({ data }) => {
+                const event = JSON.parse(data)
+                if (event.type === 'upstream_headers') upstreamStatus = event.status
+            })
+            await vi.waitFor(() => expect(upstreamStatus).toBe(200), { timeout: 2000 })
+            expect(stalledUpstreamClosed).toBe(false)
+
+            const cancelled = await fetch(`${base}${jobPath}`, { method: 'DELETE', headers: { 'risu-auth': authToken } })
+            expect(cancelled.status).toBe(200)
+            expect(await cancelled.json()).toEqual({ success: true })
+            await vi.waitFor(() => expect(stalledUpstreamClosed).toBe(true), { timeout: 2000 })
+        } finally {
+            ws.close()
+        }
+    })
+
+    it('rejects stale translation cache writes without changing the stored edit', async () => {
+        const authToken = await ensureToken()
+        const key = Buffer.from('cache/llm-translate/conditional-write.json').toString('hex')
+        const headers = { 'risu-auth': authToken, 'file-path': key }
+        const read = () => fetch(`${base}/api/read`, { headers })
+        const write = (body: string, version?: string) => fetch(`${base}/api/write`, {
+            method: 'POST',
+            headers: {
+                ...headers,
+                'content-type': 'application/octet-stream',
+                ...(version ? { 'x-if-match': version } : {}),
+            },
+            body,
+        })
+
+        const empty = await read()
+        expect(empty.headers.get('x-kv-etag')).toBe('missing')
+        expect(await empty.text()).toBe('')
+        expect((await write('original', 'missing')).status).toBe(200)
+        const original = await read()
+        const version = original.headers.get('x-kv-etag')
+        expect(version).toMatch(/^[0-9a-f]{32}$/)
+        expect(original.headers.has('x-db-etag')).toBe(false)
+        expect(await original.text()).toBe('original')
+
+        expect((await write('manual edit')).status).toBe(200)
+        const stale = await write('late translation', version!)
+        expect(stale.status).toBe(409)
+        expect(await stale.json()).toMatchObject({ code: 'KV_ETAG_MISMATCH' })
+        const edited = await read()
+        expect(await edited.text()).toBe('manual edit')
+        const editedVersion = edited.headers.get('x-kv-etag')!
+        const concurrent = await Promise.all([write('first', editedVersion), write('second', editedVersion)])
+        expect(concurrent.map(response => response.status).sort()).toEqual([200, 409])
+        expect(await (await read()).text()).toBe(concurrent[0].ok ? 'first' : 'second')
     })
 
     it('rejects oversized nameLen early during /api/backup/import without buffering', async () => {

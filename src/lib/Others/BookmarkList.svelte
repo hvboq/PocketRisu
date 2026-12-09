@@ -7,16 +7,17 @@
     import { createSimpleCharacter, bookmarkListOpen, DBState, selectedCharID, ScrollToMessageStore } from "src/ts/stores.svelte";
     import { language } from "src/lang";
     import { alertInput } from "src/ts/alert";
+    import { resolveChatTarget } from "src/ts/process/sendTarget";
+    import { mutationBlocked } from "../UI/GUI/conversationActivity";
 
     const close = () => $bookmarkListOpen = false;
     let chara = $derived(DBState.db.characters[$selectedCharID]);
     const simpleChar = $derived(createSimpleCharacter(chara));
 
     const messageMap = $derived.by(() => {
-        if (!chara) return new Map();
-
-        const chat = chara.chats[chara.chatPage];
-        const allMessages = chat.message;
+        const chat = chara?.chats?.[chara.chatPage];
+        if (!chat) return new Map();
+        const allMessages = chat.message ?? [];
         const map = new Map();
         
         allMessages.forEach((m, index) => {
@@ -27,9 +28,8 @@
     });
 
     const bookmarkedMessages = $derived.by(() => {
-        if (!chara) return [];
-
-        const chat = chara.chats[chara.chatPage];
+        const chat = chara?.chats?.[chara.chatPage];
+        if (!chat) return [];
         const bookmarkIds = chat.bookmarks ?? [];
         const map = messageMap; 
 
@@ -90,20 +90,32 @@
         }
     }
 
-    async function editName(chatId: string) {
-        const chat = chara.chats[chara.chatPage];
-        const newName = await alertInput(language.bookmarkAskNameOrCancel, [], chat.bookmarkNames?.[chatId] || '');
-        if (newName && newName.trim() !== '') {
-            chat.bookmarkNames[chatId] = newName;
-        }
+    async function editName(msgChatId: string) {
+        const chaId = chara?.chaId;
+        const chat = chara?.chats?.[chara.chatPage];
+        if (!chaId || !chat?.id) return;
+        const target = { chaId, chatId: chat.id };
+        if (mutationBlocked(target)) return;
+        const newName = await alertInput(language.bookmarkAskNameOrCancel, [], chat.bookmarkNames?.[msgChatId] || '');
+        if (!newName || newName.trim() === '') return;
+        if (mutationBlocked(target)) return;
+        const liveChat = resolveChatTarget(target)?.chat;
+        if (!liveChat || liveChat._placeholder || !liveChat.bookmarks?.includes(msgChatId)) return;
+        liveChat.bookmarkNames ??= {};
+        liveChat.bookmarkNames[msgChatId] = newName;
     }
 
-    function removeBookmark(chatId: string) {
-        const chat = chara.chats[chara.chatPage];
-        const index = chat.bookmarks.indexOf(chatId);
+    function removeBookmark(msgChatId: string) {
+        const chaId = chara?.chaId;
+        const chat = chara?.chats?.[chara.chatPage];
+        if (!chaId || !chat?.id || !chat.bookmarks) return;
+        if (mutationBlocked({ chaId, chatId: chat.id })) return;
+        const index = chat.bookmarks.indexOf(msgChatId);
         if (index > -1) {
             chat.bookmarks.splice(index, 1);
-            delete chat.bookmarkNames[chatId];
+            if (chat.bookmarkNames) {
+                delete chat.bookmarkNames[msgChatId];
+            }
         }
     }
 
@@ -131,10 +143,12 @@
         <div class="flex items-center text-textcolor mb-4">
             <h2 class="text-xl font-bold">{language.bookmarks}</h2>
             <div class="ml-auto flex items-center gap-2">
-                <button 
-                    class="text-textcolor2 hover:text-primary" 
+                <button
+                    type="button"
+                    class="text-textcolor2 hover:text-primary"
                     onclick={toggleExpandAll}
                     title={expandAll ? language.collapseAll : language.expandAll}
+                    aria-label={expandAll ? language.collapseAll : language.expandAll}
                 >
                     {#if expandAll}
                         <BookLockIcon size={20} />
@@ -142,7 +156,7 @@
                         <BookOpenCheckIcon size={20} />
                     {/if}   
                 </button>
-                <button class="text-textcolor2 hover:text-primary" onclick={close}>
+                <button type="button" class="text-textcolor2 hover:text-primary" aria-label={language.close} onclick={close}>
                     <XIcon size={24}/>
                 </button>
             </div>
@@ -152,7 +166,7 @@
             <p class="text-textcolor2">{language.noBookmarks}</p>
         {:else}
             <div class="flex flex-col gap-2">
-                {#each bookmarkedMessages as msg (msg.chatId)}
+                {#each bookmarkedMessages as msg (JSON.stringify([chara.chaId, chara.chats[chara.chatPage].id, msg.chatId]))}
                     <div class="border border-darkborderc rounded-lg">
                         <div 
                             class="flex items-center p-3 cursor-pointer hover:bg-selected transition-colors"
@@ -163,13 +177,13 @@
                         >
                             <span class="grow text-left truncate">{chara.chats[chara.chatPage].bookmarkNames?.[msg.chatId] || msg.data.substring(0, 30) + '...'}</span>
                             <div class="shrink-0 flex items-center gap-2 ml-2">
-                                <button class="text-textcolor2 hover:text-primary" title={language.goToChat} onclick={(e) => { e.stopPropagation(); goToChat(msg.originalIndex); }}>
+                                <button type="button" class="text-textcolor2 hover:text-primary" title={language.goToChat} aria-label={language.goToChat} onclick={(e) => { e.stopPropagation(); goToChat(msg.originalIndex); }}>
                                     <ArrowRightIcon size={20} />
                                 </button>
-                                <button class="text-textcolor2 hover:text-primary" onclick={(e) => { e.stopPropagation(); editName(msg.chatId); }}>
+                                <button type="button" class="text-textcolor2 hover:text-primary" aria-label={language.edit} onclick={(e) => { e.stopPropagation(); editName(msg.chatId); }}>
                                     <PencilIcon size={16} />
                                 </button>
-                                <button class="text-textcolor2 hover:text-red-500" onclick={(e) => { e.stopPropagation(); removeBookmark(msg.chatId); }}>
+                                <button type="button" class="text-textcolor2 hover:text-red-500" aria-label={language.remove} onclick={(e) => { e.stopPropagation(); removeBookmark(msg.chatId); }}>
                                     <TrashIcon size={16} />
                                 </button>
                             </div>
@@ -178,6 +192,8 @@
                         {#if expandAll || expandedBookmarks.has(msg.chatId)}
                             <div class="p-1 border-t border-darkborderc">
                                     <Chat
+                                        room={{ chaId: chara.chaId, chatId: chara.chats[chara.chatPage].id }}
+                                        messageId={msg.chatId}
                                         idx={msg.originalIndex}
                                         message={msg.data}
                                         name={msg.role === 'user' ? getUserName() : (msg.speaker?.name ?? chara.name)}

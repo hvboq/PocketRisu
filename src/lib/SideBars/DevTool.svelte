@@ -1,10 +1,10 @@
 <script lang="ts">
-    import { selectedCharID } from "src/ts/stores.svelte";
+    import { alertStore, selectedCharID } from "src/ts/stores.svelte";
     import TextInput from "../UI/GUI/TextInput.svelte";
     import NumberInput from "../UI/GUI/NumberInput.svelte";
     import Button from "../UI/GUI/Button.svelte";
     import { previewChatGuardToast, previewPersistFailureToast } from "src/ts/globalApi.svelte";
-    import { alertMd, alertWait } from "src/ts/alert";
+    import { alertClear, alertError, alertMd, alertWait } from "src/ts/alert";
     import Accordion from "../UI/Accordion.svelte";
     import { getCharToken, getChatToken } from "src/ts/tokenizer";
     import { tokenizePreset } from "src/ts/process/prompt";
@@ -13,8 +13,10 @@
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
     import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import { selectSingleFile } from "src/ts/util";
-    import { endAllGenerations } from "src/ts/process/generationState";
-    import { doingChat, previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
+    import { beginPreparingSend, releasePreparingSend, chatGenKey, isCharacterGenerating } from "src/ts/process/generationState";
+    import { type OpenAIChat, sendChat } from "src/ts/process/index.svelte";
+    import { resolveChatTarget, saveSendTargetIfHidden } from 'src/ts/process/sendTarget'
+    import { v4 } from "uuid";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { applyChatTemplate, chatTemplates } from "src/ts/process/templates/chatTemplate";
     import OptionInput from "../UI/GUI/OptionInput.svelte";
@@ -27,14 +29,29 @@
     let instructCustom = $state('')
 
     const preview = async () => {
-        if($doingChat){
+        const targetChar = DBState.db.characters[$selectedCharID]
+        const targetChat = targetChar?.chats?.[targetChar.chatPage]
+        if(!targetChar || !targetChat){
             return false
         }
+        if(isCharacterGenerating(targetChar.chaId, targetChar.chats?.map((c) => chatGenKey(c?.id)))){
+            return false
+        }
+        targetChat.id ??= v4()
+        const targetChaId = targetChar.chaId
+        const targetChatId = targetChat.id
+        const previewOut: { body?: string, formated?: OpenAIChat[] } = {}
+        const join = previewJoin
         alertWait("Loading...")
-        await sendChat(-1, {
-            preview: previewJoin !== 'prompt',
-            previewPrompt: previewJoin === 'prompt'
-        })
+        try {
+            if (!await sendChat(-1, { preview: join !== 'prompt', previewPrompt: join === 'prompt', targetChaId, targetChatId, previewOut })) {
+                if ($alertStore.type === 'wait') alertClear()
+                return
+            }
+        } catch (error) {
+            alertError(error)
+            return
+        }
 
         let md = ''
         const styledRole = {
@@ -44,17 +61,17 @@
             "assistant": "✨ Assistant",
         }
 
-        if(previewJoin === 'prompt'){
+        if(join === 'prompt'){
+            if (!previewOut.body) { alertClear(); return }
             md += '### Prompt\n'
-            md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
+            md += '```json\n' + JSON.stringify(JSON.parse(previewOut.body), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
             alertMd(md)
             return
         }
 
-        let formated = safeStructuredClone(previewFormated)
+        let formated = previewOut.formated ?? []
 
-        if(previewJoin === 'yes'){
+        if(join === 'yes'){
             let newFormated = []
             let latestRole = ''
 
@@ -78,7 +95,6 @@
 
             md += '### Instruction\n'
             md += '```\n' + instructed.replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
             alertMd(md)
             return
         }
@@ -102,7 +118,6 @@
 
             md += '```\n' + formated[i].content.replaceAll('```', '\\`\\`\\`') + '\n```\n'
         }
-        endAllGenerations()
         alertMd(md)
     }
     
@@ -212,36 +227,32 @@
         </button>
     </div>
     <Button className="mt-2" onclick={async () => {
-        if($doingChat){
+        const db = (DBState.db)
+        let currentChar = db.characters[$selectedCharID]
+        let currentChat = currentChar?.chats?.[currentChar.chatPage]
+        if(!currentChar || !currentChat){
             return
         }
-        for(let i=0;i<autopilot.length;i++){
-            const db = (DBState.db)
-            let currentChar = db.characters[$selectedCharID]
-            let currentChat = currentChar.chats[currentChar.chatPage]
-            currentChat.message.push({
-                role: 'user',
-                data: autopilot[i]
-            })
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[$selectedCharID] = currentChar
-            if($doingChat){
-                return
-            }
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[$selectedCharID] = currentChar
-            endAllGenerations()
-            try {
-                await sendChat(i);
-            } catch (error) {
-                // A send that throws must not leave the generation guard held
-                endAllGenerations()
-                throw error
-            }
-            currentChar = db.characters[$selectedCharID]
-            currentChat = currentChar.chats[currentChar.chatPage]
+        if(isCharacterGenerating(currentChar.chaId, currentChar.chats?.map((c) => chatGenKey(c?.id)))){
+            return
         }
-        endAllGenerations()
+        currentChat.id ??= v4()
+        const targetChaId = currentChar.chaId
+        const targetChatId = currentChat.id
+        for (const [i, line] of [...autopilot].entries()) {
+            const target = { chaId: targetChaId, chatId: targetChatId }
+            const loc = resolveChatTarget(target)
+            if (!loc || loc.chat._placeholder) return
+            const token = beginPreparingSend(targetChaId, targetChatId, loc.char.chats.map(chat => chat.id))
+            if (!token) return
+            try {
+                loc.chat.message.push({ role: 'user', data: line, chatId: v4() })
+                saveSendTargetIfHidden(target)
+                if (!await sendChat(i, { targetChaId, targetChatId, preparingToken: token })) return
+            } finally {
+                releasePreparingSend(token)
+            }
+        }
     }}>Run</Button>
 </Accordion>
 

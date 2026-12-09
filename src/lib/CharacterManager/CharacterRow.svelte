@@ -1,4 +1,6 @@
 <script lang="ts">
+    import ConversationActivityBadge from '../UI/GUI/ConversationActivityBadge.svelte'
+    import { activityByCharacter } from 'src/ts/status/replyActivity'
     // One character row in the manager. The header line opens the character;
     // the ⋯ menu content comes from the parent (order-mode items differ).
     import type { Snippet } from "svelte";
@@ -58,6 +60,7 @@
     <div class="flex-1 min-w-0 flex flex-col">
         <div class="flex items-center gap-1.5 min-w-0">
             <span class="truncate text-sm font-medium">{entry.name}</span>
+            <ConversationActivityBadge running={$activityByCharacter.get(entry.chaId)?.running.length} unread={$activityByCharacter.get(entry.chaId)?.unread.length} />
             {#if entry.hidden}
                 <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2" title={language.hiddenFromSidebarHint}>
                     <EyeOffIcon size={10} />{language.hiddenBadge}

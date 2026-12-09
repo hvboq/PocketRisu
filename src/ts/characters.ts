@@ -1,19 +1,25 @@
+import { acquireCharacterMaintenance, releaseCharacterMaintenance, isCharacterInMaintenance, notifyDatabaseRebased } from './process/generationState'
+import { forgetCharacter } from './status/replyActivity'
+import { forgetCharacterConflicts } from './status/chatSyncConflict'
+import { forgetCharacterDrafts } from 'src/lib/ChatScreens/composerDraft.svelte'
+import { resolveChatTarget, type ChatTarget } from './process/sendTarget'
 import { get, writable } from "svelte/store";
 import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex, getCurrentChat, loadTogglesFromChat, normalizeChat, newChatModelDefaults } from "./storage/database.svelte";
-import { ensureChatHydrated } from "./storage/chatStorage";
-import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo } from "./alert";
-import { archiveCharacter } from "./characterArchive";
-import { claimLoadingOverlay, chatDeselected } from "./stores.svelte";
+import { ensureChatHydrated, fetchChatFromServer } from "./storage/chatStorage";
+import { preserveChatStubMetadata } from "./storage/chatBodyDigest";
+import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo, notifyError, notifyWarning } from "./alert";
+import { archiveCharacter, findArchivedStub } from "./characterArchive";
+import { claimLoadingOverlay, chatDeselected, alertStore as activeAlert } from "./stores.svelte";
 import { language } from "../lang";
 import { checkNullish, findCharacterbyId, findCharacterIndexbyId, getUserName, selectMultipleFile, selectSingleFile } from "./util";
 import { v4 as uuidv4, v4 } from 'uuid';
 import { getImageType } from "./media";
 import { MobileGUIStack, OpenRealmStore, selectedCharID } from "./stores.svelte";
-import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, getFileSrc, requiresFullEncoderReload } from "./globalApi.svelte";
+import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, flushSaves, getFileSrc, requestImmediateSave, requiresFullEncoderReload, trackCharacterForSave } from "./globalApi.svelte";
+import { isNodeServer } from "./platform";
 import { updateInlayScreen } from "./process/inlayScreen";
 import { parseMarkdownSafe } from "./parser/parser.svelte";
 import { translateHTML } from "./translator/translator";
-import { doingChat } from "./process/index.svelte";
 import { importCharacter } from "./characterCards";
 import { importCharacterPackage } from "./characterPackage";
 import { protonImportDialogOpen } from "./proton/protonImport";
@@ -163,30 +169,50 @@ export function rmCharEmotion(charId:number, emotionId:number) {
 }
 
 
-export async function exportChat(page:number){
+function escapeHtmlText(text: string): string {
+    return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+}
+
+export async function exportChat(page:number, explicitTarget?: Partial<ChatTarget>){
     try {
+        const startDb = getDatabase()
+        const startCharIdx = get(selectedCharID)
+        const startChar = startDb.characters[startCharIdx]
+        const startLoc = explicitTarget?.chaId && explicitTarget?.chatId
+            ? resolveChatTarget(explicitTarget, startDb)
+            : (startChar?.chats?.[page]
+                ? { char: startChar, chat: startChar.chats[page], charIdx: startCharIdx, chatIdx: page }
+                : null)
+        if (!startLoc) return
+        if (!startLoc.chat._placeholder) startLoc.chat.id ??= v4()
+        if (!startLoc.char.chaId || !startLoc.chat.id) return
+        const target: ChatTarget = {
+            chaId: startLoc.char.chaId,
+            chatId: startLoc.chat.id,
+        }
 
         const mode = await alertSelect(['Export as JSON', "Export as TXT", "Export as HTML File", "Export as HTML Embed"])
         const doTranslate = (mode === '2' || mode === '3') ? (await alertSelect([language.translateContent, language.doNotTranslate])) === '0' : false
         const anonymous = (mode === '2' || mode === '3') ? ((await alertSelect([language.includePersonaName, language.hidePersonaName])) === '1') : false
-        const selectedID = get(selectedCharID)
-        const db = getDatabase()
-        const char = db.characters[selectedID]
+        let loc = resolveChatTarget(target, getDatabase())
+        if (!loc) return
         // Ensure chat is hydrated before export
-        if(char.chats[page]?._placeholder){
-            await ensureChatHydrated(char.chats, page, char.chaId)
+        if(loc.chat._placeholder){
+            await ensureChatHydrated(loc.char.chats, loc.chatIdx, loc.char.chaId)
+            loc = resolveChatTarget(target, getDatabase())
         }
-        if(char.chats[page]?._placeholder){
+        if(!loc || loc.chat._placeholder){
             alertError('Failed to load chat data. Export aborted.')
             return
         }
-        const chat = char.chats[page]
+        const { char, chat } = loc
+        const greeting = char.alternateGreetings?.[chat.fmIndex ?? -1] ?? char.firstMessage
         const date = new Date().toJSON();
         const htmlChatParse = async (v:string) => {
             v = parseMarkdownSafe(v)
 
             if(doTranslate){
-                v = await translateHTML(v, false, '', -1)
+                v = await translateHTML(v, false, '', -1, false, { char, chat })
             }
 
             if(anonymous){
@@ -202,7 +228,7 @@ export async function exportChat(page:number){
         if(mode === '0'){
             let folders = []
             if(chat.folderId) {
-                folders = db.characters[selectedID].chatFolders?.filter(f => f.id === chat.folderId)
+                folders = char.chatFolders?.filter(f => f.id === chat.folderId)
             }
             const stringl = Buffer.from(JSON.stringify({
                 type: 'risuChat',
@@ -221,9 +247,9 @@ export async function exportChat(page:number){
             let i = 0
             for(const v of chat.message){
                 alertWait(`Translating... ${i++}/${chat.message.length}`)
-                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
+                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName(chat)
                 chatContentHTML += `<div class="chat">
-                    <h2>${name}</h2>
+                    <h2>${escapeHtmlText(name)}</h2>
                     <div>${await htmlChatParse(v.data)}</div>
                 </div>`
             }
@@ -232,7 +258,7 @@ export async function exportChat(page:number){
                 <!DOCTYPE html>
                 <html>
                     <head>
-                        <title>${char.name} Chat</title>
+                        <title>${escapeHtmlText(char.name)} Chat</title>
                         <style>
                             body{
                                 font-family: Arial, sans-serif;
@@ -269,15 +295,13 @@ export async function exportChat(page:number){
                     <body>
                         <div class="container">
                             <div class="chat">
-                                <h2>${char.name}</h2>
-                                <div>${await htmlChatParse(
-                                    chat.fmIndex === -1 ? char.firstMessage : char.alternateGreetings?.[chat.fmIndex ?? 0]
-                                )}</div>
+                                <h2>${escapeHtmlText(char.name)}</h2>
+                                <div>${await htmlChatParse(greeting)}</div>
                             </div>
                             ${chatContentHTML}
                         </div>
                         <div class="idat">${
-                            JSON.stringify(chat).replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                            escapeHtmlText(JSON.stringify(chat))
                         }</div>
                     </body>
             `
@@ -292,9 +316,9 @@ export async function exportChat(page:number){
             let i = 0
             for(const v of chat.message){
                 alertWait(`Translating... ${i++}/${chat.message.length}`)
-                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName()
+                const name = v.saying ? findCharacterbyId(v.saying).name : v.role === 'char' ? char.name : anonymous ? '×××' : getUserName(chat)
                 chatContentHTML += `<tr>
-                    <td>${name}</td>
+                    <td>${escapeHtmlText(name)}</td>
                     <td>${await htmlChatParse(v.data)}</td>
                 </tr>`
             }
@@ -306,8 +330,8 @@ export async function exportChat(page:number){
                         <th>Message</th>
                     </tr>
                     <tr>
-                        <td>${char.name}</td>
-                        <td>${await htmlChatParse(char.firstMessage)}</td>
+                        <td>${escapeHtmlText(char.name)}</td>
+                        <td>${await htmlChatParse(greeting)}</td>
                     </tr>
                     ${chatContentHTML}
                 </table>
@@ -333,11 +357,11 @@ export async function exportChat(page:number){
                     return `--${findCharacterbyId(v.saying).name}\n${v.data}`
                 }
                 else{
-                    return `--${v.role === 'char' ? char.name : getUserName()}\n${v.data}`
+                    return `--${v.role === 'char' ? char.name : getUserName(chat)}\n${v.data}`
                 }
             }).join('\n\n')
 
-            stringl = `--${char.name}\n${char.firstMessage}\n\n` + stringl
+            stringl = `--${char.name}\n${greeting}\n\n` + stringl
 
             await downloadFile(`${char.name}_${date}_chat`.replace(/[<>:"/\\|?*\.\,]/g, "") + '.txt', Buffer.from(stringl, 'utf-8'))
 
@@ -349,15 +373,40 @@ export async function exportChat(page:number){
 }
 
 export async function importChat(){
-    const dat =await selectSingleFile(['json','jsonl','txt','html'])
-    if(!dat){
-        return
-    }
     try {
-        const selectedID = get(selectedCharID)
-        let db = getDatabase()
+        const targetCharId = getDatabase().characters[get(selectedCharID)]?.chaId
+        if (!targetCharId) {
+            alertError('Character not found')
+            return
+        }
 
-        if(dat.name.endsWith('jsonl')){
+        const extensions = ['json', 'jsonl', 'html']
+        const dat = await selectSingleFile(extensions)
+        if (!dat) return
+
+        const extension = dat.name.split('.').pop()?.toLowerCase()
+        if (!extension || !extensions.includes(extension)) {
+            notifyError(`${language.unsupportedFileType} (.${extensions.join(', .')})`)
+            return
+        }
+
+        const target = getDatabase().characters.find(character => character.chaId === targetCharId)
+        if (!target) {
+            alertError('Character not found')
+            return
+        }
+
+        const isTargetVisible = () => getDatabase().characters[get(selectedCharID)]?.chaId === targetCharId
+        const finishImport = async () => {
+            trackCharacterForSave(targetCharId)
+            if (await flushSaves({ persistOnDisk: isNodeServer })) {
+                notifySuccess(language.successImport)
+            } else {
+                notifyWarning(language.chatImportSaveUnconfirmed)
+            }
+        }
+
+        if(extension === 'jsonl'){
             const lines = Buffer.from(dat.data).toString('utf-8').split('\n')
             let newChat:Chat = {
                 message: [],
@@ -369,20 +418,27 @@ export async function importChat(){
                 ...newChatModelDefaults()
             }
 
-            let isFirst = true
-            for(const line of lines){
-                
-                const presedLine = JSON.parse(line)
-                if(presedLine.name && presedLine.is_user, presedLine.mes){
-                    if(!isFirst){
-                        newChat.message.push({
-                            role: presedLine.is_user ? "user" : 'char',
-                            data: formatTavernChat(presedLine.mes, db.characters[selectedID].name)
-                        })
-                    }
+            const userName = getUserName(newChat)
+
+            for (const line of lines) {
+                const text = line.trim()
+                if (!text) continue
+
+                const row: { mes?: unknown, is_user?: unknown } | null = JSON.parse(text)
+                if (!row || typeof row !== 'object' || Array.isArray(row)) {
+                    alertError(language.errors.noData)
+                    return
+                }
+                if (row.mes == null || row.mes === '') continue
+                if (typeof row.mes !== 'string') {
+                    alertError(language.errors.noData)
+                    return
                 }
 
-                isFirst = false
+                newChat.message.push({
+                    role: row.is_user ? 'user' : 'char',
+                    data: formatTavernChat(row.mes, target.name, userName),
+                })
             }
 
             if(newChat.message.length === 0){
@@ -390,25 +446,26 @@ export async function importChat(){
                 return
             }
 
-            if(db.characters[selectedID].chatFolders
-                .filter(folder => folder.id === newChat.folderId).length === 0) {
+            if(!target.chatFolders?.some(folder => folder.id === newChat.folderId)) {
                 newChat.folderId = null
             }
 
-            db.characters[selectedID].chats.unshift(newChat)
-            changeChatTo(0)
-            notifySuccess(language.successImport)
+            target.chats.unshift(newChat)
+            if (isTargetVisible()) {
+                changeChatTo(0)
+            } else {
+                target.chatPage = 0
+            }
+            await finishImport()
         }
-        else if(dat.name.endsWith('json')){
+        else if(extension === 'json'){
             const json = JSON.parse(Buffer.from(dat.data).toString('utf-8'))
             if((json.type === 'risuAllChats' || json.type === 'risuChat') && json.ver === 2){
                 const folders = json.folders || []
                 const chats = Array.isArray(json.data) ? json.data : [json.data]
-                const selectedID = get(selectedCharID)
-                let db = getDatabase()
                 let folderIdMap = {}
                 folders.forEach(folder => {
-                    if(db.characters[selectedID].chatFolders?.some(f => f.id === folder.id)){
+                    if(target.chatFolders?.some(f => f.id === folder.id)){
                         const newId = uuidv4()
                         folderIdMap[folder.id] = newId
                         folder.id = newId
@@ -416,24 +473,24 @@ export async function importChat(){
                         folderIdMap[folder.id] = folder.id
                     }
                 })
-                if(db.characters[selectedID].chatFolders === undefined){
-                    db.characters[selectedID].chatFolders = []
+                if(target.chatFolders === undefined){
+                    target.chatFolders = []
                 }
-                db.characters[selectedID].chatFolders.push(...folders)
+                target.chatFolders.push(...folders)
                 chats.forEach(chat => {
                     if(chat.folderId && folderIdMap[chat.folderId]){
                         chat.folderId = folderIdMap[chat.folderId]
                     }
                     chat.id = v4()
                 })
-                db.characters[selectedID].chats.unshift(...chats.map(c => normalizeChat(c)))
-                notifySuccess(language.successImport)
+                target.chats.unshift(...chats.map(c => normalizeChat(c)))
+                await finishImport()
                 return
             }
             if(json.type === 'risuAllChats' && json.ver === 1){
                 const chats = json.data
                 if(Array.isArray(chats) && chats.length > 0){
-                    db.characters[selectedID].chats.unshift(...(chats.map((v) => {
+                    target.chats.unshift(...(chats.map((v) => {
                         // Always a fresh id, like the other chat imports: the
                         // export's ids still belong to the chats it came from,
                         // and a duplicate makes two chats share one body.
@@ -444,7 +501,7 @@ export async function importChat(){
                         v.fmIndex ??= -1
                         return normalizeChat(v)
                     })))
-                    notifySuccess(language.successImport)
+                    await finishImport()
                     return
                 } else {
                     alertError(language.errors.noData)
@@ -456,8 +513,8 @@ export async function importChat(){
                 if(!(checkNullish(das.message) || checkNullish(das.note) || checkNullish(das.name) || checkNullish(das.localLore))){
                     das.fmIndex ??= -1
                     das.id = v4()
-                    db.characters[selectedID].chats.unshift(normalizeChat(das))
-                    notifySuccess(language.successImport)
+                    target.chats.unshift(normalizeChat(das))
+                    await finishImport()
                     return
                 }
                 else{
@@ -470,19 +527,20 @@ export async function importChat(){
                 return
             }
         }
-        else if(dat.name.endsWith('html')){
+        else if(extension === 'html'){
             const doc = new DOMParser().parseFromString(Buffer.from(dat.data).toString('utf-8'), 'text/html')
-            const chat = doc.querySelector('.idat').textContent
-            const json = JSON.parse(chat)
-            if(json.message && json.note && json.name && json.localLore){
-                // Fresh id: the exported one still belongs to the original chat.
-                json.id = uuidv4()
-                db.characters[selectedID].chats.unshift(normalizeChat(json))
-                notifySuccess(language.successImport)
-            }
-            else{
+            const embedded = doc.querySelector('.idat')?.textContent
+            const chat: Chat | null = embedded ? JSON.parse(embedded) : null
+            if (!chat || !Array.isArray(chat.message) || !Array.isArray(chat.localLore)
+                || typeof chat.name !== 'string' || typeof chat.note !== 'string'
+                || chat.message.some(message => typeof message?.data !== 'string')) {
                 alertError(language.errors.noData)
+                return
             }
+            // Fresh id: the exported one still belongs to the original chat.
+            chat.id = v4()
+            target.chats.unshift(normalizeChat(chat))
+            await finishImport()
         }
     } catch (error) {
         alertError(error)
@@ -491,20 +549,27 @@ export async function importChat(){
 
 export async function exportAllChats() {
     try {
-        const selectedID = get(selectedCharID)
-        const db = getDatabase()
-        const char = db.characters[selectedID]
+        const char = getCharacterByIndex(get(selectedCharID), { snapshot: true })
+        if (!char) {
+            alertError('Character not found')
+            return
+        }
         const date = new Date().toISOString().replace(/[:.]/g, "-")
 
         for (let i = 0; i < char.chats.length; i++) {
-            if (char.chats[i]?._placeholder) {
-                alertWait(`Loading chat data... (${i + 1}/${char.chats.length})`)
-                await ensureChatHydrated(char.chats, i, char.chaId)
-            }
-            if (char.chats[i]?._placeholder) {
-                alertError(`Failed to load chat data for "${char.chats[i].name}". Export aborted to prevent data loss.`)
+            const stub = char.chats[i]
+            if (!stub?._placeholder) continue
+            alertWait(`Loading chat data... (${i + 1}/${char.chats.length})`)
+            const full = stub.id ? await fetchChatFromServer(char.chaId, i, stub.id) : null
+            if (!full || full._placeholder) {
+                alertError(`Failed to load chat data for "${stub.name}". Export aborted to prevent data loss.`)
                 return
             }
+
+            preserveChatStubMetadata(null, stub, full)
+            full.isStreaming = false
+            full.activeStreamingDisplayOptimizationMode = undefined
+            char.chats[i] = full
         }
 
         const allChats = char.chats
@@ -522,9 +587,11 @@ export async function exportAllChats() {
     }
 }
 
-function formatTavernChat(chat:string, charName:string){
-    const db = getDatabase()
-    return chat.replace(/<([Uu]ser)>|\{\{([Uu]ser)\}\}/g, getUserName()).replace(/((\{\{)|<)([Cc]har)(=.+)?((\}\})|>)/g, charName)
+function formatTavernChat(chat: string, charName: string, userName: string) {
+    return chat.replace(
+        /(<[Uu]ser>|\{\{[Uu]ser\}\})|<[Cc]har(?:=[^<>\r\n]+)?>|\{\{[Cc]har(?:=[^{}\r\n]+)?\}\}/g,
+        (_, userPlaceholder) => userPlaceholder ? userName : charName,
+    )
 }
 
 export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
@@ -705,7 +772,14 @@ export function createBlankChar():character{
 }
 
 
+let navigationToken = 0
+
+export function getChatNavigationToken() {
+    return navigationToken
+}
+
 export function deselectCharacter() {
+    navigationToken++
     try {
         localStorage.removeItem('risu-last-active-character')
     } catch {
@@ -716,6 +790,8 @@ export function deselectCharacter() {
 
 export async function removeChar(identifier:string|number,name:string, type:'normal'|'permanent'|'permanentForce' = 'normal', arg:{ skipConfirm?: boolean } = {}){
     const db = getDatabase()
+    const chaId = typeof identifier === 'number' ? db.characters[identifier]?.chaId : identifier
+    if (!chaId) return
     // skipConfirm: bulk callers (character manager) confirm once for the whole set.
     // Moving to the trash is reversible, so it asks once; permanent deletion asks twice.
     if(type !== 'permanentForce' && !arg.skipConfirm){
@@ -730,15 +806,9 @@ export async function removeChar(identifier:string|number,name:string, type:'nor
             }
         }
     }
-    let chars = db.characters
-    // Resolve identifier to actual index at the time of deletion to avoid
-    // race conditions when concurrent deletions shift the array.
-    const index = typeof identifier === 'string'
-        ? findCharacterIndexbyId(identifier)
-        : identifier
-    if (index === -1 || index >= chars.length) {
-        return
-    }
+    const chars = getDatabase().characters
+    const index = chars.findIndex(c => c?.chaId === chaId)
+    if (index < 0) return
     if(type === 'normal'){
         // Trash = deactivate + marker: the character leaves memory and the
         // database blob like any deactivation (src/ts/characterArchive.ts).
@@ -746,11 +816,28 @@ export async function removeChar(identifier:string|number,name:string, type:'nor
         await archiveCharacter(index, { skipConfirm: true, trash: true, silent: arg.skipConfirm })
         return
     }
-    chars.splice(index, 1)
-    checkCharOrder()
-    db.characters = chars
-    requiresFullEncoderReload.state = true
-    deselectCharacter()
+    if (!acquireCharacterMaintenance(chaId, chars[index].chats.map(c => c.id))) {
+        alertError('This character is busy.')
+        return
+    }
+    try {
+        const selected = chars[get(selectedCharID)]?.chaId
+        chars.splice(index, 1)
+        if (selected === chaId) deselectCharacter()
+        else if (selected) selectedCharID.set(chars.findIndex(c => c?.chaId === selected))
+        forgetCharacter(chaId)
+        forgetCharacterConflicts(chaId)
+        checkCharOrder()
+        requiresFullEncoderReload.state = true
+        notifyDatabaseRebased()
+        if (await flushSaves({ persistOnDisk: isNodeServer }) &&
+            !getDatabase().characters.some(c => c?.chaId === chaId) &&
+            !findArchivedStub(chaId)) {
+            forgetCharacterDrafts(chaId)
+        }
+    } finally {
+        releaseCharacterMaintenance(chaId)
+    }
 }
 
 export async function addCharacter(arg:{
@@ -792,58 +879,53 @@ export async function addCharacter(arg:{
     MobileGUIStack.set(1)
 }
 
-export function changeChar(index: number, arg:{
-    reseter?:()=>any,
-} = {}) {
-    const reseter = arg.reseter ?? (() => {})
-    if(get(doingChat)){
-      return
-    }
+type NavigationResult = 'shown' | 'missing' | 'loadFailed' | 'superseded' | 'blocked'
+
+export async function openChatTarget(target: ChatTarget): Promise<NavigationResult> {
+    if (get(activeAlert).type !== 'none') return 'blocked'
+    const loc = resolveChatTarget(target)
+    if (!loc) { navigationToken++; return 'missing' }
+    return changeChar(loc.charIdx, { chatId: target.chatId })
+}
+
+export async function changeChar(index: number, arg: { reseter?: () => any, chatId?: string } = {}): Promise<NavigationResult> {
+    const token = ++navigationToken
     const char = getDatabase().characters[index]
-    reseter();
-    chatDeselected.set(false)
-    characterFormatUpdate(index, {
-      updateInteraction: true,
-    });
-    selectedCharID.set(index);
-
-    // Remember only canonical, successfully selected characters.
-    // Android/Firefox may recreate the tab while PocketRisu is backgrounded.
-    try {
-        if (char?.chaId) {
-            localStorage.setItem('risu-last-active-character', char.chaId)
-        }
-    } catch { /* best effort only */ }
-
-    const chat = getCurrentChat()
-    if(chat){
-        if(chat._placeholder){
-            const db = getDatabase()
-            const char = db.characters[index]
-            const capturedIndex = index
-            const capturedChatId = chat.id
-            if(char){
-                let cancelled = false
-                const releaseOverlay = claimLoadingOverlay(language.loading ?? '', () => {
-                    cancelled = true
-                    chatDeselected.set(true)
-                    releaseOverlay()
-                })
-                void ensureChatHydrated(char.chats, char.chatPage, char.chaId).then((hydrated) => {
-                    if(cancelled) return
-                    const currentChar = getDatabase().characters[capturedIndex]
-                    const activeChatId = currentChar?.chats?.[currentChar.chatPage]?.id
-                    if(hydrated && get(selectedCharID) === capturedIndex && activeChatId === capturedChatId) {
-                        loadTogglesFromChat(hydrated)
-                    }
-                }).catch((e) => {
-                    console.error('[selectCharacter] hydration failed:', e)
-                }).finally(() => {
-                    if(!cancelled) releaseOverlay()
-                })
-            }
-        } else {
-            loadTogglesFromChat(chat)
-        }
+    if (!char) return 'missing'
+    if (isCharacterInMaintenance(char.chaId)) return 'blocked'
+    if (arg.chatId !== undefined) {
+        const page = char.chats.findIndex(c => c?.id === arg.chatId)
+        if (page < 0) return 'missing'
+        char.chatPage = page
     }
+    arg.reseter?.()
+    chatDeselected.set(false)
+    if (arg.chatId === undefined || get(selectedCharID) !== index) characterFormatUpdate(index, { updateInteraction: true })
+    selectedCharID.set(index)
+    try { localStorage.setItem('risu-last-active-character', char.chaId) } catch { /* best effort */ }
+    const chat = char.chats[char.chatPage]
+    if (!chat) return 'missing'
+    chat.id ??= uuidv4()
+    const target = { chaId: char.chaId, chatId: chat.id }
+    if (chat._placeholder) {
+        const release = claimLoadingOverlay(language.loading ?? '', () => {
+            if (token === navigationToken) {
+                navigationToken++
+                chatDeselected.set(true)
+            }
+            release()
+        })
+        try {
+            await ensureChatHydrated(char.chats, char.chatPage, char.chaId)
+        } catch (error) {
+            console.error('[selectCharacter] hydration failed:', error)
+        } finally { release() }
+    }
+    const live = resolveChatTarget(target)
+    if (token !== navigationToken) return 'superseded'
+    if (!live) return 'missing'
+    if (get(selectedCharID) !== live.charIdx || live.char.chatPage !== live.chatIdx) return 'superseded'
+    if (live.chat._placeholder) return 'loadFailed'
+    loadTogglesFromChat(live.chat)
+    return 'shown'
 }

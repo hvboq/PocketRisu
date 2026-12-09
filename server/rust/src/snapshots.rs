@@ -112,7 +112,7 @@ pub fn trim_snapshots_to_limits(
             ts,
         });
     }
-    entries.sort_by(|a, b| b.ts.cmp(&a.ts));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.ts));
 
     let mut running_bytes = 0usize;
     let mut to_delete = Vec::new();

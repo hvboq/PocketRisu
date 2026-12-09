@@ -28,7 +28,9 @@ use crate::chunk_store::now_ms;
 use crate::disk_space::check_disk_space;
 use crate::http_utils::read_body_bytes;
 use crate::http_utils::JSON_TEXT_LIMIT_BYTES;
-use crate::risu_save::{decode_risu_save_with_hooks, encode_risu_save_legacy, list_remote_blocks};
+use crate::risu_save::{
+    decode_risu_save, decode_risu_save_with_hooks, encode_risu_save_legacy, list_remote_blocks,
+};
 use crate::state::AppState;
 
 const DEFAULT_ACCOUNT_URL: &str = "https://sv.risuai.xyz";
@@ -385,7 +387,7 @@ impl RisuAccountManager {
 
     fn estimate_seconds(&self, requests: usize) -> u64 {
         let per_req_ms = self.request_gap_ms + 700;
-        ((requests as u64).saturating_mul(per_req_ms) + 999) / 1000
+        (requests as u64).saturating_mul(per_req_ms).div_ceil(1000)
     }
 
     fn count_staged_files(&self) -> usize {
@@ -842,11 +844,7 @@ impl RisuAccountManager {
     ) -> Result<PreparedDbPlan, AccountError> {
         let mut account_id = explicit_id.unwrap_or("").to_string();
         if account_id.is_empty() {
-            let mut noop_remote: Option<&mut fn(&str, u8) -> Option<Vec<u8>>> = None;
-            let mut noop_err = |_: &str, _: u8| {};
-            if let Ok(account_db) =
-                decode_risu_save_with_hooks(body, noop_remote.as_deref_mut(), Some(&mut noop_err))
-            {
+            if let Ok(account_db) = decode_risu_save(body) {
                 if let Some(id) = account_db
                     .get("account")
                     .and_then(|a| a.get("id"))
@@ -872,14 +870,7 @@ impl RisuAccountManager {
                 StatusCode::CONFLICT,
             )
         })?;
-        let mut noop_remote: Option<&mut fn(&str, u8) -> Option<Vec<u8>>> = None;
-        let mut noop_err: Option<&mut fn(&str, u8)> = None;
-        let db = decode_risu_save_with_hooks(
-            &staged_raw,
-            noop_remote.as_deref_mut(),
-            noop_err.as_deref_mut(),
-        )
-        .map_err(|_| {
+        let db = decode_risu_save(&staged_raw).map_err(|_| {
             AccountError::new(
                 "The downloaded account data cannot be read. Cancel the import and start again.",
                 "ACCOUNT_STAGED_UNREADABLE",
@@ -1718,7 +1709,7 @@ impl RisuAccountManager {
                 .and_then(|v| parse_retry_after_ms(&v))
             {
                 if ra_ms > MAX_RETRY_AFTER_MS {
-                    let mins = (ra_ms + 59_999) / 60_000;
+                    let mins = ra_ms.div_ceil(60_000);
                     return Err(AccountError::new(
                         format!("RisuAI asked to wait {mins} min before more requests"),
                         "ACCOUNT_RATE_LIMITED",
@@ -1804,8 +1795,8 @@ fn parse_retry_after_ms(raw: &str) -> Option<u64> {
             return Some((sec * 1000.0).trunc() as u64);
         }
     }
-    let norm = if s.ends_with(" GMT") {
-        format!("{} +0000", &s[..s.len() - 4])
+    let norm = if let Some(stamp) = s.strip_suffix(" GMT") {
+        format!("{stamp} +0000")
     } else {
         s.to_string()
     };

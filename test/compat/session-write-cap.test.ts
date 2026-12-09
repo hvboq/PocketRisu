@@ -131,15 +131,26 @@ describe('long writes and the session lock', () => {
       controller.close()
     })
 
-    await sleep(300)
-    const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
-    expect(claim.status).toBe(503)
-    expect(await lockState('home-3')).toBe('active')
-    expect((await write('home-3')).status).toBe(200)
+    let res: Response | undefined
+    try {
+      await sleep(300)
+      const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
+      expect(claim.status).toBe(503)
+      expect(await lockState('home-3')).toBe('active')
+      expect((await write('phone-next-3', true)).status).toBe(423)
+      const homeWrite = await write('home-3')
+      expect(homeWrite.status).toBe(409)
+      expect(await homeWrite.json()).toMatchObject({ error: 'Another import is already in progress' })
 
-    done = true
-    const res = await importing
-    expect(res.status).toBe(200)
-    await res.text()
+      done = true
+      res = await importing
+      expect(res.status).toBe(200)
+      await res.text()
+    } finally {
+      done = true
+      if (!res) {
+        await importing.then((r) => r.text()).catch(() => {})
+      }
+    }
   })
 })

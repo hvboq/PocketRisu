@@ -1,10 +1,12 @@
+import type { SendTarget } from '../sendTarget'
 import { v4 } from "uuid";
 import { getImageType } from "src/ts/media";
 import { getDatabase } from "../../storage/database.svelte";
 import { getModelInfo, LLMFlags, LLMFormat } from "src/ts/model/modellist";
 import { asBuffer } from "../../util";
-import { NodeStorage } from "../../storage/nodeStorage";
+import { NodeStorage, StorageRequestError } from "../../storage/nodeStorage";
 import { forageStorage } from "../../globalApi.svelte";
+import { getDraftAttachmentIds } from "../../storage/chatDraft";
 import {
     type InlayAssetMeta,
     buildInlayMeta,
@@ -161,6 +163,7 @@ export function __resetInlayStorageForTest(): void {
     totalLRUSize = 0
     _nodeInlayStorage = null
     _nodeInlayInfoStorage = null
+    _explorerItemsCache = null
 }
 
 // ── NodeInlayStorage ──
@@ -208,9 +211,9 @@ class NodeInlayStorage {
         }
     }
 
-    async setItem(id: string, asset: InlayAsset): Promise<void> {
+    async setItem(id: string, asset: InlayAsset, createOnly = false): Promise<void> {
         const bytes = await this.serializeAsset(asset)
-        await this.nodeStorage.setItem(this.serverKey(id), bytes)
+        await this.nodeStorage.setItem(this.serverKey(id), bytes, undefined, { createInlay: createOnly })
         lruSet(id, toCoreInlayAsset(asset))
     }
 
@@ -232,12 +235,8 @@ class NodeInlayStorage {
     }
 
     async removeItem(id: string): Promise<void> {
-        try {
-            await this.nodeStorage.removeItem(this.serverKey(id))
-            lruDelete(id)
-        } catch {
-            // ignore if not found
-        }
+        await this.nodeStorage.removeItem(this.serverKey(id))
+        lruDelete(id)
     }
 
     async keys(): Promise<string[]> {
@@ -280,31 +279,17 @@ class NodeInlayInfoStorage {
         await this.nodeStorage.setItem(this.serverKey(id), bytes)
     }
 
-    async getItem<T>(id: string): Promise<T | null> {
-        try {
-            const buf = await this.nodeStorage.getItem(this.serverKey(id))
-            if (!buf || buf.length === 0) return null
-            return JSON.parse(new TextDecoder().decode(buf)) as T
-        } catch {
-            return null
-        }
-    }
-
     async getItems<T>(ids: string[]): Promise<Record<string, T>> {
         const result: Record<string, T> = {}
         if (!Array.isArray(ids) || ids.length === 0) return result
-        try {
-            const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
-            for (const row of rows) {
-                try {
-                    const id = row.key.replace(INLAY_INFO_PREFIX, '')
-                    result[id] = JSON.parse(new TextDecoder().decode(row.value)) as T
-                } catch {
-                    // skip corrupt explorer info entries
-                }
+        const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
+        for (const row of rows) {
+            try {
+                const id = row.key.replace(INLAY_INFO_PREFIX, '')
+                result[id] = JSON.parse(new TextDecoder().decode(row.value)) as T
+            } catch {
+                // skip corrupt explorer info entries
             }
-        } catch {
-            // best-effort batch read
         }
         return result
     }
@@ -410,33 +395,33 @@ function getSafeCharacterName(name: unknown, fallbackId: string, index: number):
 
 // ── Public API ──
 
-export async function postInlayAsset(img: { name: string, data: Uint8Array }) {
+export async function postInlayAsset(img: { name: string, data: Uint8Array }, owner?: SendTarget) {
     const extention = img.name.split('.').at(-1)
     const imgObj = new Image()
 
     if (inlayImageExts.includes(extention)) {
         imgObj.src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
-        return await writeInlayImage(imgObj, { name: img.name, ext: extention })
+        return await writeInlayImage(imgObj, { name: img.name, ext: extention, owner })
     }
 
     if (inlayAudioExts.includes(extention)) {
         const audioBlob = new Blob([asBuffer(img.data)], { type: `audio/${extention}` })
         const imgid = v4()
-        await setInlayAsset(imgid, { name: img.name, data: audioBlob, ext: extention, type: 'audio' })
+        await setInlayAsset(imgid, { name: img.name, data: audioBlob, ext: extention, type: 'audio' }, owner)
         return `${imgid}`
     }
 
     if (inlayVideoExts.includes(extention)) {
         const videoBlob = new Blob([asBuffer(img.data)], { type: `video/${extention}` })
         const imgid = v4()
-        await setInlayAsset(imgid, { name: img.name, data: videoBlob, ext: extention, type: 'video' })
+        await setInlayAsset(imgid, { name: img.name, data: videoBlob, ext: extention, type: 'video' }, owner)
         return `${imgid}`
     }
 
     return null
 }
 
-export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: string, ext?: string, id?: string } = {}) {
+export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: string, ext?: string, id?: string, owner?: SendTarget } = {}) {
     let drawHeight = 0
     let drawWidth = 0
     const canvas = document.createElement('canvas')
@@ -475,7 +460,7 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: st
         throw new Error('Failed to encode inlay image')
     }
     const imgid = arg.id ?? v4()
-    await setInlayAsset(imgid, { name: arg.name ?? imgid, data: imageBlob, ext, height: drawHeight, width: drawWidth, type: 'image' })
+    await setInlayAsset(imgid, { name: arg.name ?? imgid, data: imageBlob, ext, height: drawHeight, width: drawWidth, type: 'image' }, arg.owner)
     return `${imgid}`
 }
 
@@ -536,16 +521,7 @@ export async function saveInlayedSignature(sigid: string, signature: InlaySignat
 export async function getInlayAsset(id: string) {
     const img = await getInlayStorage().getItem<InlayAsset | null>(id)
     if (img === null) return null
-    let data: string
-    if (img.data instanceof Blob) {
-        data = await blobToBase64(img.data)
-    } else {
-        data = img.data as string
-    }
-    const existingInfo = await getInlayInfoStorage().getItem<InlayExplorerInfo>(id)
-    if (!existingInfo) {
-        await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
-    }
+    const data = img.data instanceof Blob ? await blobToBase64(img.data) : img.data
     return { ...toCoreInlayAsset(img), data }
 }
 
@@ -553,17 +529,7 @@ export async function getInlayAsset(id: string) {
 export async function getInlayAssetBlob(id: string) {
     const img = await getInlayStorage().getItem<InlayAsset | null>(id)
     if (img === null) return null
-    let data: Blob
-    if (typeof img.data === 'string') {
-        data = base64ToBlob(img.data)
-        await setInlayAsset(id, { ...toCoreInlayAsset(img), data })
-    } else {
-        data = img.data
-        const existingInfo = await getInlayInfoStorage().getItem<InlayExplorerInfo>(id)
-        if (!existingInfo) {
-            await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
-        }
-    }
+    const data = typeof img.data === 'string' ? base64ToBlob(img.data) : img.data
     return { ...toCoreInlayAsset(img), data }
 }
 
@@ -643,29 +609,39 @@ export async function listInlayExplorerItems(forceRefresh = false): Promise<Inla
         return []
     }
 
-    const [infos, metas] = await Promise.all([
-        getInlayInfoStorage().getItems<InlayExplorerInfo>(ids),
-        getInlayMetas(ids),
-    ])
-
-    const items = ids.map((id) => buildExplorerItem(
-        id,
-        infos[id] ?? null,
-        metas[id] ?? null,
-    ))
+    const items: InlayExplorerItem[] = []
+    // Both servers limit bulk-read to 2,000 keys per request.
+    const batchSize = 2000
+    for (let offset = 0; offset < ids.length; offset += batchSize) {
+        const batch = ids.slice(offset, offset + batchSize)
+        const [infos, metas] = await Promise.all([
+            getInlayInfoStorage().getItems<InlayExplorerInfo>(batch),
+            getInlayMetas(batch),
+        ])
+        for (const id of batch) {
+            items.push(buildExplorerItem(id, infos[id] ?? null, metas[id] ?? null))
+        }
+    }
 
     _explorerItemsCache = items
     _explorerItemsCacheTime = Date.now()
     return items
 }
 
-export async function setInlayAsset(id: string, img: InlayAsset) {
-    const existingMeta = await getInlayMeta(id)
-    const nextMeta = buildInlayMeta(existingMeta)
-    await getInlayStorage().setItem(id, toCoreInlayAsset(img))
+export async function setInlayAsset(
+    id: string, img: InlayAsset, owner?: SendTarget, options?: { createOnly?: boolean, metadata?: InlayAssetMeta },
+) {
+    const nextMeta = options?.metadata ?? buildInlayMeta(await getInlayMeta(id), owner)
+    try {
+        await getInlayStorage().setItem(id, toCoreInlayAsset(img), options?.createOnly)
+    } catch (error) {
+        if (options?.createOnly && error instanceof StorageRequestError && error.status === 412) return false
+        throw error
+    }
     await getInlayInfoStorage().setItem(id, buildInlayExplorerInfo(toCoreInlayAsset(img)))
     await setInlayMeta(id, nextMeta)
     _explorerItemsCache = null // invalidate gallery cache
+    return true
 }
 
 export async function removeInlayAsset(id: string) {
@@ -675,19 +651,26 @@ export async function removeInlayAsset(id: string) {
     _explorerItemsCache = null // invalidate gallery cache
 }
 
-export async function removeInlayAssets(ids: string[]): Promise<number> {
-    if (!Array.isArray(ids) || ids.length === 0) return 0
-    let removed = 0
+export async function removeInlayAssets(ids: string[]): Promise<string[]> {
+    const removed: string[] = []
     for (const id of ids) {
         if (!id) continue
         try {
             await removeInlayAsset(id)
-            removed++
+            removed.push(id)
         } catch {
             // best-effort bulk delete
         }
     }
     return removed
+}
+
+export async function removeInlayAssetsWithDraftCheck(ids: string[]): Promise<{ removed: string[]; referenced: string[] }> {
+    const storage = forageStorage.realStorage as NodeStorage
+    const result = await storage.removeInlaysWithDraftCheck(ids)
+    for (const id of result.removed) lruDelete(id)
+    if (result.removed.length) _explorerItemsCache = null
+    return result
 }
 
 export async function setInlayMetaFields(
@@ -714,7 +697,7 @@ export async function getInlayMetas(ids: string[]): Promise<Record<string, Inlay
 
 export async function getInlayInfosBatch(ids: string[]): Promise<Record<string, InlayExplorerInfo>> {
     if (!Array.isArray(ids) || ids.length === 0) return {}
-    return await getInlayInfoStorage().getItems<InlayExplorerInfo>(ids)
+    return await getInlayInfoStorage().getItems<InlayExplorerInfo>(ids).catch(() => ({}))
 }
 
 export type InlayScanResult = {
@@ -738,13 +721,14 @@ const INLAY_REF_REGEX = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g
  */
 export async function scanInlayReferences(): Promise<InlayScanResult> {
     const storage = forageStorage.realStorage as NodeStorage
-    const server = await storage.fetchInlayReferences()
+    const [server, draftIds] = await Promise.all([storage.fetchInlayReferences(), getDraftAttachmentIds()])
     const local = scanLocalInlayReferences()
     // Null-prototype map so an id like "constructor" still counts as referenced.
     const refCounts: Record<string, number> = Object.assign(Object.create(null), server.refCounts)
     for (const [id, count] of Object.entries(local.refCounts)) {
         refCounts[id] = Math.max(refCounts[id] ?? 0, count)
     }
+    for (const id of draftIds) refCounts[id] = Math.max(refCounts[id] ?? 0, 1)
     return {
         scannedAt: Date.now(),
         totalMessages: Math.max(server.totalMessages, local.totalMessages),

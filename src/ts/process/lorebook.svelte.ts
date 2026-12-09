@@ -1,7 +1,7 @@
 import { get } from "svelte/store";
-import { getChatVar, setChatVar } from '../parser/chatVar.svelte';
+import { getChatVarOf, setChatVarOf } from '../parser/chatVar.svelte';
 import {selectedCharID} from '../stores.svelte'
-import { type Message, type loreBook } from "../storage/database.svelte";
+import { type Chat, type Message, type character, type loreBook } from "../storage/database.svelte";
 import { DBState } from '../stores.svelte';
 import { tokenize } from "../tokenizer";
 import { risuChatParser } from "../parser/parser.svelte";
@@ -102,15 +102,20 @@ export function addLorebookFolder(type:number) {
     }
 }
 
-export async function loadLoreBookV3Prompt(){
+export async function loadLoreBookV3Prompt(target?: {
+    char?: character
+    chat?: Chat
+    toggleSnapshot?: Record<string, string>
+}){
     const selectedID = get(selectedCharID)
-    const char = DBState.db.characters[selectedID]
+    const char = target?.char ?? DBState.db.characters[selectedID]
     const page = char.chatPage
+    const chatObj = target?.chat ?? char.chats[page]
     const characterLore = char.globalLore ?? []
-    const chatLore = char.chats[page].localLore ?? []
-    const moduleLorebook = getModuleLorebooks()
+    const chatLore = chatObj.localLore ?? []
+    const moduleLorebook = getModuleLorebooks({ char, chat: chatObj })
     const fullLore = safeStructuredClone(characterLore.concat(chatLore).concat(moduleLorebook))
-    const currentChat = char.chats[page].message
+    const currentChat = chatObj.message
     const loreDepth = char.loreSettings?.scanDepth ?? DBState.db.loreBookDepth
     const loreToken = char.loreSettings?.tokenBudget ?? DBState.db.loreBookToken
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
@@ -127,6 +132,81 @@ export async function loadLoreBookV3Prompt(){
         activated: string
     }[] = []
 
+    interface NormalizedScanEntry {
+        role: 'user' | 'char' | null
+        fixedSource?: string
+        promptRaw: string
+        dataRaw: string
+        promptLowerClean: string
+        dataLowerClean: string
+        dataNoSpaces: string
+        wordSet: Set<string> | null
+    }
+
+    const cleanLower = (text: string) =>
+        text.toLocaleLowerCase().replace(/\{\{\/\/(.+?)\}\}/g, '').replace(/\{\{comment:(.+?)\}\}/g, '')
+
+    const findCharNameCache = new Map<string, string | null>()
+    const normalizedMessages: (NormalizedScanEntry | undefined)[] = new Array(currentChat.length)
+    const normalizedRecursive: NormalizedScanEntry[] = []
+
+    const normalizeMessageEntry = (msg: Message): NormalizedScanEntry => {
+        const isUser = msg.role === 'user'
+        let promptRaw: string
+        if (isUser) {
+            promptRaw = `\x01{{${DBState.db.username}}}:` + msg.data + '\x01'
+        } else {
+            let sayingName: string | null = null
+            if (msg.name == null && msg.saying) {
+                if (findCharNameCache.has(msg.saying)) {
+                    sayingName = findCharNameCache.get(msg.saying)!
+                } else {
+                    sayingName = findCharacterbyId(msg.saying)?.name ?? null
+                    findCharNameCache.set(msg.saying, sayingName)
+                }
+            }
+            promptRaw = `\x01{{${msg.name ?? sayingName ?? char.name}}}:` + msg.data + '\x01'
+        }
+        const dataRaw = msg.data
+        const promptLowerClean = cleanLower(promptRaw)
+        const dataLowerClean = cleanLower(dataRaw)
+        return {
+            role: isUser ? 'user' : 'char',
+            promptRaw,
+            dataRaw,
+            promptLowerClean,
+            dataLowerClean,
+            dataNoSpaces: dataLowerClean.replace(/ /g, ''),
+            wordSet: null,
+        }
+    }
+
+    const getNormalizedMessageEntry = (messages: Message[], absIdx: number): NormalizedScanEntry => {
+        if (messages === currentChat) {
+            let entry = normalizedMessages[absIdx]
+            if (!entry) {
+                entry = normalizeMessageEntry(messages[absIdx])
+                normalizedMessages[absIdx] = entry
+            }
+            return entry
+        }
+        return normalizeMessageEntry(messages[absIdx])
+    }
+
+    const buildNormalizedRecursiveEntry = (source: string, content: string): NormalizedScanEntry => {
+        const lowerClean = cleanLower(content)
+        return {
+            role: null,
+            fixedSource: 'lorebook ' + source,
+            promptRaw: content,
+            dataRaw: content,
+            promptLowerClean: lowerClean,
+            dataLowerClean: lowerClean,
+            dataNoSpaces: lowerClean.replace(/ /g, ''),
+            wordSet: null,
+        }
+    }
+
     const searchMatch = (messages:Message[],arg:{
         keys:string[],
         searchDepth:number,
@@ -135,8 +215,13 @@ export async function loadLoreBookV3Prompt(){
         all?:boolean
         dontSearchWhenRecursive: boolean
     }) => {
-        const sliced = messages.slice(messages.length - arg.searchDepth,messages.length)
-        const newKeys = []
+        const rawStart = messages.length - arg.searchDepth
+        const sliceStart = Number.isNaN(rawStart)
+            ? 0
+            : rawStart < 0
+                ? Math.max(messages.length + rawStart, 0)
+                : Math.min(rawStart, messages.length)
+        const newKeys: string[] = []
         for (const key of arg.keys) {
             const trimmed = key.trim()
             if (trimmed.length > 0) {
@@ -144,37 +229,10 @@ export async function loadLoreBookV3Prompt(){
             }
         }
         arg.keys = newKeys
-        let mList:{
-            source:string
-            prompt:string
-            data:string
-        }[] = sliced.map((msg, i) => {
-            if(msg.role === 'user'){
-                return {
-                    source: `message ${i} by user`,
-                    prompt: `\x01{{${DBState.db.username}}}:` + msg.data + '\x01',
-                    data: msg.data
-                }
-            }
-            else{
-                return {
-                    source: `message ${i} by char`,
-                    prompt: `\x01{{${msg.name ?? (msg.saying ? findCharacterbyId(msg.saying)?.name : null) ?? char.name}}}:` + msg.data + '\x01',
-                    data: msg.data
-                }
-            }
-        }).concat(
-            arg.dontSearchWhenRecursive ? [] : recursivePrompt.map((msg) => {
-                return {
-                    source: 'lorebook ' + msg.source,
-                    prompt: msg.prompt,
-                    data: msg.data
-                }
-            }))    
 
         if(arg.regex){
             const regexes: { regex: RegExp, source: string }[] = []
-            for(const regexString of arg.keys){
+            for(const regexString of newKeys){
                 const parsed = regexString.match(/^\/([\s\S]*)\/([dgimsuvy]*)$/)
                 if(!parsed){
                     return false
@@ -190,43 +248,52 @@ export async function loadLoreBookV3Prompt(){
                     return false
                 }
             }
-            for(const mText of mList){
+            for(let absIdx = sliceStart; absIdx < messages.length; absIdx++){
+                const entry = getNormalizedMessageEntry(messages, absIdx)
                 for(const {regex, source} of regexes){
                     regex.lastIndex = 0
-                    if(regex.test(mText.data)){
+                    if(regex.test(entry.dataRaw)){
                         matchLog.push({
-                            prompt: mText.prompt,
-                            source: mText.source,
+                            prompt: entry.promptRaw,
+                            source: `message ${absIdx - sliceStart} by ${entry.role}`,
                             activated: source
                         })
                         return true
                     }
                 }
             }
+            if(!arg.dontSearchWhenRecursive){
+                for(let rIdx = 0; rIdx < normalizedRecursive.length; rIdx++){
+                    const entry = normalizedRecursive[rIdx]
+                    for(const {regex, source} of regexes){
+                        regex.lastIndex = 0
+                        if(regex.test(entry.dataRaw)){
+                            matchLog.push({
+                                prompt: entry.promptRaw,
+                                source: entry.fixedSource!,
+                                activated: source
+                            })
+                            return true
+                        }
+                    }
+                }
+            }
             return false
         }
 
-        mList = mList.map((m) => {
-            return {
-                source: m.source,
-                prompt: m.prompt.toLocaleLowerCase().replace(/\{\{\/\/(.+?)\}\}/g,'').replace(/\{\{comment:(.+?)\}\}/g,''),
-                data: m.data.toLocaleLowerCase().replace(/\{\{\/\/(.+?)\}\}/g,'').replace(/\{\{comment:(.+?)\}\}/g,'')
-            }
-        })
-
-        let allMode = arg.all ?? false
+        const allMode = arg.all ?? false
         let allModeMatched = true
 
-        for(const m of mList){
-            let mText = m.data
-            if(arg.fullWordMatching){
-                const splited = mText.split(' ')
-                for(const key of arg.keys){
-                    if(splited.includes(key.toLocaleLowerCase())){
+        if(arg.fullWordMatching){
+            const lowerKeys = newKeys.map((key) => key.toLocaleLowerCase())
+            const scanFullWord = (entry: NormalizedScanEntry, getSource: () => string): boolean => {
+                const wordSet = (entry.wordSet ??= new Set(entry.dataLowerClean.split(' ')))
+                for(let k = 0; k < newKeys.length; k++){
+                    if(wordSet.has(lowerKeys[k])){
                         matchLog.push({
-                            prompt: m.prompt,
-                            source: m.source,
-                            activated: key
+                            prompt: entry.promptLowerClean,
+                            source: getSource(),
+                            activated: newKeys[k]
                         })
                         if(!allMode){
                             return true
@@ -236,16 +303,35 @@ export async function loadLoreBookV3Prompt(){
                         allModeMatched = false
                     }
                 }
+                return false
             }
-            else{
-                mText = mText.replace(/ /g,'')
-                for(const key of arg.keys){
-                    const realKey = key.toLocaleLowerCase().replace(/ /g,'')
-                    if(mText.includes(realKey)){
+
+            for(let absIdx = sliceStart; absIdx < messages.length; absIdx++){
+                const entry = getNormalizedMessageEntry(messages, absIdx)
+                const relIdx = absIdx - sliceStart
+                if(scanFullWord(entry, () => `message ${relIdx} by ${entry.role}`)){
+                    return true
+                }
+            }
+            if(!arg.dontSearchWhenRecursive){
+                for(let rIdx = 0; rIdx < normalizedRecursive.length; rIdx++){
+                    const entry = normalizedRecursive[rIdx]
+                    if(scanFullWord(entry, () => entry.fixedSource!)){
+                        return true
+                    }
+                }
+            }
+        }
+        else{
+            const realKeys = newKeys.map((key) => key.toLocaleLowerCase().replace(/ /g, ''))
+            const scanPartial = (entry: NormalizedScanEntry, getSource: () => string): boolean => {
+                const mText = entry.dataNoSpaces
+                for(let k = 0; k < newKeys.length; k++){
+                    if(mText.includes(realKeys[k])){
                         matchLog.push({
-                            prompt: m.prompt,
-                            source: m.source,
-                            activated: key
+                            prompt: entry.promptLowerClean,
+                            source: getSource(),
+                            activated: newKeys[k]
                         })
                         if(!allMode){
                             return true
@@ -253,6 +339,23 @@ export async function loadLoreBookV3Prompt(){
                     }
                     else if(allMode){
                         allModeMatched = false
+                    }
+                }
+                return false
+            }
+
+            for(let absIdx = sliceStart; absIdx < messages.length; absIdx++){
+                const entry = getNormalizedMessageEntry(messages, absIdx)
+                const relIdx = absIdx - sliceStart
+                if(scanPartial(entry, () => `message ${relIdx} by ${entry.role}`)){
+                    return true
+                }
+            }
+            if(!arg.dontSearchWhenRecursive){
+                for(let rIdx = 0; rIdx < normalizedRecursive.length; rIdx++){
+                    const entry = normalizedRecursive[rIdx]
+                    if(scanPartial(entry, () => entry.fixedSource!)){
+                        return true
                     }
                 }
             }
@@ -281,13 +384,13 @@ export async function loadLoreBookV3Prompt(){
             lore:boolean
         }|null
     }[] = []
-    let activatedIndexes:number[] = []
+    let activatedIndexes = new Set<number>()
     let disabledUIPrompts:string[] = []
     let matchTimes = 0
     while(matching){
         matching = false
         for(let i=0;i<fullLore.length;i++){
-            if(activatedIndexes.includes(i)){
+            if(activatedIndexes.has(i)){
                 continue
             }
             if(!fullLore[i].alwaysActive && !fullLore[i].key){
@@ -321,7 +424,7 @@ export async function loadLoreBookV3Prompt(){
                 activated = false
                 for(let j=0;j<i;j++){
                     if(fullLore[j].id === fullLore[i].id){
-                        if(!activatedIndexes.includes(j)){
+                        if(!activatedIndexes.has(j)){
                             fullLore[i].comment = fullLore[j].comment
                             fullLore[i].content = fullLore[j].content
                             fullLore[i].alwaysActive = true
@@ -360,7 +463,7 @@ export async function loadLoreBookV3Prompt(){
                         return
                     }
                     case 'keep_activate_after_match':{
-                        const vara = getChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        const vara = getChatVarOf(chatObj, '__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), char.defaultVariables)
                         if(vara === 'true'){
                             forceState = 'activate'
                         }
@@ -370,7 +473,7 @@ export async function loadLoreBookV3Prompt(){
                         return false
                     }
                     case 'dont_activate_after_match': {
-                        const vara = getChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        const vara = getChatVarOf(chatObj, '__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), char.defaultVariables)
                         if(vara === 'true'){
                             forceState = 'deactivate'
                         }
@@ -411,7 +514,7 @@ export async function loadLoreBookV3Prompt(){
                         if(Number.isNaN(int)){
                             return false
                         }
-                        if(((char.chats[page].fmIndex ?? -1) + 1) !== int){
+                        if(((chatObj.fmIndex ?? -1) + 1) !== int){
                             activated = false
                         }
                         return
@@ -608,18 +711,18 @@ export async function loadLoreBookV3Prompt(){
                     // so cutoff reflects what actually reaches the context, not the unevaluated source.
                     // runVar is left false (matching the output path in index.svelte.ts), so this
                     // evaluation has no side effects like setvar.
-                    tokens: await tokenize(risuChatParser(content, {chara: char})),
+                    tokens: await tokenize(risuChatParser(content, {chara: char, chat: chatObj, toggleSnapshot: target?.toggleSnapshot})),
                     priority: priority,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
                 })
-                activatedIndexes.push(i)
+                activatedIndexes.add(i)
 
                 if(keepActivateAfterMatch){
-                    setChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    setChatVarOf(chatObj, '__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
                 }
                 if(dontActivateAfterMatch){
-                    setChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    setChatVarOf(chatObj, '__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
                 }
 
 
@@ -630,11 +733,13 @@ export async function loadLoreBookV3Prompt(){
 
                 if(recursive){
                     matching = true
+                    const recSource = fullLore[i].comment || `lorebook ${i}`
                     recursivePrompt.push({
                         prompt: content,
                         data: content,
-                        source: fullLore[i].comment || `lorebook ${i}`,
+                        source: recSource,
                     })
+                    normalizedRecursive.push(buildNormalizedRecursiveEntry(recSource, content))
                 }
             }
         }

@@ -138,4 +138,16 @@ export const defaultHotkeys: Hotkey[] = [
         ctrl: true,
         action: 'popupEditor'
     },
+    {
+        key: 'a',
+        ctrl: true,
+        alt: true,
+        action: 'activityPanel'
+    },
+    {
+        key: 'u',
+        ctrl: true,
+        alt: true,
+        action: 'nextUnreadChat'
+    },
 ]

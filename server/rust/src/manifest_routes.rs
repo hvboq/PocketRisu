@@ -6,8 +6,9 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine};
 use serde_json::{json, Value};
 
 use crate::asset_manifests::{
@@ -24,6 +25,11 @@ use crate::http_utils::read_json_body;
 use crate::inlays::read_inlay_info_payload;
 use crate::risu_save::encode_risu_save_legacy;
 use crate::state::AppState;
+
+const LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 const BULK_BATCH: usize = 50;
 const BULK_READ_MAX_KEYS: usize = 2000;
@@ -237,6 +243,13 @@ pub async fn patch_asset_manifest_owner(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let body_json = match read_json_body(&headers, body).await {
         Ok(v) => v,
         Err((code, err)) => return (code, err).into_response(),
@@ -256,6 +269,13 @@ pub async fn patch_asset_manifest_owner(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
 
         match load_db_cache_if_missing(&state_task, true).await {
             Ok(true) => {}
@@ -609,7 +629,20 @@ pub async fn post_assets_bulk_write(
             )
                 .into_response();
         }
-        let decoded = STANDARD.decode(val_b64.trim()).unwrap_or_default();
+        let cleaned_b64: String = val_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = match LENIENT_BASE64.decode(cleaned_b64.as_bytes()) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid base64 value for key: {key}") })),
+                )
+                    .into_response();
+            }
+        };
         parsed_entries.push((key.to_string(), decoded));
     }
 

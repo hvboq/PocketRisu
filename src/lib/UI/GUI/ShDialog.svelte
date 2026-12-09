@@ -15,6 +15,7 @@
     import { XIcon } from '@lucide/svelte';
     import { handleDialogCloseAutoFocus } from './dialogFocusPolicy';
     import { cn } from 'src/lib/utils';
+    import { language } from 'src/lang';
 
     interface Props {
         open?: boolean;
@@ -26,6 +27,8 @@
         closeOnOutsideClick?: boolean;
         contentClass?: string;
         overlayClass?: string;
+        contentId?: string;
+        dataActivityPanel?: boolean;
         title?: Snippet;
         description?: Snippet;
         footer?: Snippet;
@@ -48,6 +51,8 @@
         closeOnOutsideClick = true,
         contentClass = '',
         overlayClass = '',
+        contentId,
+        dataActivityPanel = false,
         title,
         description,
         footer,
@@ -85,6 +90,8 @@
             class={cn('fixed inset-0 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0', tierClasses[tier], overlayClass)}
         />
         <Dialog.Content
+            id={contentId}
+            data-activity-panel={dataActivityPanel ? 'true' : undefined}
             class={cn(contentBase, tierClasses[tier], sizeClasses[size], contentClass)}
             escapeKeydownBehavior={closeOnEscape ? 'close' : 'ignore'}
             interactOutsideBehavior={closeOnOutsideClick ? 'close' : 'ignore'}
@@ -105,7 +112,7 @@
                     {#if closable}
                         <Dialog.Close
                             class="absolute right-0 top-0 text-textcolor2 hover:text-textcolor transition-colors rounded-sm focus-visible:ring-2 focus-visible:ring-borderc/50 outline-none cursor-pointer"
-                            aria-label="Close"
+                            aria-label={language?.close || 'Close'}
                         >
                             <XIcon size={18} />
                         </Dialog.Close>

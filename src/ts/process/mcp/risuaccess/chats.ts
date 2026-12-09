@@ -39,8 +39,8 @@ export class ChatHandler extends MCPToolHandler {
     return null
   }
 
-  async getChatHistory(id: string, count: number = 20, offset: number = 0): Promise<RPCToolCallContent[]> {
-    const char: character = getCharacter(id)
+  async getChatHistory(id: string, count: number = 20, offset: number = 0, target?: { chaId: string, chatId?: string }): Promise<RPCToolCallContent[]> {
+    const char: character = getCharacter(id, target?.chaId)
     if (!char) {
       return [
         {
@@ -54,7 +54,9 @@ export class ChatHandler extends MCPToolHandler {
     if (offset < 0) offset = 0
 
     // To get "newest first", we must reverse the array.
-    const reversedMessages = [...char.chats[char.chatPage].message].reverse()
+    const chat = target?.chatId && target.chaId === char.chaId ? char.chats.find(c => c?.id === target.chatId) : char.chats[char.chatPage]
+    if (!chat || chat._placeholder) return [{ type: 'text', text: 'Chat unavailable' }]
+    const reversedMessages = [...chat.message].reverse()
 
     // Now that the array is sorted from newest to oldest, we can slice it
     const history = reversedMessages.slice(offset, offset + count)

@@ -11,6 +11,7 @@ import { DBState, selectedCharID } from '../stores.svelte'
 export interface TriggerOrigin {
     chaId: string
     chat: Chat
+    historyBefore?: string
 }
 
 export function getTriggerOrigin(char: character): TriggerOrigin {
@@ -31,9 +32,10 @@ export function setTriggerOriginChat(origin: TriggerOrigin, chat: Chat): boolean
     if(index === -1 && origin.chat.id){
         index = char.chats.findIndex((c) => c?.id === origin.chat.id)
     }
-    if(index === -1){
+    if(index === -1 || char.chats[index]?._placeholder){
         return false
     }
+    if (origin.historyBefore !== undefined && JSON.stringify(char.chats[index].message) !== origin.historyBefore) return false
     char.chats[index] = normalizeChat(chat)
     // Only the chat on screen is tracked for saving; queue any other chat or
     // the write is lost on reload.

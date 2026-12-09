@@ -1,8 +1,10 @@
+import { captureSendTarget, resolveChatTarget, type SendTarget } from '../sendTarget'
 import { getDatabase, setDatabase } from 'src/ts/storage/database.svelte';
 import { selectedCharID } from 'src/ts/stores.svelte';
 import { get } from 'svelte/store';
 import { sendChat } from '../index.svelte';
-import { endAllGenerations } from '../generationState';
+import { isCharacterGenerating, isCharacterPreparing, isCharacterInMaintenance } from '../generationState';
+import { v4 } from 'uuid';
 import { downloadFile } from 'src/ts/globalApi.svelte';
 import { HypaProcesser } from '../memory/hypamemory';
 import { BufferToText as BufferToText, selectMultipleFile } from 'src/ts/util';
@@ -13,16 +15,13 @@ type sendFileArg = {
     query:string
 }
 
-async function sendPofile(arg:sendFileArg){
+async function sendPofile(arg:sendFileArg, target: SendTarget){
 
     let result = ''
     let msgId = ''
     let note = ''
     let speaker = ''
     let parseMode = 0
-    const db = getDatabase()
-    let currentChar = db.characters[get(selectedCharID)]
-    let currentChat = currentChar.chats[currentChar.chatPage]
     const lines = arg.file.split('\n')
     for(let i=0;i<lines.length;i++){
         console.log(i)
@@ -39,17 +38,13 @@ async function sendPofile(arg:sendFileArg){
             if(note !== ''){
                 text = `Note: ${note}\n${text}`
             }
-            currentChat.message.push({
-                role: 'user',
-                data: text
-            })
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[get(selectedCharID)] = currentChar
-            endAllGenerations()
-            await sendChat(-1);
-            currentChar = db.characters[get(selectedCharID)]
-            currentChat = currentChar.chats[currentChar.chatPage]
-            const res = currentChat.message[currentChat.message.length-1]
+            const loc = resolveChatTarget(target)
+            if (!loc || loc.chat._placeholder || isCharacterGenerating(target.chaId, loc.char.chats.map(c => c.id)) ||
+                isCharacterPreparing(target.chaId) || isCharacterInMaintenance(target.chaId)) throw new Error('Chat unavailable')
+            loc.chat.message.push({ role: 'user', data: text })
+            if (!await sendChat(-1, { targetChaId: target.chaId, targetChatId: target.chatId })) throw new Error('Translation interrupted')
+            const res = resolveChatTarget(target)?.chat.message.at(-1)
+            if (res?.role !== 'char') throw new Error('Translation unavailable')
             const msgStr = res.data.split('\n').filter((a) => {
                 return a !== ''
             }).map((str) => {
@@ -196,6 +191,7 @@ export async function postChatFile(query:string|{
     name:string,
     data:Uint8Array
 }):Promise<postFileResult[]>{
+    const target = captureSendTarget()
     const files = typeof(query) === 'string' ? (await selectMultipleFile([
         //image format
         'jpg',
@@ -239,7 +235,7 @@ export async function postChatFile(query:string|{
                 await sendPofile({
                     file: BufferToText(file.data),
                     query: xquery
-                })
+                }, target)
                 results.push({
                     type: 'void'
                 })
@@ -287,7 +283,7 @@ export async function postChatFile(query:string|{
             case 'webm':
             case 'mpeg':
             case 'avi':{
-                const postData = await postInlayAsset(file)
+                const postData = await postInlayAsset(file, target)
                 if(!postData){
                     continue
                 }

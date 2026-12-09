@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +14,7 @@ use futures_util::StreamExt;
 use reqwest::Method;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use url::Url;
 
 use crate::auth::check_auth;
@@ -30,6 +29,8 @@ pub const MODEL_JOB_TAIL_FALLBACK_MS: u64 = 1000;
 pub const MODEL_JOB_MAX_RETAINED_TERMINAL: i64 = 50;
 pub const MODEL_JOB_MAX_RETAINED_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const PENDING_SEND_MAX_AGE_MS: i64 = 48 * 60 * 60 * 1000;
+const CANCELLED_GENERATION_TTL: Duration = Duration::from_secs(300);
+const CANCELLED_GENERATION_CAP: usize = 512;
 
 pub fn normalize_timeout_ms(v: Option<f64>) -> u64 {
     match v {
@@ -66,18 +67,42 @@ pub fn normalize_upstream_headers(input: Option<&Map<String, Value>>) -> HeaderM
     out
 }
 
+#[derive(Default)]
+struct Progress {
+    bytes: usize,
+    aborted: bool,
+    finalize_error: Option<String>,
+}
+
 struct ActiveJobHandle {
-    aborted: Arc<AtomicBool>,
-    abort_notify: Arc<Notify>,
-    bytes_written: Arc<AtomicUsize>,
-    waiter_notify: Arc<Notify>,
+    progress: Mutex<Progress>,
+    abort: Notify,
+    events: watch::Sender<()>,
+}
+
+type ApiError = (StatusCode, Json<Value>);
+type JsonResult = Result<Json<Value>, ApiError>;
+type CancelledGenerations = HashMap<(String, String), (Option<String>, Instant)>;
+
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": error.to_string() })),
+    )
+}
+
+fn not_found() -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Job not found" })),
+    )
 }
 
 pub struct ModelJobsManager {
-    save_dir: PathBuf,
     journal_dir: PathBuf,
     db: Mutex<Connection>,
-    active_jobs: Mutex<HashMap<String, ActiveJobHandle>>,
+    active_jobs: Mutex<HashMap<String, Arc<ActiveJobHandle>>>,
+    cancelled_generations: Mutex<CancelledGenerations>,
     client: reqwest::Client,
 }
 
@@ -88,8 +113,8 @@ impl ModelJobsManager {
             .map_err(|e| format!("create model-jobs journal dir: {e}"))?;
 
         let db_path = save_dir.join("model-jobs.db");
-        let conn = Connection::open(&db_path)
-            .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -119,50 +144,117 @@ impl ModelJobsManager {
             );
             CREATE INDEX IF NOT EXISTS idx_model_jobs_chat ON model_jobs(chat_id, status);
             CREATE TABLE IF NOT EXISTS pending_sends (
-                chat_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                char_id TEXT NOT NULL DEFAULT '',
                 generation_id TEXT,
-                created_at INTEGER NOT NULL
+                user_message_id TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, char_id)
             );
             ",
         )
         .map_err(|e| format!("init model-jobs schema: {e}"))?;
 
-        for stmt in [
-            "ALTER TABLE model_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'",
-            "ALTER TABLE model_jobs ADD COLUMN model TEXT",
-            "ALTER TABLE model_jobs ADD COLUMN target_origin TEXT",
-            "ALTER TABLE model_jobs ADD COLUMN model_label TEXT",
-            "ALTER TABLE model_jobs ADD COLUMN input_tokens INTEGER",
-            "ALTER TABLE model_jobs ADD COLUMN output_tokens INTEGER",
-            "ALTER TABLE model_jobs ADD COLUMN max_context INTEGER",
+        let mut columns = conn
+            .prepare("PRAGMA table_info(model_jobs)")
+            .map_err(|e| e.to_string())?;
+        let existing = columns
+            .query_map([], |r| r.get::<_, String>(1))
+            .and_then(|rows| rows.collect::<rusqlite::Result<HashSet<_>>>())
+            .map_err(|e| e.to_string())?;
+        drop(columns);
+        for (name, definition) in [
+            ("kind", "TEXT NOT NULL DEFAULT 'main'"),
+            ("model", "TEXT"),
+            ("target_origin", "TEXT"),
+            ("model_label", "TEXT"),
+            ("input_tokens", "INTEGER"),
+            ("output_tokens", "INTEGER"),
+            ("max_context", "INTEGER"),
+            ("char_id", "TEXT"),
         ] {
-            let _ = conn.execute(stmt, []);
+            if !existing.contains(name) {
+                conn.execute(
+                    &format!("ALTER TABLE model_jobs ADD COLUMN {name} {definition}"),
+                    [],
+                )
+                .map_err(|e| format!("migrate model_jobs.{name}: {e}"))?;
+            }
+        }
+        let mut ps_cols = conn
+            .prepare("PRAGMA table_info(pending_sends)")
+            .map_err(|e| e.to_string())?;
+        let ps_info = ps_cols
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?, r.get::<_, i64>(5)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| e.to_string())?;
+        drop(ps_cols);
+        let char_col = ps_info.iter().find(|(n, _, _)| n == "char_id");
+        let has_msg_col = ps_info.iter().any(|(n, _, _)| n == "user_message_id");
+        if char_col.map(|(_, notnull, pk)| *notnull == 0 || *pk == 0).unwrap_or(true) || !has_msg_col {
+            let char_expr = if char_col.is_some() { "COALESCE(char_id, '')" } else { "''" };
+            let msg_expr = if has_msg_col { "user_message_id" } else { "NULL" };
+            let migrate_sql = format!(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE pending_sends_v2 (
+                     chat_id TEXT NOT NULL,
+                     char_id TEXT NOT NULL DEFAULT '',
+                     generation_id TEXT,
+                     user_message_id TEXT,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (chat_id, char_id)
+                 );
+                 INSERT OR REPLACE INTO pending_sends_v2 (chat_id, char_id, generation_id, user_message_id, created_at)
+                 SELECT chat_id, {char_expr}, generation_id, {msg_expr}, created_at FROM pending_sends;
+                 DROP TABLE pending_sends;
+                 ALTER TABLE pending_sends_v2 RENAME TO pending_sends;
+                 COMMIT;"
+            );
+            if let Err(e) = conn.execute_batch(&migrate_sql) {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(format!("migrate pending_sends: {e}"));
+            }
         }
 
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
             .no_deflate()
             .build()
             .map_err(|e| format!("build model-jobs reqwest client: {e}"))?;
 
         let mgr = Arc::new(Self {
-            save_dir: save_dir.to_path_buf(),
             journal_dir,
             db: Mutex::new(conn),
             active_jobs: Mutex::new(HashMap::new()),
+            cancelled_generations: Mutex::new(HashMap::new()),
             client,
         });
 
-        mgr.mark_running_jobs_failed("server restart");
-        mgr.cleanup_terminal_jobs();
+        mgr.mark_running_jobs_failed("server restart")
+            .map_err(|e| e.to_string())?;
+        mgr.db
+            .lock()
+            .expect("model_jobs db")
+            .execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_running_main_chat ON model_jobs(chat_id)
+             WHERE kind = 'main' AND status = 'running';
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_running_main_char ON model_jobs(char_id)
+             WHERE kind = 'main' AND status = 'running' AND char_id IS NOT NULL;",
+            )
+            .map_err(|e| format!("create model job admission indexes: {e}"))?;
+        mgr.cleanup_terminal_jobs().map_err(|e| e.to_string())?;
 
-        let mgr_bg = Arc::clone(&mgr);
+        let mgr_bg = Arc::downgrade(&mgr);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10 * 60));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                mgr_bg.cleanup_terminal_jobs();
+                let Some(mgr) = mgr_bg.upgrade() else { break };
+                if let Err(e) = mgr.cleanup_terminal_jobs() {
+                    eprintln!("Model job cleanup failed: {e}");
+                }
             }
         });
 
@@ -170,122 +262,190 @@ impl ModelJobsManager {
     }
 
     pub fn journal_path(&self, job_id: &str) -> PathBuf {
-        let _ = &self.save_dir;
         self.journal_dir.join(format!("{job_id}.journal"))
     }
 
-    pub fn mark_running_jobs_failed(&self, reason: &str) {
-        if let Ok(db) = self.db.lock() {
-            let _ = db.execute(
-                "UPDATE model_jobs SET status = 'failed', error = ?1, ended_at = ?2 WHERE status = 'running'",
-                params![reason, now_ms()],
-            );
+    fn record_cancelled_generation(
+        &self,
+        generation_id: &str,
+        chat_id: &str,
+        owner_char_id: Option<&str>,
+    ) {
+        let mut map = self
+            .cancelled_generations
+            .lock()
+            .expect("cancelled generations");
+        map.retain(|_, (_, at)| at.elapsed() < CANCELLED_GENERATION_TTL);
+        let key = (generation_id.to_string(), chat_id.to_string());
+        map.remove(&key);
+        while map.len() >= CANCELLED_GENERATION_CAP {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
         }
-    }
-
-    pub fn cleanup_terminal_jobs(&self) {
-        let now = now_ms();
-        let Ok(db) = self.db.lock() else {
-            return;
-        };
-        let mut ids = HashSet::new();
-        if let Ok(mut stmt) = db.prepare_cached(
-            "SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') \
-             AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![now - MODEL_JOB_MAX_RETAINED_AGE_MS], |r| r.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    ids.insert(r);
-                }
-            }
-        }
-        if let Ok(mut stmt) = db.prepare_cached(
-            "SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') \
-             ORDER BY (CASE WHEN claimed = 0 AND kind = 'main' AND status != 'aborted' THEN 0 ELSE 1 END) ASC, ended_at DESC \
-             LIMIT -1 OFFSET ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![MODEL_JOB_MAX_RETAINED_TERMINAL], |r| r.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    ids.insert(r);
-                }
-            }
-        }
-        for id in ids {
-            let _ = db.execute("DELETE FROM model_jobs WHERE id = ?1", params![id]);
-            let _ = fs::remove_file(self.journal_path(&id));
-        }
-        let _ = db.execute(
-            "DELETE FROM pending_sends WHERE created_at < ?1",
-            params![now - PENDING_SEND_MAX_AGE_MS],
+        map.insert(
+            key,
+            (owner_char_id.map(str::to_string), Instant::now()),
         );
     }
 
-    fn get_job_row(&self, job_id: &str) -> Option<JobRow> {
-        let db = self.db.lock().ok()?;
-        db.query_row(
-            "SELECT id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, \
-             kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, \
-             content_type, error, created_at, ended_at, bytes, claimed \
-             FROM model_jobs WHERE id = ?1",
-            params![job_id],
-            JobRow::from_row,
-        )
-        .optional()
-        .ok()
-        .flatten()
-    }
-
-    pub fn get_job_json(&self, job_id: &str) -> Option<Value> {
-        let row = self.get_job_row(job_id)?;
-        let active_bytes = self
-            .active_jobs
+    fn is_generation_cancelled(
+        &self,
+        generation_id: &str,
+        chat_id: &str,
+        owner_char_id: Option<&str>,
+    ) -> bool {
+        let mut map = self
+            .cancelled_generations
             .lock()
-            .ok()
-            .and_then(|m| m.get(job_id).map(|h| h.bytes_written.load(Ordering::Relaxed)));
-        Some(row.to_json(active_bytes))
-    }
-
-    pub fn list_jobs_json(&self, filter: &str) -> Option<Vec<Value>> {
-        let sql = match filter {
-            "active" => {
-                "SELECT id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, \
-                 kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, \
-                 content_type, error, created_at, ended_at, bytes, claimed \
-                 FROM model_jobs WHERE status = 'running' AND kind = 'main' ORDER BY created_at DESC"
-            }
-            "unclaimed" => {
-                "SELECT id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, \
-                 kind, streaming, input_tokens, output_tokens, max_context, status, upstream_status, \
-                 content_type, error, created_at, ended_at, bytes, claimed \
-                 FROM model_jobs WHERE status IN ('done', 'failed') AND claimed = 0 AND kind = 'main' ORDER BY created_at ASC"
-            }
-            _ => return None,
+            .expect("cancelled generations");
+        map.retain(|_, (_, at)| at.elapsed() < CANCELLED_GENERATION_TTL);
+        let Some((recorded_owner, _)) =
+            map.get(&(generation_id.to_string(), chat_id.to_string()))
+        else {
+            return false;
         };
-        let db = self.db.lock().ok()?;
-        let mut stmt = db.prepare(sql).ok()?;
-        let rows: Vec<JobRow> = stmt
-            .query_map([], JobRow::from_row)
-            .ok()?
-            .flatten()
-            .collect();
-        let active_map: HashMap<String, usize> = self
-            .active_jobs
-            .lock()
-            .ok()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| (k.clone(), v.bytes_written.load(Ordering::Relaxed)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(
-            rows.into_iter()
-                .map(|r| {
-                    let live = active_map.get(&r.id).copied();
-                    r.to_json(live)
-                })
-                .collect(),
+        recorded_owner.is_none() || recorded_owner.as_deref() == owner_char_id
+    }
+
+    pub fn mark_running_jobs_failed(&self, reason: &str) -> rusqlite::Result<usize> {
+        self.db.lock().expect("model_jobs db").execute(
+            "UPDATE model_jobs SET status = 'failed', error = ?1, ended_at = ?2 WHERE status = 'running'",
+            params![reason, now_ms()],
         )
+    }
+
+    pub fn cleanup_terminal_jobs(&self) -> rusqlite::Result<()> {
+        let now = now_ms();
+        let db = self.db.lock().expect("model_jobs db");
+        let mut ids = HashSet::new();
+        for (query, limit) in [
+            ("SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted')
+              AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?1",
+                now - MODEL_JOB_MAX_RETAINED_AGE_MS),
+            ("SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted')
+              ORDER BY (CASE WHEN claimed = 0 AND kind = 'main' AND status != 'aborted' THEN 0 ELSE 1 END),
+              ended_at DESC LIMIT -1 OFFSET ?1", MODEL_JOB_MAX_RETAINED_TERMINAL),
+        ] {
+            let mut stmt = db.prepare_cached(query)?;
+            for id in stmt.query_map([limit], |r| r.get::<_, String>(0))? {
+                ids.insert(id?);
+            }
+        }
+        for id in ids {
+            if db.execute("DELETE FROM model_jobs WHERE id = ?1", [&id])? != 0 {
+                let _ = fs::remove_file(self.journal_path(&id));
+            }
+        }
+        db.execute(
+            "DELETE FROM pending_sends WHERE created_at < ?1",
+            [now - PENDING_SEND_MAX_AGE_MS],
+        )?;
+        Ok(())
+    }
+
+    fn get_job_row(&self, id: &str) -> Result<JobRow, ApiError> {
+        self.db
+            .lock()
+            .expect("model_jobs db")
+            .query_row(
+                "SELECT * FROM model_jobs WHERE id = ?1",
+                [id],
+                JobRow::from_row,
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or_else(not_found)
+    }
+
+    fn active(&self, id: &str) -> Option<Arc<ActiveJobHandle>> {
+        self.active_jobs
+            .lock()
+            .expect("active jobs")
+            .get(id)
+            .cloned()
+    }
+
+    fn job_json(&self, row: JobRow) -> Result<Value, ApiError> {
+        let mut bytes = None;
+        if let Some(handle) = self.active(&row.id) {
+            let progress = handle.progress.lock().expect("job progress");
+            if let Some(err) = &progress.finalize_error {
+                return Err(internal(err));
+            }
+            bytes = Some(progress.bytes);
+        }
+        Ok(row.to_json(bytes))
+    }
+
+    fn list_jobs_json(&self, filter: &str) -> JsonResult {
+        let predicate = match filter {
+            "active" => "status = 'running'",
+            "unclaimed" => "status IN ('done','failed') AND claimed = 0",
+            "snapshot" => "(status = 'running' OR (status IN ('done','failed') AND claimed = 0))",
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "active=1 or unclaimed=1 filter is required"})),
+                ))
+            }
+        };
+        let db = self.db.lock().expect("model_jobs db");
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT * FROM model_jobs WHERE kind = 'main' AND {predicate} ORDER BY created_at, rowid"
+        )).map_err(internal)?;
+        let rows = stmt.query_map([], JobRow::from_row).map_err(internal)?;
+        let mut active = Vec::new();
+        let mut unclaimed = Vec::new();
+        for row in rows {
+            let row = row.map_err(internal)?;
+            let running = row.status == "running";
+            let job = self.job_json(row)?;
+            if running {
+                active.push(job);
+            } else {
+                unclaimed.push(job);
+            }
+        }
+        active.reverse();
+        Ok(Json(match filter {
+            "active" => json!({"jobs":active}),
+            "unclaimed" => json!({"jobs":unclaimed}),
+            _ => json!({"active":active,"unclaimed":unclaimed}),
+        }))
+    }
+
+    fn find_by_generation_json(&self, generation_id: &str, chat_id: Option<&str>) -> JsonResult {
+        let row_opt = {
+            let db = self.db.lock().expect("model_jobs db");
+            if let Some(chat) = chat_id {
+                db.query_row(
+                    "SELECT * FROM model_jobs WHERE generation_id = ?1 AND chat_id = ?2 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![generation_id, chat],
+                    JobRow::from_row,
+                )
+                .optional()
+                .map_err(internal)?
+            } else {
+                db.query_row(
+                    "SELECT * FROM model_jobs WHERE generation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [generation_id],
+                    JobRow::from_row,
+                )
+                .optional()
+                .map_err(internal)?
+            }
+        };
+        let jobs = match row_opt {
+            Some(row) => vec![self.job_json(row)?],
+            None => Vec::new(),
+        };
+        Ok(Json(json!({ "jobs": jobs })))
     }
 
     pub fn checkpoint_and_close_info(&self) {
@@ -298,6 +458,7 @@ impl ModelJobsManager {
 struct JobRow {
     id: String,
     chat_id: String,
+    char_id: Option<String>,
     generation_id: Option<String>,
     adapter_kind: Option<String>,
     model: Option<String>,
@@ -321,26 +482,27 @@ struct JobRow {
 impl JobRow {
     fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
-            id: r.get(0)?,
-            chat_id: r.get(1)?,
-            generation_id: r.get(2)?,
-            adapter_kind: r.get(3)?,
-            model: r.get(4)?,
-            model_label: r.get(5)?,
-            target_origin: r.get(6)?,
-            kind: r.get(7)?,
-            streaming: r.get(8)?,
-            input_tokens: r.get(9)?,
-            output_tokens: r.get(10)?,
-            max_context: r.get(11)?,
-            status: r.get(12)?,
-            upstream_status: r.get(13)?,
-            content_type: r.get(14)?,
-            error: r.get(15)?,
-            created_at: r.get(16)?,
-            ended_at: r.get(17)?,
-            bytes: r.get(18)?,
-            claimed: r.get(19)?,
+            id: r.get("id")?,
+            chat_id: r.get("chat_id")?,
+            char_id: r.get("char_id")?,
+            generation_id: r.get("generation_id")?,
+            adapter_kind: r.get("adapter_kind")?,
+            model: r.get("model")?,
+            model_label: r.get("model_label")?,
+            target_origin: r.get("target_origin")?,
+            kind: r.get("kind")?,
+            streaming: r.get("streaming")?,
+            input_tokens: r.get("input_tokens")?,
+            output_tokens: r.get("output_tokens")?,
+            max_context: r.get("max_context")?,
+            status: r.get("status")?,
+            upstream_status: r.get("upstream_status")?,
+            content_type: r.get("content_type")?,
+            error: r.get("error")?,
+            created_at: r.get("created_at")?,
+            ended_at: r.get("ended_at")?,
+            bytes: r.get("bytes")?,
+            claimed: r.get("claimed")?,
         })
     }
 
@@ -362,6 +524,9 @@ impl JobRow {
                 .map(|s| Value::String(s.clone()))
                 .unwrap_or(Value::Null),
         );
+        if let Some(id) = &self.char_id {
+            map.insert("ownerCharId".into(), json!(id));
+        }
         if let Some(m) = &self.model {
             map.insert("model".to_string(), Value::String(m.clone()));
         }
@@ -390,7 +555,10 @@ impl JobRow {
         if let Some(err) = &self.error {
             map.insert("error".to_string(), Value::String(err.clone()));
         }
-        map.insert("createdAt".to_string(), Value::Number(self.created_at.into()));
+        map.insert(
+            "createdAt".to_string(),
+            Value::Number(self.created_at.into()),
+        );
         if let Some(ea) = self.ended_at {
             map.insert("endedAt".to_string(), Value::Number(ea.into()));
         }
@@ -414,10 +582,8 @@ pub async fn post_model_jobs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
+) -> JsonResult {
+    check_auth(&state, &headers)?;
     let mgr = &state.model_jobs;
 
     let chat_id = body
@@ -426,11 +592,10 @@ pub async fn post_model_jobs(
         .unwrap_or("")
         .to_string();
     if chat_id.is_empty() {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "chatId is required" })),
-        )
-            .into_response();
+        ));
     }
 
     let target_url = body
@@ -442,11 +607,10 @@ pub async fn post_model_jobs(
     let parsed_target = match Url::parse(&target_url) {
         Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
         _ => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Invalid target URL" })),
-            )
-                .into_response();
+            ));
         }
     };
     let host_no_brackets = parsed_target
@@ -460,11 +624,10 @@ pub async fn post_model_jobs(
         host_no_brackets.as_str(),
         "169.254.169.254" | "::ffff:169.254.169.254" | "::ffff:a9fe:a9fe"
     ) {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Invalid target URL" })),
-        )
-            .into_response();
+        ));
     }
 
     let method = body
@@ -473,22 +636,20 @@ pub async fn post_model_jobs(
         .unwrap_or("POST")
         .to_ascii_uppercase();
     if method != "POST" {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Invalid method" })),
-        )
-            .into_response();
+        ));
     }
 
     let body_bytes: Option<Vec<u8>> = match body.get("body") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_bytes().to_vec()),
         Some(_) => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Body must be a string" })),
-            )
-                .into_response();
+            ));
         }
     };
 
@@ -545,309 +706,273 @@ pub async fn post_model_jobs(
         .filter(|n| n.is_finite())
         .map(|n| n.round().max(0.0) as i64);
     let timeout_ms = normalize_timeout_ms(body.get("timeoutMs").and_then(|v| v.as_f64()));
-    let upstream_headers = normalize_upstream_headers(body.get("headers").and_then(|v| v.as_object()));
+    let upstream_headers =
+        normalize_upstream_headers(body.get("headers").and_then(|v| v.as_object()));
 
+    let char_id = body
+        .get("ownerCharId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     let job_id = uuid::Uuid::new_v4().to_string();
-    {
-        let db = mgr.db.lock().expect("model_jobs db");
-        if kind == "main" {
-            let existing: Option<(String, Option<String>)> = db
-                .query_row(
-                    "SELECT id, generation_id FROM model_jobs WHERE chat_id = ?1 AND status = 'running' AND kind = 'main' LIMIT 1",
-                    params![chat_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            if let Some((eid, egen)) = existing {
-                return (
+    let handle = Arc::new(ActiveJobHandle {
+        progress: Mutex::new(Progress::default()),
+        abort: Notify::new(),
+        events: watch::channel(()).0,
+    });
+    let file = {
+        let mut db = mgr.db.lock().expect("model_jobs db");
+        if let Some(gen_id) = generation_id.as_deref().filter(|s| !s.is_empty()) {
+            if mgr.is_generation_cancelled(gen_id, &chat_id, char_id) {
+                return Err((
                     StatusCode::CONFLICT,
                     Json(json!({
-                        "error": "A job is already running for this chat",
-                        "jobId": eid,
-                        "generationId": egen
+                        "error": "Generation was already cancelled",
+                        "aborted": true
                     })),
-                )
-                    .into_response();
+                ));
             }
         }
-        if let Err(e) = db.execute(
-            "INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, \
-             target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'running', ?13)",
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        if kind == "main" {
+            let existing = tx.query_row(
+                "SELECT id, generation_id, chat_id FROM model_jobs
+                 WHERE kind = 'main' AND status = 'running' AND (chat_id = ?1 OR char_id = ?2) LIMIT 1",
+                params![chat_id, char_id],
+                |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,String>(2)?)),
+            ).optional().map_err(internal)?;
+            if let Some((id, generation, chat)) = existing {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error":"A job is already running for this chat or character",
+                        "jobId":id, "generationId":generation, "chatId":chat
+                    })),
+                ));
+            }
+        }
+        tx.execute(
+            "INSERT INTO model_jobs (id, chat_id, char_id, generation_id, adapter_kind, model,
+             model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context,
+             status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)",
             params![
                 job_id,
                 chat_id,
+                char_id,
                 generation_id,
                 adapter_kind,
                 model,
                 model_label,
                 target_origin,
                 kind,
-                if streaming { 1 } else { 0 },
+                streaming,
                 input_tokens,
                 output_tokens,
                 max_context,
                 now_ms()
             ],
-        ) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Failed to create job: {e}") })),
-            )
-                .into_response();
+        )
+        .map_err(internal)?;
+        // A journal failure rolls back the admission before any reader can discover it.
+        let path = mgr.journal_path(&job_id);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| internal(format!("Failed to create job journal: {e}")))?;
+        if let Err(error) = tx.commit() {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(internal(error));
         }
-    }
-
-    if let Err(e) = File::create(mgr.journal_path(&job_id)) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed to create job journal: {e}") })),
-        )
-            .into_response();
-    }
-
-    let aborted = Arc::new(AtomicBool::new(false));
-    let abort_notify = Arc::new(Notify::new());
-    let bytes_written = Arc::new(AtomicUsize::new(0));
-    let waiter_notify = Arc::new(Notify::new());
-
-    {
-        let mut active = mgr.active_jobs.lock().expect("active_jobs");
-        active.insert(
-            job_id.clone(),
-            ActiveJobHandle {
-                aborted: Arc::clone(&aborted),
-                abort_notify: Arc::clone(&abort_notify),
-                bytes_written: Arc::clone(&bytes_written),
-                waiter_notify: Arc::clone(&waiter_notify),
-            },
-        );
-    }
-
-    let mgr_run = Arc::clone(mgr);
-    let job_id_run = job_id.clone();
-    tokio::spawn(async move {
-        run_model_job(
-            mgr_run,
-            job_id_run,
-            target_url,
-            upstream_headers,
-            body_bytes,
-            timeout_ms,
-            aborted,
-            abort_notify,
-            bytes_written,
-            waiter_notify,
-        )
-        .await;
-    });
-
-    (StatusCode::OK, Json(json!({ "jobId": job_id }))).into_response()
+        mgr.active_jobs
+            .lock()
+            .expect("active jobs")
+            .insert(job_id.clone(), handle.clone());
+        file
+    };
+    tokio::spawn(run_model_job(
+        mgr.clone(),
+        job_id.clone(),
+        file,
+        handle,
+        target_url,
+        upstream_headers,
+        body_bytes,
+        timeout_ms,
+    ));
+    Ok(Json(json!({ "jobId": job_id })))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_model_job(
     mgr: Arc<ModelJobsManager>,
     job_id: String,
+    mut file: File,
+    handle: Arc<ActiveJobHandle>,
     target_url: String,
     headers: HeaderMap,
     body_bytes: Option<Vec<u8>>,
     timeout_ms: u64,
-    aborted: Arc<AtomicBool>,
-    abort_notify: Arc<Notify>,
-    bytes_written: Arc<AtomicUsize>,
-    waiter_notify: Arc<Notify>,
 ) {
-    let journal_path = mgr.journal_path(&job_id);
-    let mut file_opt = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&journal_path)
-        .ok();
-
-    let mut req = mgr.client.request(Method::POST, &target_url).headers(headers);
+    let mut req = mgr
+        .client
+        .request(Method::POST, &target_url)
+        .headers(headers);
     if let Some(b) = body_bytes {
         req = req.body(b);
     }
-
-    let timeout_fut = tokio::time::sleep(Duration::from_millis(timeout_ms));
-    tokio::pin!(timeout_fut);
-
-    let outcome: Result<(), (bool, String)> = async {
-        let mut file = file_opt
-            .take()
-            .ok_or_else(|| (false, "Failed to open job journal".to_string()))?;
-
-        let resp = tokio::select! {
-            r = req.send() => r.map_err(|e| (false, e.to_string()))?,
-            _ = abort_notify.notified() => return Err((true, "Model job aborted".to_string())),
-            _ = &mut timeout_fut => return Err((false, format!("Upstream request timed out after {timeout_ms}ms"))),
-        };
-
-        let upstream_status = resp.status().as_u16() as i64;
+    let idle_timeout = Duration::from_millis(timeout_ms);
+    let relay = async {
+        let resp = tokio::time::timeout(idle_timeout, req.send())
+            .await
+            .map_err(|_| format!("Upstream request timed out after {timeout_ms}ms"))?
+            .map_err(|e| e.to_string())?;
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        if let Ok(db) = mgr.db.lock() {
-            let _ = db.execute(
-                "UPDATE model_jobs SET upstream_status = ?1, content_type = ?2 WHERE id = ?3",
-                params![upstream_status, content_type, job_id],
-            );
-        }
-        waiter_notify.notify_waiters();
-
+            .and_then(|v| v.to_str().ok());
+        mgr.db.lock().expect("model_jobs db").execute(
+            "UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ? AND status = 'running'",
+            params![resp.status().as_u16(), content_type, job_id],
+        ).map_err(|e| e.to_string())?;
+        handle.events.send_replace(());
         let mut stream = resp.bytes_stream();
         loop {
-            if aborted.load(Ordering::Relaxed) {
-                return Err((true, "Model job aborted".to_string()));
-            }
-            let next_item = tokio::select! {
-                item = stream.next() => item,
-                _ = abort_notify.notified() => return Err((true, "Model job aborted".to_string())),
-                _ = &mut timeout_fut => return Err((false, format!("Upstream request timed out after {timeout_ms}ms"))),
-            };
-            let Some(chunk_res) = next_item else {
+            let next_chunk = tokio::time::timeout(idle_timeout, stream.next())
+                .await
+                .map_err(|_| format!("Upstream request timed out after {timeout_ms}ms"))?;
+            let Some(chunk) = next_chunk else {
                 break;
             };
-            let chunk = chunk_res.map_err(|e| (false, e.to_string()))?;
-            if chunk.is_empty() {
-                continue;
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            let mut progress = handle.progress.lock().expect("job progress");
+            if progress.aborted {
+                break;
             }
-            let cur_total = bytes_written.load(Ordering::Relaxed);
-            if cur_total + chunk.len() > MODEL_JOB_MAX_JOURNAL_BYTES {
-                return Err((
-                    false,
-                    format!("Model job journal exceeded max size ({MODEL_JOB_MAX_JOURNAL_BYTES} bytes)"),
+            if chunk.len() > MODEL_JOB_MAX_JOURNAL_BYTES - progress.bytes {
+                return Err(format!(
+                    "Model job journal exceeded max size ({MODEL_JOB_MAX_JOURNAL_BYTES} bytes)"
                 ));
             }
-            file.write_all(&chunk).map_err(|e| (false, e.to_string()))?;
-            file.flush().map_err(|e| (false, e.to_string()))?;
-            bytes_written.fetch_add(chunk.len(), Ordering::Relaxed);
-            waiter_notify.notify_waiters();
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            progress.bytes += chunk.len();
+            handle.events.send_replace(());
         }
-        let _ = file.flush();
         Ok(())
-    }
-    .await;
-
-    let (status, error_msg) = match outcome {
-        Ok(()) => {
-            if aborted.load(Ordering::Relaxed) {
-                ("aborted", None)
-            } else {
-                ("done", None)
-            }
-        }
-        Err((is_abort, msg)) => {
-            if is_abort || aborted.load(Ordering::Relaxed) {
-                ("aborted", None)
-            } else {
-                ("failed", Some(msg))
-            }
-        }
     };
-
-    let final_bytes = bytes_written.load(Ordering::Relaxed) as i64;
-    if let Ok(db) = mgr.db.lock() {
-        let _ = db.execute(
-            "UPDATE model_jobs SET status = ?1, error = ?2, ended_at = ?3, bytes = ?4 WHERE id = ?5",
-            params![status, error_msg, now_ms(), final_bytes, job_id],
-        );
+    let outcome = tokio::select! {
+        biased;
+        // notify_one retains the permit even if cancellation precedes this select.
+        _ = handle.abort.notified() => Ok(()),
+        result = relay => result,
+    };
+    drop(file);
+    let mut delay = Duration::from_millis(100);
+    loop {
+        {
+            let db = mgr.db.lock().expect("model_jobs db");
+            let mut progress = handle.progress.lock().expect("job progress");
+            let status = if outcome.is_ok() { "done" } else { "failed" };
+            match db.execute(
+                "UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ?
+                 WHERE id = ? AND status = 'running'",
+                params![
+                    status,
+                    outcome.as_ref().err(),
+                    now_ms(),
+                    progress.bytes,
+                    job_id
+                ],
+            ) {
+                Ok(_) => {
+                    mgr.active_jobs.lock().expect("active jobs").remove(&job_id);
+                    handle.events.send_replace(());
+                    break;
+                }
+                Err(e) => {
+                    let message = format!("Failed to finalize model job {job_id}: {e}");
+                    eprintln!("{message}");
+                    progress.finalize_error = Some(message);
+                    handle.events.send_replace(());
+                }
+            }
+        }
+        // Keep ownership and expose the persistence error until the database recovers.
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
-    if let Ok(mut active) = mgr.active_jobs.lock() {
-        active.remove(&job_id);
-    }
-    waiter_notify.notify_waiters();
 }
 
 pub async fn get_model_jobs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    if let Some(gen_id) = query
+        .get("generationId")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        let chat_id = query
+            .get("chatId")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty());
+        return state.model_jobs.find_by_generation_json(gen_id, chat_id);
     }
-    let filter = if query.contains_key("active") && !query["active"].is_empty() {
+    let filter = if query.get("snapshot").is_some_and(|v| v == "1") {
+        "snapshot"
+    } else if query.get("active").is_some_and(|v| !v.is_empty()) {
         "active"
-    } else if query.contains_key("unclaimed") && !query["unclaimed"].is_empty() {
+    } else if query.get("unclaimed").is_some_and(|v| !v.is_empty()) {
         "unclaimed"
     } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "active=1 or unclaimed=1 filter is required" })),
-        )
-            .into_response();
+        ""
     };
-    let jobs = state.model_jobs.list_jobs_json(filter).unwrap_or_default();
-    (StatusCode::OK, Json(json!({ "jobs": jobs }))).into_response()
+    state.model_jobs.list_jobs_json(filter)
 }
 
 pub async fn get_model_job_by_id(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    match state.model_jobs.get_job_json(&id) {
-        Some(job) => (StatusCode::OK, Json(job)).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Job not found" })),
-        )
-            .into_response(),
-    }
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let mgr = &state.model_jobs;
+    mgr.job_json(mgr.get_job_row(&id)?).map(Json)
 }
 
 pub async fn get_model_job_stream(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
+) -> Result<Response, ApiError> {
+    check_auth(&state, &headers)?;
     let mgr = Arc::clone(&state.model_jobs);
-    let mut row = match mgr.get_job_row(&id) {
-        Some(r) => r,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Job not found" })),
-            )
-                .into_response();
-        }
-    };
-
-    while row.status == "running" && row.upstream_status.is_none() {
-        let notify_opt = mgr
-            .active_jobs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&id).map(|h| Arc::clone(&h.waiter_notify)));
-        let Some(notify) = notify_opt else {
-            break;
-        };
-        let _ = tokio::time::timeout(Duration::from_millis(25), notify.notified()).await;
-        match mgr.get_job_row(&id) {
-            Some(r) => row = r,
-            None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": "Job not found" })),
-                )
-                    .into_response();
+    let mut row = mgr.get_job_row(&id)?;
+    let mut events = mgr.active(&id).map(|h| h.events.subscribe());
+    if row.status == "running" {
+        loop {
+            // Subscribe before reading so a header or final update cannot slip past us.
+            row = mgr.get_job_row(&id)?;
+            if let Some(handle) = mgr.active(&id) {
+                if let Some(error) = &handle.progress.lock().expect("job progress").finalize_error {
+                    return Err(internal(error));
+                }
             }
+            if row.status != "running" || row.upstream_status.is_some() {
+                break;
+            }
+            let Some(rx) = events.as_mut() else { break };
+            let _ = tokio::time::timeout(
+                Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS),
+                rx.changed(),
+            )
+            .await;
         }
     }
-
     let mut resp_headers = HeaderMap::new();
     let ct = row
         .content_type
@@ -876,226 +1001,565 @@ pub async fn get_model_job_stream(
         }
     }
 
-    let journal_path = mgr.journal_path(&id);
-    if !journal_path.exists() {
-        return (StatusCode::OK, resp_headers, Body::empty()).into_response();
-    }
-
+    let mut file = match File::open(mgr.journal_path(&id)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((StatusCode::OK, resp_headers, Body::empty()).into_response());
+        }
+        Err(e) => return Err(internal(e)),
+    };
     let (tx, rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
-        let mut file = match File::open(&journal_path) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let mut offset: u64 = 0;
-        let mut saw_terminal = false;
         let mut buf = vec![0u8; 64 * 1024];
-
         loop {
-            if file.seek(SeekFrom::Start(offset)).is_err() {
+            // Observe ownership before reading. A terminal writer has already closed its file.
+            let active = mgr.active(&id);
+            if let Some(error) = active.as_ref().and_then(|h| {
+                h.progress
+                    .lock()
+                    .expect("job progress")
+                    .finalize_error
+                    .clone()
+            }) {
+                let _ = tx.send(Err(std::io::Error::other(error))).await;
                 break;
             }
             match file.read(&mut buf) {
-                Ok(n) if n > 0 => {
-                    offset += n as u64;
-                    let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
-                    if tx.send(Ok(chunk)).await.is_err() {
+                Ok(0) if active.is_none() => break,
+                Ok(0) => {
+                    let Some(rx) = events.as_mut() else { break };
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        _ = tokio::time::timeout(Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS), rx.changed()) => {}
+                    }
+                }
+                Ok(n) => {
+                    if tx
+                        .send(Ok(bytes::Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
-                    continue;
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
             }
-            if saw_terminal {
-                break;
-            }
-            let notify_opt = mgr
-                .active_jobs
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&id).map(|h| Arc::clone(&h.waiter_notify)));
-            let Some(notify) = notify_opt else {
-                saw_terminal = true;
-                continue;
-            };
-            let _ = tokio::time::timeout(
-                Duration::from_millis(MODEL_JOB_TAIL_FALLBACK_MS),
-                notify.notified(),
-            )
-            .await;
         }
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
-    (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
+    Ok((StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response())
 }
 
 pub async fn post_model_job_claim(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    let Some(row) = state.model_jobs.get_job_row(&id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Job not found" })),
-        )
-            .into_response();
+    body: Bytes,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+    let claim_reason = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    let claim_owner_char_id = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("ownerCharId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let (kind, chat_id, char_id) = {
+        let db = state.model_jobs.db.lock().expect("model_jobs db");
+        let row: Option<(String, String, String, Option<String>)> = db
+            .query_row(
+                "SELECT status, kind, chat_id, char_id FROM model_jobs WHERE id = ?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((status, kind, chat_id, char_id)) = row else {
+            return Err(not_found());
+        };
+        if let Some(handle) = state.model_jobs.active(&id) {
+            if let Some(error) = &handle.progress.lock().expect("job progress").finalize_error {
+                return Err(internal(error));
+            }
+        }
+        if status == "running" {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Job is still running" })),
+            ));
+        }
+        (kind, chat_id, char_id)
     };
-    if row.status == "running" {
-        return (
+    crate::chat_store::flush_pending_db_for_claim(
+        &state,
+        kind == "main",
+        char_id.as_deref(),
+        &chat_id,
+        claim_reason.as_deref(),
+        claim_owner_char_id.as_deref(),
+    )
+    .await
+    .map_err(|(code, err_code, msg)| {
+        let mut body = json!({ "error": msg });
+        if let Some(c) = err_code {
+            body["code"] = json!(c);
+        }
+        (code, Json(body))
+    })?;
+
+    let db = state.model_jobs.db.lock().expect("model_jobs db");
+    if db
+        .execute(
+            "UPDATE model_jobs SET claimed = 1 WHERE id = ? AND status != 'running'",
+            [&id],
+        )
+        .map_err(internal)?
+        == 0
+    {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_jobs WHERE id = ?)",
+                [&id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !exists {
+            return Err(not_found());
+        }
+        if let Some(handle) = state.model_jobs.active(&id) {
+            if let Some(error) = &handle.progress.lock().expect("job progress").finalize_error {
+                return Err(internal(error));
+            }
+        }
+        return Err((
             StatusCode::CONFLICT,
             Json(json!({ "error": "Job is still running" })),
+        ));
+    }
+    Ok(Json(json!({ "success": true })))
+}
+
+fn cancel_or_delete(mgr: &ModelJobsManager, id: &str, delete_terminal: bool) -> JsonResult {
+    let mut db = mgr.db.lock().expect("model_jobs db");
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    let status: String = tx
+        .query_row("SELECT status FROM model_jobs WHERE id = ?", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(not_found)?;
+    if status == "running" {
+        let handle = mgr.active(id);
+        let mut progress = handle
+            .as_ref()
+            .map(|h| h.progress.lock().expect("job progress"));
+        tx.execute(
+            "UPDATE model_jobs SET status = 'aborted', ended_at = ?, bytes = ? WHERE id = ?",
+            params![now_ms(), progress.as_ref().map_or(0, |p| p.bytes), id],
         )
-            .into_response();
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        if let Some(p) = &mut progress {
+            p.aborted = true;
+            p.finalize_error = None;
+        }
+        if let Some(h) = &handle {
+            h.abort.notify_one();
+            h.events.send_replace(());
+        }
+        return Ok(Json(if delete_terminal {
+            json!({"success":true, "aborted":true})
+        } else {
+            json!({"success":true, "status":"aborted", "aborted":true})
+        }));
     }
-    if let Ok(db) = state.model_jobs.db.lock() {
-        let _ = db.execute("UPDATE model_jobs SET claimed = 1 WHERE id = ?1", params![id]);
+    if delete_terminal {
+        tx.execute("DELETE FROM model_jobs WHERE id = ?", [id])
+            .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        if let Err(e) = fs::remove_file(mgr.journal_path(id)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[ModelJobs] failed to remove journal for {id}: {e}");
+            }
+        }
+        return Ok(Json(json!({"success":true, "deleted":true})));
     }
-    (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+    Ok(Json(
+        json!({"success":true, "status":status, "aborted":false}),
+    ))
+}
+
+pub async fn post_model_job_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    cancel_or_delete(&state.model_jobs, &id, false)
+}
+
+pub async fn post_model_job_cancel_by_generation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let generation_id = body
+        .get("generationId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "generationId and chatId are required" })),
+            )
+        })?;
+    let chat_id = body
+        .get("chatId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "generationId and chatId are required" })),
+            )
+        })?;
+    let owner_char_id = body
+        .get("ownerCharId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty());
+
+    let mgr = &state.model_jobs;
+    let aborted_ids = {
+        let mut db = mgr.db.lock().expect("model_jobs db");
+        mgr.record_cancelled_generation(generation_id, chat_id, owner_char_id);
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let ids: Vec<String> = if let Some(char_id) = owner_char_id {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id FROM model_jobs WHERE status = 'running' AND generation_id = ?1 AND chat_id = ?2 AND char_id = ?3",
+                )
+                .map_err(internal)?;
+            stmt.query_map(params![generation_id, chat_id, char_id], |r| r.get(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(internal)?
+        } else {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id FROM model_jobs WHERE status = 'running' AND generation_id = ?1 AND chat_id = ?2",
+                )
+                .map_err(internal)?;
+            stmt.query_map(params![generation_id, chat_id], |r| r.get(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(internal)?
+        };
+        let ended_at = now_ms();
+        for id in &ids {
+            let bytes = mgr
+                .active(id)
+                .map(|h| h.progress.lock().expect("job progress").bytes)
+                .unwrap_or(0);
+            tx.execute(
+                "UPDATE model_jobs SET status = 'aborted', ended_at = ?, bytes = ? WHERE id = ? AND status = 'running'",
+                params![ended_at, bytes, id],
+            )
+            .map_err(internal)?;
+        }
+        tx.commit().map_err(internal)?;
+        ids
+    };
+
+    for id in &aborted_ids {
+        if let Some(handle) = mgr.active(id) {
+            {
+                let mut progress = handle.progress.lock().expect("job progress");
+                progress.aborted = true;
+                progress.finalize_error = None;
+            }
+            handle.abort.notify_one();
+            handle.events.send_replace(());
+        }
+    }
+
+    Ok(Json(json!({
+        "success": true,
+        "aborted": aborted_ids.len(),
+        "abortedIds": aborted_ids,
+    })))
 }
 
 pub async fn delete_model_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    if state.model_jobs.get_job_row(&id).is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Job not found" })),
-        )
-            .into_response();
-    }
-    let active_opt = state
-        .model_jobs
-        .active_jobs
-        .lock()
-        .ok()
-        .and_then(|m| {
-            m.get(&id)
-                .map(|h| (Arc::clone(&h.aborted), Arc::clone(&h.abort_notify)))
-        });
-    if let Some((aborted, notify)) = active_opt {
-        aborted.store(true, Ordering::Relaxed);
-        notify.notify_waiters();
-        return (
-            StatusCode::OK,
-            Json(json!({ "success": true, "aborted": true })),
-        )
-            .into_response();
-    }
-    if let Ok(db) = state.model_jobs.db.lock() {
-        let _ = db.execute("DELETE FROM model_jobs WHERE id = ?1", params![id]);
-    }
-    let _ = fs::remove_file(state.model_jobs.journal_path(&id));
-    (
-        StatusCode::OK,
-        Json(json!({ "success": true, "deleted": true })),
-    )
-        .into_response()
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    cancel_or_delete(&state.model_jobs, &id, true)
 }
 
 pub async fn post_pending_sends(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    let chat_id = body
-        .get("chatId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if chat_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "chatId is required" })),
-        )
-            .into_response();
-    }
-    let gen_id = body
-        .get("generationId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    if let Ok(db) = state.model_jobs.db.lock() {
-        let _ = db.execute(
-            "INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at",
-            params![chat_id, gen_id, now_ms()],
-        );
-    }
-    (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let chat_id = body["chatId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"chatId is required"})),
+            )
+        })?;
+    let owner_char_id = body["ownerCharId"].as_str().filter(|s| !s.is_empty()).unwrap_or("");
+    let user_message_id = body["userMessageId"].as_str().filter(|s| !s.is_empty());
+    state.model_jobs.db.lock().expect("model_jobs db").execute(
+        "INSERT INTO pending_sends (chat_id, char_id, generation_id, user_message_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(chat_id, char_id) DO UPDATE SET generation_id = excluded.generation_id, user_message_id = excluded.user_message_id, created_at = excluded.created_at",
+        params![chat_id, owner_char_id, body["generationId"].as_str(), user_message_id, now_ms()],
+    ).map_err(internal)?;
+    Ok(Json(json!({ "success": true })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingListQuery {
+    chat_id: Option<String>,
+    owner_char_id: Option<String>,
+    generation_id: Option<String>,
+    user_message_id: Option<String>,
 }
 
 pub async fn get_pending_sends(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    let mut pending = Vec::new();
-    if let Ok(db) = state.model_jobs.db.lock() {
-        if let Ok(mut stmt) = db.prepare_cached(
-            "SELECT chat_id, generation_id, created_at FROM pending_sends ORDER BY created_at ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok(json!({
-                    "chatId": r.get::<_, String>(0)?,
-                    "generationId": r.get::<_, Option<String>>(1)?,
-                    "createdAt": r.get::<_, i64>(2)?,
-                }))
-            }) {
-                pending = rows.flatten().collect();
-            }
+    Query(query): Query<PendingListQuery>,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let chat_filter = query.chat_id.as_deref().filter(|s| !s.is_empty());
+    let owner_filter = query.owner_char_id.as_deref();
+    let gen_filter = query.generation_id.as_deref().filter(|s| !s.is_empty());
+    let msg_filter = query.user_message_id.as_deref().filter(|s| !s.is_empty());
+    let db = state.model_jobs.db.lock().expect("model_jobs db");
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT chat_id, generation_id, char_id, user_message_id, created_at
+             FROM pending_sends
+             WHERE (?1 IS NULL OR chat_id = ?1)
+               AND (?2 IS NULL OR char_id = ?2)
+               AND (?3 IS NULL OR generation_id = ?3)
+               AND (?4 IS NULL OR user_message_id = ?4)
+             ORDER BY created_at ASC",
+        )
+        .map_err(internal)?;
+    let pending = stmt
+        .query_map(params![chat_filter, owner_filter, gen_filter, msg_filter], |r| {
+            let char_id: String = r.get(2)?;
+            let owner = (!char_id.is_empty()).then_some(char_id);
+            Ok(json!({
+                "chatId": r.get::<_, String>(0)?,
+                "generationId": r.get::<_, Option<String>>(1)?,
+                "ownerCharId": owner,
+                "userMessageId": r.get::<_, Option<String>>(3)?,
+                "createdAt": r.get::<_, i64>(4)?,
+            }))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(internal)?;
+    Ok(Json(json!({"pendingSends":pending})))
+}
+
+fn take_pending_send(
+    mgr: &ModelJobsManager,
+    chat: &str,
+    generation: Option<&str>,
+    owner_char_id: Option<&str>,
+    user_message_id: Option<&str>,
+    created_at: Option<i64>,
+) -> Result<bool, ApiError> {
+    let changed = mgr
+        .db
+        .lock()
+        .expect("model_jobs db")
+        .execute(
+            "DELETE FROM pending_sends \
+             WHERE chat_id = ?1 \
+               AND (?2 IS NULL OR (?2 = '' AND (generation_id IS NULL OR generation_id = '')) OR (?2 <> '' AND generation_id = ?2)) \
+               AND (?3 IS NULL OR char_id = ?3) \
+               AND (?4 IS NULL OR (?4 = '' AND (user_message_id IS NULL OR user_message_id = '')) OR (?4 <> '' AND user_message_id = ?4)) \
+               AND (?5 IS NULL OR created_at = ?5)",
+            params![chat, generation, owner_char_id, user_message_id, created_at],
+        )
+        .map_err(internal)?;
+    Ok(changed != 0)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPredicate {
+    generation_id: Option<String>,
+    owner_char_id: Option<String>,
+    user_message_id: Option<String>,
+    created_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingClaimBody {
+    generation_id: Option<String>,
+    owner_char_id: Option<String>,
+    user_message_id: Option<String>,
+    created_at: Option<Value>,
+}
+
+fn parse_created_at_str(raw: Option<&str>) -> Result<Option<i64>, ApiError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(v) = s.parse::<i64>() {
+            return Ok(Some(v));
         }
     }
-    (StatusCode::OK, Json(json!({ "pendingSends": pending }))).into_response()
+    Err((
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": "Invalid createdAt"})),
+    ))
+}
+
+fn parse_created_at_value(raw: Option<&Value>) -> Result<Option<i64>, ApiError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    match val {
+        Value::Number(n) => {
+            if let Some(v) = n.as_i64().filter(|&v| v >= 0) {
+                Ok(Some(v))
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Invalid createdAt"})),
+                ))
+            }
+        }
+        Value::String(s) => parse_created_at_str(Some(s.as_str())),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Invalid createdAt"})),
+        )),
+    }
 }
 
 pub async fn delete_pending_send(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(chat_id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
-    }
-    if let Ok(db) = state.model_jobs.db.lock() {
-        let _ = db.execute("DELETE FROM pending_sends WHERE chat_id = ?1", params![chat_id]);
-    }
-    (StatusCode::OK, Json(json!({ "success": true }))).into_response()
+    AxumPath(chat): AxumPath<String>,
+    Query(query): Query<PendingPredicate>,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    let created_at = parse_created_at_str(query.created_at.as_deref())?;
+    let owner = query.owner_char_id.as_deref();
+    let generation = query.generation_id.as_deref();
+    let user_msg = query.user_message_id.as_deref();
+    take_pending_send(
+        &state.model_jobs,
+        &chat,
+        generation,
+        owner,
+        user_msg,
+        created_at,
+    )?;
+    Ok(Json(json!({"success":true})))
 }
 
 pub async fn post_claim_pending_send(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(chat_id): AxumPath<String>,
-) -> Response {
-    if let Err((code, err)) = check_auth(&state, &headers) {
-        return (code, err).into_response();
+    AxumPath(chat): AxumPath<String>,
+    Query(query): Query<PendingPredicate>,
+    body: bytes::Bytes,
+) -> JsonResult {
+    check_auth(&state, &headers)?;
+    // Legacy callers can send an empty body even with a JSON content type.
+    let parsed = if body.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_slice::<PendingClaimBody>(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?)
+    };
+    let query_created_at = parse_created_at_str(query.created_at.as_deref())?;
+    let body_created_at = parse_created_at_value(parsed.as_ref().and_then(|p| p.created_at.as_ref()))?;
+    if let (Some(from_body), Some(from_query)) = (body_created_at, query_created_at) {
+        if from_body != from_query {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Conflicting createdAt"})),
+            ));
+        }
     }
-    let changes = state
-        .model_jobs
-        .db
-        .lock()
-        .ok()
-        .and_then(|db| {
-            db.execute("DELETE FROM pending_sends WHERE chat_id = ?1", params![chat_id])
-                .ok()
-        })
-        .unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "claimed": changes > 0 }))).into_response()
+    let body_gen = parsed.as_ref().and_then(|p| p.generation_id.clone());
+    let query_gen = query.generation_id;
+    if let (Some(from_body), Some(from_query)) = (&body_gen, &query_gen) {
+        if from_body != from_query {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Conflicting generationId"})),
+            ));
+        }
+    }
+    let body_owner = parsed.as_ref().and_then(|p| p.owner_char_id.clone());
+    let query_owner = query.owner_char_id;
+    if let (Some(from_body), Some(from_query)) = (&body_owner, &query_owner) {
+        if from_body != from_query {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Conflicting ownerCharId"})),
+            ));
+        }
+    }
+    let body_msg = parsed.and_then(|p| p.user_message_id);
+    let query_msg = query.user_message_id;
+    if let (Some(from_body), Some(from_query)) = (&body_msg, &query_msg) {
+        if from_body != from_query {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Conflicting userMessageId"})),
+            ));
+        }
+    }
+    let generation = body_gen.or(query_gen);
+    let owner = body_owner.or(query_owner);
+    let user_msg = body_msg.or(query_msg);
+    let created_at = body_created_at.or(query_created_at);
+    let claimed = take_pending_send(
+        &state.model_jobs,
+        &chat,
+        generation.as_deref(),
+        owner.as_deref(),
+        user_msg.as_deref(),
+        created_at,
+    )?;
+    Ok(Json(json!({"claimed":claimed})))
 }

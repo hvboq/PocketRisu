@@ -4,6 +4,18 @@ import { type Message } from "src/ts/storage/database.svelte";
 import { alertConfirm } from "src/ts/alert";
 import { DBState, selectedCharID } from "src/ts/stores.svelte";
 import { language } from "src/lang";
+import { translateHTML } from "src/ts/translator/translator";
+import type { SerializableSummary } from "src/ts/process/memory/hypav3";
+
+export function translateHypaText(text: string, regenerate: boolean, signal?: AbortSignal): Promise<string> {
+  const char = DBState.db.characters[get(selectedCharID)];
+  return translateHTML(text, false, "", -1, regenerate, {
+    char,
+    chat: char?.chats?.[char.chatPage],
+    signal,
+    throwOnFailure: true,
+  });
+}
 
 export async function alertConfirmTwice(
   firstMessage: string,
@@ -140,24 +152,19 @@ export function createCategoryId(): string {
   return `cat_${Date.now()}`;
 }
 
+export function getSummaryCategoryId(categoryId: string | undefined, categoryIds: ReadonlySet<string>): string {
+  const id = categoryId ?? "";
+  return categoryIds.has(id) ? id : "";
+}
+
 export function shouldShowSummary(
-  summary: any, 
-  index: number, 
-  showImportantOnly: boolean, 
-  selectedCategoryFilter: string
+  summary: SerializableSummary,
+  showImportantOnly: boolean,
+  selectedCategoryFilter: string,
+  categoryIds: ReadonlySet<string>,
 ): boolean {
-  if (showImportantOnly && !summary.isImportant) {
-    return false;
-  }
-
-  if (selectedCategoryFilter !== "all") {
-    const summaryCategory = summary.categoryId || "";
-    if (summaryCategory !== selectedCategoryFilter) {
-      return false;
-    }
-  }
-
-  return true;
+  return (!showImportantOnly || !!summary.isImportant) &&
+    (selectedCategoryFilter === "all" || getSummaryCategoryId(summary.categoryId, categoryIds) === selectedCategoryFilter);
 }
 
 export function isGuidLike(str: string): boolean {
@@ -167,33 +174,16 @@ export function isGuidLike(str: string): boolean {
 }
 
 export function parseSelectionInput(input: string, totalCount: number): Set<number> {
-  const newSelection = new Set<number>();
-  const parts = input.split(',').map(s => s.trim()).filter(s => s);
+  const selection = new Set<number>();
+  for (const part of input.split(",")) {
+    const match = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part);
+    if (!match) continue;
 
-  for (const part of parts) {
-    if (part.includes('-')) {
-      const [startStr, endStr] = part.split('-').map(s => s.trim());
-      const start = parseInt(startStr);
-      const end = parseInt(endStr);
-
-      if (!isNaN(start) && !isNaN(end) && start <= end) {
-        for (let i = start; i <= end; i++) {
-          const index = i - 1;
-          if (index >= 0 && index < totalCount) {
-            newSelection.add(index);
-          }
-        }
-      }
-    } else {
-      const num = parseInt(part);
-      if (!isNaN(num)) {
-        const index = num - 1;
-        if (index >= 0 && index < totalCount) {
-          newSelection.add(index);
-        }
-      }
+    const start = Math.max(1, Number(match[1]));
+    const end = Math.min(totalCount, Number(match[2] ?? match[1]));
+    for (let position = start; position <= end; position++) {
+      selection.add(position - 1);
     }
   }
-
-  return newSelection;
+  return selection;
 }

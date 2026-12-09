@@ -12,12 +12,13 @@ use crate::auth::{check_active_session, check_auth};
 use crate::chat_store::{
     compute_database_etag_from_object, decode_database_with_persistent_chat_ids, flush_pending_db,
     init_chat_store_from_disk, invalidate_db_cache, strip_database_for_client,
-    REMOTE_MIGRATION_MARKER_KEY,
+    DELETED_CHAT_IDS_KEY, REMOTE_MIGRATION_MARKER_KEY, UNLISTED_CHAT_BODY_PREFIX,
+    UNLISTED_CHAT_POSTS_KEY,
 };
 use crate::db::DB_BLOB_KEY;
 use crate::http_utils::read_json_body;
 use crate::plugin_storage;
-use crate::risu_save::normalize_json;
+use crate::risu_save::{decode_risu_save_with_hooks, normalize_json};
 use crate::snapshots::{
     delete_snapshot, get_snapshot_limits, is_snapshot_key, list_snapshot_keys,
     snapshot_plugin_id, snapshot_usage, trim_snapshots_to_limits, DB_BACKUP_PREFIX,
@@ -261,7 +262,7 @@ pub async fn get_snapshots(
             }),
         ));
     }
-    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let out: Vec<Value> = list.into_iter().map(|(_, v)| v).collect();
     (StatusCode::OK, Json(json!({ "snapshots": out }))).into_response()
 }
@@ -361,22 +362,6 @@ pub async fn post_snapshots_restore(
         )
             .into_response();
     }
-    let exists_now = state
-        .db
-        .lock()
-        .expect("db lock")
-        .kv_get(&key)
-        .ok()
-        .flatten()
-        .is_some();
-    if !exists_now {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Snapshot not found" })),
-        )
-            .into_response();
-    }
-
     let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
@@ -387,6 +372,65 @@ pub async fn post_snapshots_restore(
                 Json(json!({ "error": "Another import is already in progress" })),
             )
                 .into_response();
+        }
+        let snapshot = state_task.db.lock().expect("db lock").kv_get(&key);
+        let raw = match snapshot {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "Snapshot not found" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Could not read snapshot: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        // Reject an unreadable root before replacing live data or clearing its plugin rows.
+        let validation = tokio::task::spawn_blocking(move || {
+            let mut damaged_block = None;
+            let mut on_block_error = |name: &str, kind: u8| {
+                damaged_block.get_or_insert_with(|| {
+                    if name.is_empty() {
+                        format!("Unreadable block (type {kind})")
+                    } else {
+                        format!("Missing or unreadable block {name}")
+                    }
+                });
+            };
+            let value = decode_risu_save_with_hooks::<fn(&str, u8) -> Option<Vec<u8>>, _>(
+                &raw, None, Some(&mut on_block_error),
+            )?;
+            if let Some(error) = damaged_block {
+                return Err(error);
+            }
+            value
+                .is_object()
+                .then_some(())
+                .ok_or_else(|| "Decoded database is not an object".to_string())
+        })
+        .await;
+        match validation {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": format!("Invalid database snapshot: {e}") })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Could not validate snapshot: {e}") })),
+                )
+                    .into_response();
+            }
         }
         {
             state_task
@@ -434,6 +478,9 @@ pub async fn post_snapshots_restore(
             if let Err(e) = db.with_transaction(|tx_db| {
                 tx_db.kv_copy_value(&key, DB_BLOB_KEY)?;
                 plugin_storage::restore_from(tx_db, &pid)?;
+                tx_db.kv_del(UNLISTED_CHAT_POSTS_KEY)?;
+                tx_db.kv_del_prefix(UNLISTED_CHAT_BODY_PREFIX)?;
+                tx_db.kv_del(DELETED_CHAT_IDS_KEY)?;
                 Ok(())
             }) {
                 return (

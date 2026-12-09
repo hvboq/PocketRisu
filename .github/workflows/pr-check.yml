@@ -130,11 +130,12 @@ jobs:
       - name: Clippy Rust server workspace
         run: cargo clippy --locked --manifest-path server/rust/Cargo.toml --workspace --all-targets -- -D warnings
 
-      - name: Build pocketrisu-backup and run Node <-> Rust parity gate
+      - name: Build Rust binaries and run full cross-backend parity gate
         run: |
-          cargo build --locked --manifest-path server/rust/Cargo.toml -p pocketrisu-backup
+          cargo build --locked --manifest-path server/rust/Cargo.toml --workspace
+          POCKETRISU_SERVER_BIN="$PWD/server/rust/target/debug/pocketrisu-server" \
           POCKETRISU_RUST_BACKUP_BIN="$PWD/server/rust/target/debug/pocketrisu-backup" \
-            pnpm exec vitest run --config vitest.config.compat.ts test/compat/rust-backup-interop.test.ts
+            pnpm test:compat
 
       - name: Test Tauri desktop crate (headless and desktop)
         run: |

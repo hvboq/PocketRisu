@@ -23,13 +23,14 @@ import { initMobileGesture } from "./hotkey";
 import { moduleUpdate } from "./process/modules";
 import {
     forageStorage,
+    refreshDatabaseFromServer,
     saveDb,
     setPatchSyncBaseline,
     getDbBackups,
     checkCharOrder
 } from "./globalApi.svelte";
 import { registerModelDynamic } from "./model/modellist";
-import { initModelJobRecovery } from "./process/request/jobRecovery";
+import { initModelJobRecovery, registerRecoveryDatabaseRefresher } from "./process/request/jobRecovery";
 import { convertStubsToPlaceholders } from "./storage/chatStorage";
 import { isChatStub, purgeUnsupportedGroupChats } from "./storage/database.svelte";
 
@@ -221,6 +222,7 @@ export async function loadData() {
             // responses from disconnected generations back into their chats.
             // Installs the return triggers (visibility / online) and runs the
             // first pass. Fire-and-forget — never throws, no-op without jobs.
+            registerRecoveryDatabaseRefresher(refreshDatabaseFromServer)
             initModelJobRecovery()
         } catch (error) {
             alertError(error)
@@ -434,10 +436,6 @@ async function checkNewFormat(): Promise<void> {
         return v
     }));
     
-    db.modules = db.modules.filter((v) => {
-        return v !== null && v !== undefined;
-    });
-
     db.personas = (db.personas ?? []).map((v) => {
         v.id ??= uuidv4()
         return v

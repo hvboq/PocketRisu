@@ -117,27 +117,15 @@ impl KvDb {
         F: FnOnce(&mut Self) -> Result<T, String>,
     {
         let depth = self.tx_depth;
-        self.tx_depth += 1;
         let sp = format!("pr_tx_{depth}");
+        let owns_transaction = self.conn.is_autocommit();
         self.conn
             .execute_batch(&format!("SAVEPOINT {sp};"))
             .map_err(|e| format!("begin savepoint: {e}"))?;
-        let res = f(self);
+        self.tx_depth += 1;
+        let result = f(self);
         self.tx_depth -= 1;
-        match res {
-            Ok(val) => {
-                self.conn
-                    .execute_batch(&format!("RELEASE SAVEPOINT {sp};"))
-                    .map_err(|e| format!("commit savepoint: {e}"))?;
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = self
-                    .conn
-                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
-                Err(err)
-            }
-        }
+        finish_savepoint(&self.conn, &sp, owns_transaction, result)
     }
 
     fn migrate_from_save_dir(&mut self, save_dir: &Path) -> Result<(), String> {
@@ -210,28 +198,7 @@ impl KvDb {
     pub fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), String> {
         let should_chunk = key == DB_BLOB_KEY || key.starts_with(ARCHIVE_CHUNKED_PREFIX);
         if should_chunk {
-            if value.len() > self.chunk_threshold {
-                self.conn
-                    .execute_batch("SAVEPOINT pr_chunk_put;")
-                    .map_err(|e| format!("chunk savepoint: {e}"))?;
-                let res = chunk_store::put_value(&self.conn, self.chunk_threshold, key, value);
-                match res {
-                    Ok(()) => {
-                        self.conn
-                            .execute_batch("RELEASE SAVEPOINT pr_chunk_put;")
-                            .map_err(|e| format!("release chunk savepoint: {e}"))?;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let _ = self.conn.execute_batch(
-                            "ROLLBACK TO SAVEPOINT pr_chunk_put; RELEASE SAVEPOINT pr_chunk_put;",
-                        );
-                        Err(e)
-                    }
-                }
-            } else {
-                chunk_store::put_value(&self.conn, self.chunk_threshold, key, value)
-            }
+            self.with_chunk_write(|conn| chunk_store::put_value(conn, self.chunk_threshold, key, value))
         } else {
             self.conn
                 .prepare_cached("INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)")
@@ -243,7 +210,7 @@ impl KvDb {
     }
 
     pub fn kv_del(&self, key: &str) -> Result<(), String> {
-        chunk_store::drop_value(&self.conn, key)
+        self.with_chunk_write(|conn| chunk_store::drop_value(conn, key))
     }
 
     pub fn kv_size(&self, key: &str) -> Result<Option<usize>, String> {
@@ -260,7 +227,20 @@ impl KvDb {
     }
 
     pub fn kv_copy_value(&self, src_key: &str, dst_key: &str) -> Result<(), String> {
-        chunk_store::snapshot_value(&self.conn, src_key, dst_key)
+        self.with_chunk_write(|conn| chunk_store::snapshot_value(conn, src_key, dst_key))
+    }
+
+    fn with_chunk_write<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // The value and its chunk manifest must change together, even for a raw replacement.
+        let owns_transaction = self.conn.is_autocommit();
+        self.conn
+            .execute_batch("SAVEPOINT pr_chunk_write;")
+            .map_err(|e| format!("begin chunk savepoint: {e}"))?;
+        let result = write(&self.conn);
+        finish_savepoint(&self.conn, "pr_chunk_write", owns_transaction, result)
     }
 
     pub fn kv_del_prefix(&self, prefix: &str) -> Result<(), String> {
@@ -460,6 +440,33 @@ impl KvDb {
     }
 }
 
+fn finish_savepoint<T>(
+    conn: &Connection,
+    name: &str,
+    owns_transaction: bool,
+    result: Result<T, String>,
+) -> Result<T, String> {
+    let error = match result {
+        Ok(value) => match conn.execute_batch(&format!("RELEASE SAVEPOINT {name};")) {
+            Ok(()) => return Ok(value),
+            Err(error) => format!("commit savepoint {name}: {error}"),
+        },
+        Err(error) => error,
+    };
+    // SQLite may already have rolled back the transaction after an execution error.
+    if !conn.is_autocommit() {
+        let cleanup = if owns_transaction {
+            conn.execute_batch("ROLLBACK;")
+        } else {
+            conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"))
+        };
+        if let Err(cleanup_error) = cleanup {
+            return Err(format!("{error} (rollback savepoint {name}: {cleanup_error})"));
+        }
+    }
+    Err(error)
+}
+
 pub fn prefix_range(prefix: &str) -> Option<(String, String)> {
     let mut chars = prefix.chars();
     let last = chars.next_back()?;
@@ -489,4 +496,168 @@ pub fn like_prefix(prefix: &str) -> String {
 pub fn is_hex_str(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_with_deferred_constraint() -> KvDb {
+        let db = KvDb::open_in_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (parent_id INTEGER
+                    REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+            )
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_before_next_transaction() {
+        let mut db = db_with_deferred_constraint();
+        let error = db
+            .with_transaction(|db| {
+                db.conn()
+                    .execute_batch("INSERT INTO child VALUES (1);")
+                    .unwrap();
+                db.kv_set("failed", b"pending")
+            })
+            .unwrap_err();
+
+        assert!(error.contains("FOREIGN KEY constraint failed"));
+        assert!(db.conn().is_autocommit());
+        assert_eq!(db.tx_depth, 0);
+        assert_eq!(db.kv_get("failed").unwrap(), None);
+        let children: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(children, 0);
+
+        db.with_transaction(|db| db.kv_set("next", b"saved")).unwrap();
+        assert_eq!(db.kv_get("next").unwrap().as_deref(), Some(&b"saved"[..]));
+        assert!(db.conn().is_autocommit());
+    }
+
+    #[test]
+    fn failed_chunk_commit_rolls_back_and_can_be_retried() {
+        let mut db = db_with_deferred_constraint();
+        db.set_chunk_threshold(1);
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER require_chunk_parent AFTER INSERT ON kv
+                 WHEN NEW.key = 'database/database.bin'
+                 BEGIN
+                    INSERT INTO child VALUES (1);
+                 END;",
+            )
+            .unwrap();
+
+        let error = db.kv_set(DB_BLOB_KEY, b"chunk payload").unwrap_err();
+        assert!(error.contains("FOREIGN KEY constraint failed"));
+        assert!(db.conn().is_autocommit());
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap(), None);
+        let stats = db.sqlite_stats().unwrap();
+        assert_eq!((stats.chunk_count, stats.kv_rows), (0, 0));
+
+        db.conn().execute_batch("INSERT INTO parent VALUES (1);").unwrap();
+        db.kv_set(DB_BLOB_KEY, b"chunk payload").unwrap();
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"chunk payload"[..]));
+    }
+
+    #[test]
+    fn nested_failure_rolls_back_only_its_own_savepoint() {
+        let mut db = KvDb::open_in_memory().unwrap();
+        db.with_transaction(|db| {
+            db.kv_set("before", b"outer")?;
+            let inner: Result<(), String> = db.with_transaction(|db| {
+                db.kv_set("discarded", b"inner")?;
+                Err("inner write failed".to_string())
+            });
+            assert_eq!(inner.unwrap_err(), "inner write failed");
+            assert!(!db.conn().is_autocommit());
+            db.kv_set("after", b"outer")
+        })
+        .unwrap();
+
+        assert!(db.conn().is_autocommit());
+        assert_eq!(db.kv_get("discarded").unwrap(), None);
+        assert_eq!(db.kv_get("before").unwrap().as_deref(), Some(&b"outer"[..]));
+        assert_eq!(db.kv_get("after").unwrap().as_deref(), Some(&b"outer"[..]));
+    }
+
+    fn chunked_db() -> KvDb {
+        let mut db = KvDb::open_in_memory().unwrap();
+        db.set_chunk_threshold(4);
+        db.kv_set(DB_BLOB_KEY, b"old chunks").unwrap();
+        db
+    }
+
+    #[test]
+    fn failed_raw_replacement_preserves_chunked_value() {
+        let db = chunked_db();
+        db.conn().execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON kv
+             WHEN NEW.key = 'database/database.bin'
+             BEGIN SELECT RAISE(ABORT, 'reject raw overwrite'); END;",
+        ).unwrap();
+
+        let error = db.kv_set(DB_BLOB_KEY, b"new").unwrap_err();
+        assert!(error.contains("reject raw overwrite"));
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"old chunks"[..]));
+
+        db.conn().execute_batch("DROP TRIGGER reject_write;").unwrap();
+        db.kv_set(DB_BLOB_KEY, b"new").unwrap();
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn failed_deletion_preserves_chunked_value() {
+        let db = chunked_db();
+        db.conn().execute_batch(
+            "CREATE TRIGGER reject_delete BEFORE DELETE ON kv
+             WHEN OLD.key = 'database/database.bin'
+             BEGIN SELECT RAISE(ABORT, 'reject deletion'); END;",
+        ).unwrap();
+
+        let error = db.kv_del(DB_BLOB_KEY).unwrap_err();
+        assert!(error.contains("reject deletion"));
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"old chunks"[..]));
+
+        db.conn().execute_batch("DROP TRIGGER reject_delete;").unwrap();
+        db.kv_del(DB_BLOB_KEY).unwrap();
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_snapshot_replacement_preserves_both_values() {
+        let db = chunked_db();
+        let snapshot = "database/dbbackup-1.bin";
+        db.kv_copy_value(DB_BLOB_KEY, snapshot).unwrap();
+        db.kv_set(DB_BLOB_KEY, b"new source chunks").unwrap();
+        db.conn().execute_batch(
+            "CREATE TRIGGER reject_snapshot BEFORE INSERT ON kv
+             WHEN NEW.key = 'database/dbbackup-1.bin'
+             BEGIN SELECT RAISE(ABORT, 'reject snapshot copy'); END;",
+        ).unwrap();
+
+        let error = db.kv_copy_value(DB_BLOB_KEY, snapshot).unwrap_err();
+        assert!(error.contains("reject snapshot copy"));
+        assert_eq!(db.kv_get(snapshot).unwrap().as_deref(), Some(&b"old chunks"[..]));
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"new source chunks"[..]));
+
+        db.conn().execute_batch("DROP TRIGGER reject_snapshot;").unwrap();
+        db.kv_copy_value(DB_BLOB_KEY, snapshot).unwrap();
+        assert_eq!(db.kv_get(snapshot).unwrap().as_deref(), Some(&b"new source chunks"[..]));
+    }
+
+    #[test]
+    fn copying_chunked_value_to_itself_preserves_chunks() {
+        let db = chunked_db();
+        db.kv_copy_value(DB_BLOB_KEY, DB_BLOB_KEY).unwrap();
+        assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap().as_deref(), Some(&b"old chunks"[..]));
+    }
 }

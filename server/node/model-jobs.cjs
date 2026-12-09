@@ -11,6 +11,8 @@
 
 const Database = require('better-sqlite3');
 const path = require('path');
+const { once } = require('events');
+const { finished } = require('node:stream/promises');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const http = require('http');
@@ -193,56 +195,71 @@ function createModelJobs(opts = {}) {
         );
         CREATE INDEX IF NOT EXISTS idx_model_jobs_chat ON model_jobs(chat_id, status);
     `);
-    // Pre-`kind` databases (feature-branch builds only; never shipped): add the
-    // column in place. Errors mean it already exists.
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'`);
-    } catch { /* column already present */ }
-    // Added for request-log parity on recovered jobs. `target_origin` is
-    // origin+pathname ONLY — the query string is dropped because that is where
-    // Gemini and query-auth profiles carry the API key, so the SECURITY rule
-    // above (no credentials at rest) still holds.
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN model TEXT`);
-    } catch { /* column already present */ }
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN target_origin TEXT`);
-    } catch { /* column already present */ }
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN model_label TEXT`);
-    } catch { /* column already present */ }
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN input_tokens INTEGER`);
-    } catch { /* column already present */ }
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN output_tokens INTEGER`);
-    } catch { /* column already present */ }
-    try {
-        db.exec(`ALTER TABLE model_jobs ADD COLUMN max_context INTEGER`);
-    } catch { /* column already present */ }
+    const columns = new Set(db.pragma('table_info(model_jobs)').map((column) => column.name));
+    for (const [name, definition] of [
+        ['kind', "TEXT NOT NULL DEFAULT 'main'"], ['model', 'TEXT'], ['target_origin', 'TEXT'],
+        ['model_label', 'TEXT'], ['input_tokens', 'INTEGER'], ['output_tokens', 'INTEGER'],
+        ['max_context', 'INTEGER'], ['char_id', 'TEXT']
+    ]) {
+        if (!columns.has(name)) db.exec(`ALTER TABLE model_jobs ADD COLUMN ${name} ${definition}`);
+    }
 
-    // Resumable sends: one tombstone per chat marking "a send was started here
-    // and has not concluded". Holds NO pipeline state — the send's durable
-    // ingredients live elsewhere (user message in chat data, hypa partials in
-    // hypaV3Data, the main response in the job journal). A returning client
+    // Resumable sends: one tombstone per (chat_id, char_id) marking "a send was
+    // started here and has not concluded". Holds NO pipeline state — the send's
+    // durable ingredients live elsewhere (user message in chat data, hypa partials
+    // in hypaV3Data, the main response in the job journal). A returning client
     // lists these, applies its idempotency checks, and re-runs the send when
     // the response truly never made it. See the design note §C.
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS pending_sends (
-            chat_id TEXT PRIMARY KEY,
-            generation_id TEXT,
-            created_at INTEGER NOT NULL
-        );
-    `);
+    const psInfo = db.prepare('PRAGMA table_info(pending_sends)').all();
+    if (psInfo.length === 0) {
+        db.exec(`
+            CREATE TABLE pending_sends (
+                chat_id TEXT NOT NULL,
+                char_id TEXT NOT NULL DEFAULT '',
+                generation_id TEXT,
+                user_message_id TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, char_id)
+            );
+        `);
+    } else {
+        const charCol = psInfo.find((c) => c.name === 'char_id');
+        const hasMsgCol = psInfo.some((c) => c.name === 'user_message_id');
+        if (!charCol || Number(charCol.pk) === 0 || Number(charCol.notnull) === 0 || !hasMsgCol) {
+            const charExpr = charCol ? "COALESCE(char_id, '')" : "''";
+            const msgExpr = hasMsgCol ? 'user_message_id' : 'NULL';
+            db.transaction(() => {
+                db.exec(`
+                    CREATE TABLE pending_sends_v2 (
+                        chat_id TEXT NOT NULL,
+                        char_id TEXT NOT NULL DEFAULT '',
+                        generation_id TEXT,
+                        user_message_id TEXT,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (chat_id, char_id)
+                    );
+                    INSERT OR REPLACE INTO pending_sends_v2 (chat_id, char_id, generation_id, user_message_id, created_at)
+                    SELECT chat_id, ${charExpr}, generation_id, ${msgExpr}, created_at FROM pending_sends;
+                    DROP TABLE pending_sends;
+                    ALTER TABLE pending_sends_v2 RENAME TO pending_sends;
+                `);
+            })();
+        }
+    }
 
     const stmtInsert = db.prepare(`
-        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+        INSERT INTO model_jobs (id, chat_id, char_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
-    const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
-    const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`);
-    const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ?`);
+    const stmtByGen = db.prepare(`SELECT * FROM model_jobs WHERE generation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`);
+    const stmtByGenChat = db.prepare(`SELECT * FROM model_jobs WHERE generation_id = ? AND chat_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`);
+    const stmtRunningByGenChat = db.prepare(`SELECT id, bytes FROM model_jobs WHERE status = 'running' AND generation_id = ? AND chat_id = ?`);
+    const stmtRunningByGenChatChar = db.prepare(`SELECT id, bytes FROM model_jobs WHERE status = 'running' AND generation_id = ? AND chat_id = ? AND char_id = ?`);
+    const stmtRunningForOwner = db.prepare(`SELECT id, generation_id, chat_id FROM model_jobs WHERE (chat_id = ? OR char_id = ?) AND status = 'running' AND kind = 'main' LIMIT 1`);
+    const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ? AND status = 'running'`);
+    const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ? AND status = 'running'`);
+    const stmtCancel = db.prepare("UPDATE model_jobs SET status = 'aborted', ended_at = ?, bytes = ? WHERE id = ? AND status = 'running'");
     const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ?`);
     const stmtDelete = db.prepare(`DELETE FROM model_jobs WHERE id = ?`);
     // Recovery views are MAIN-only: an aux journal is not a chat message, so
@@ -254,6 +271,11 @@ function createModelJobs(opts = {}) {
     // when more than one unclaimed job piled up for the same chat.
     const stmtListUnclaimed = db.prepare(`
         SELECT * FROM model_jobs WHERE status IN ('done', 'failed') AND claimed = 0 AND kind = 'main' ORDER BY created_at ASC
+    `);
+    const stmtSnapshot = db.prepare(`
+        SELECT * FROM model_jobs WHERE kind = 'main'
+        AND (status = 'running' OR (status IN ('done', 'failed') AND claimed = 0))
+        ORDER BY created_at ASC, rowid ASC
     `);
     const stmtMarkRunningFailed = db.prepare(`
         UPDATE model_jobs SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'
@@ -277,11 +299,34 @@ function createModelJobs(opts = {}) {
         SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?
     `);
     const stmtPendingUpsert = db.prepare(`
-        INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?, ?, ?)
-        ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at
+        INSERT INTO pending_sends (chat_id, char_id, generation_id, user_message_id, created_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, char_id) DO UPDATE SET generation_id = excluded.generation_id, user_message_id = excluded.user_message_id, created_at = excluded.created_at
     `);
-    const stmtPendingDelete = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ?`);
-    const stmtPendingList = db.prepare(`SELECT * FROM pending_sends ORDER BY created_at ASC`);
+    const stmtPendingDelete = db.prepare(`
+        DELETE FROM pending_sends
+        WHERE chat_id = ?
+          AND (
+              ? IS NULL
+              OR (? = '' AND (generation_id IS NULL OR generation_id = ''))
+              OR (? <> '' AND generation_id = ?)
+          )
+          AND (? IS NULL OR char_id = ?)
+          AND (
+              ? IS NULL
+              OR (? = '' AND (user_message_id IS NULL OR user_message_id = ''))
+              OR (? <> '' AND user_message_id = ?)
+          )
+          AND (? IS NULL OR created_at = ?)
+    `);
+    const stmtPendingList = db.prepare(`
+        SELECT chat_id, generation_id, char_id, user_message_id, created_at
+        FROM pending_sends
+        WHERE (? IS NULL OR chat_id = ?)
+          AND (? IS NULL OR char_id = ?)
+          AND (? IS NULL OR generation_id = ?)
+          AND (? IS NULL OR user_message_id = ?)
+        ORDER BY created_at ASC
+    `);
     // A pending send this old is noise (the one-shot resume window has long
     // passed); swept by the same out-of-band cleanup timer as terminal jobs.
     const stmtPendingExpired = db.prepare(`DELETE FROM pending_sends WHERE created_at < ?`);
@@ -291,6 +336,47 @@ function createModelJobs(opts = {}) {
     // (the DB `bytes` column is only finalized at job end) + a notify list of
     // waiting tail readers. Keyed by job id.
     const activeJobs = new Map();
+
+    // Bounded tombstones for out-of-order generation cancellation: if Stop lands
+    // before createJob writes to SQLite, admission rejects the late creation.
+    const cancelledGenerations = new Map();
+    const CANCELLED_GENERATION_TTL_MS = 5 * 60 * 1000;
+    const CANCELLED_GENERATION_CAP = 512;
+
+    function pruneExpiredCancelledGenerations(now = Date.now()) {
+        for (const [key, entry] of cancelledGenerations) {
+            if (now - entry.at >= CANCELLED_GENERATION_TTL_MS) cancelledGenerations.delete(key);
+        }
+    }
+
+    function evictOldestCancelledGenerations() {
+        while (cancelledGenerations.size >= CANCELLED_GENERATION_CAP) {
+            const oldestKey = cancelledGenerations.keys().next().value;
+            if (oldestKey === undefined) break;
+            cancelledGenerations.delete(oldestKey);
+        }
+    }
+
+    function cancelledGenerationKey(generationId, chatId) {
+        return `${generationId}\0${chatId}`;
+    }
+
+    function recordCancelledGeneration(generationId, chatId, ownerCharId) {
+        const now = Date.now();
+        pruneExpiredCancelledGenerations(now);
+        const key = cancelledGenerationKey(generationId, chatId);
+        // Refresh insertion order for FIFO eviction without dropping live entries on update.
+        cancelledGenerations.delete(key);
+        evictOldestCancelledGenerations();
+        cancelledGenerations.set(key, { ownerCharId: ownerCharId || null, at: now });
+    }
+
+    function isGenerationCancelled(generationId, chatId, ownerCharId) {
+        pruneExpiredCancelledGenerations();
+        const entry = cancelledGenerations.get(cancelledGenerationKey(generationId, chatId));
+        if (!entry) return false;
+        return entry.ownerCharId === null || entry.ownerCharId === (ownerCharId || null);
+    }
 
     // Wake every tail reader waiting on this job (new journal bytes, or the
     // job went terminal). Same-process signaling — no polling on the hot path.
@@ -327,9 +413,11 @@ function createModelJobs(opts = {}) {
     }
 
     function rowToJson(row, active) {
+        if (active?.finalizeError) throw active.finalizeError;
         return {
             id: row.id,
             chatId: row.chat_id,
+            ownerCharId: row.char_id ?? undefined,
             generationId: row.generation_id,
             adapterKind: row.adapter_kind,
             model: row.model ?? undefined,
@@ -367,6 +455,23 @@ function createModelJobs(opts = {}) {
         return rows.map((row) => rowToJson(row, activeJobs.get(row.id)));
     }
 
+    function findJobsByGeneration(generationId, chatId) {
+        const row = chatId
+            ? stmtByGenChat.get(generationId, chatId)
+            : stmtByGen.get(generationId);
+        return row ? [rowToJson(row, activeJobs.get(row.id))] : [];
+    }
+
+    function snapshotJobs() {
+        const active = [];
+        const unclaimed = [];
+        for (const row of stmtSnapshot.all()) {
+            const jobs = row.status === 'running' ? active : unclaimed;
+            jobs.push(rowToJson(row, activeJobs.get(row.id)));
+        }
+        return { active: active.reverse(), unclaimed };
+    }
+
     function deleteJobFiles(jobId) {
         try { fs.unlinkSync(journalPath(jobId)); } catch { /* already gone */ }
     }
@@ -387,31 +492,67 @@ function createModelJobs(opts = {}) {
     function registerPendingSend(arg) {
         const chatId = typeof arg?.chatId === 'string' ? arg.chatId : '';
         if (!chatId) return { error: 'chatId is required', httpStatus: 400 };
+        const ownerCharId = typeof arg.ownerCharId === 'string' && arg.ownerCharId ? arg.ownerCharId : '';
+        const userMessageId = typeof arg.userMessageId === 'string' && arg.userMessageId ? arg.userMessageId : null;
         stmtPendingUpsert.run(
             chatId,
+            ownerCharId,
             typeof arg.generationId === 'string' ? arg.generationId : null,
+            userMessageId,
             Date.now()
         );
         return { success: true };
     }
 
-    function clearPendingSend(chatId) {
-        stmtPendingDelete.run(chatId);
+    function parseOptionalCreatedAt(value) {
+        if (value === undefined || value === null) return null;
+        if (typeof value === 'number') {
+            return Number.isSafeInteger(value) && value >= 0 ? value : NaN;
+        }
+        if (typeof value === 'string' && /^\d+$/.test(value)) {
+            const parsed = Number(value);
+            return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : NaN;
+        }
+        return NaN;
+    }
+
+    function runPendingDelete(chatId, generationId = null, ownerCharId = null, userMessageId = null, createdAt = null) {
+        const gen = typeof generationId === 'string' ? generationId : null;
+        const owner = typeof ownerCharId === 'string' ? ownerCharId : null;
+        const msgId = typeof userMessageId === 'string' ? userMessageId : null;
+        const ts = typeof createdAt === 'number' && Number.isSafeInteger(createdAt) ? createdAt : null;
+        return stmtPendingDelete.run(
+            chatId,
+            gen, gen, gen, gen,
+            owner, owner,
+            msgId, msgId, msgId, msgId,
+            ts, ts
+        );
+    }
+
+    function clearPendingSend(chatId, generationId = null, ownerCharId = null, userMessageId = null, createdAt = null) {
+        runPendingDelete(chatId, generationId, ownerCharId, userMessageId, createdAt);
         return { success: true };
     }
 
     // Atomic take: delete-and-report in one statement, so among concurrent
     // claimers exactly one sees claimed=true — the cross-device at-most-once
     // guarantee for resuming an interrupted send.
-    function claimPendingSend(chatId) {
-        const info = stmtPendingDelete.run(chatId);
+    function claimPendingSend(chatId, generationId = null, ownerCharId = null, userMessageId = null, createdAt = null) {
+        const info = runPendingDelete(chatId, generationId, ownerCharId, userMessageId, createdAt);
         return { claimed: info.changes > 0 };
     }
 
-    function listPendingSends() {
-        return stmtPendingList.all().map((row) => ({
+    function listPendingSends(filters = {}) {
+        const chatId = typeof filters?.chatId === 'string' && filters.chatId ? filters.chatId : null;
+        const ownerCharId = typeof filters?.ownerCharId === 'string' ? filters.ownerCharId : null;
+        const generationId = typeof filters?.generationId === 'string' && filters.generationId ? filters.generationId : null;
+        const userMessageId = typeof filters?.userMessageId === 'string' && filters.userMessageId ? filters.userMessageId : null;
+        return stmtPendingList.all(chatId, chatId, ownerCharId, ownerCharId, generationId, generationId, userMessageId, userMessageId).map((row) => ({
             chatId: row.chat_id,
             generationId: row.generation_id,
+            ownerCharId: row.char_id ? row.char_id : null,
+            userMessageId: row.user_message_id ?? null,
             createdAt: row.created_at,
         }));
     }
@@ -426,14 +567,19 @@ function createModelJobs(opts = {}) {
     // Upstream consume loop. Journal writes go through a buffered write stream
     // so upstream reads are not serialized on disk latency; `bytesWritten`
     // counts bytes handed to the stream (readers read the FILE and stop at its
-    // real EOF, so the counter is display-only). Status flips to terminal only
-    // AFTER end() has fully flushed and closed the file — readers that observe
+    // real EOF, so the counter is display-only). A successful terminal status
+    // requires the write stream to flush and close — readers that observe
     // a terminal status at EOF know the file is complete (they still do one
     // more read pass, see stream()).
     async function runJob(job, arg) {
-        const ws = fs.createWriteStream(journalPath(job.id), { flags: 'a' });
+        const ws = fs.createWriteStream(journalPath(job.id), { fd: job.fd });
+        const stopUpstreamOnWriteError = new AbortController();
+        let consumingUpstream = true;
         let writeError = null;
-        ws.on('error', (err) => { writeError = writeError || err; });
+        const journalFinished = finished(ws, { cleanup: true }).catch(err => {
+            writeError = err;
+            if (consumingUpstream) stopUpstreamOnWriteError.abort();
+        });
         let error = null;
         try {
             const upstream = await requestUpstreamStream(arg.targetUrl, {
@@ -441,10 +587,11 @@ function createModelJobs(opts = {}) {
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
                 timeoutMs: arg.timeoutMs,
-                signal: job.controller.signal
+                signal: AbortSignal.any([job.controller.signal, stopUpstreamOnWriteError.signal])
             });
             const contentType = upstream.headers['content-type'] || null;
             stmtSetUpstream.run(upstream.status, contentType, job.id);
+            notifyJobWaiters(job);
             for await (const chunk of upstream.body) {
                 if (job.controller.signal.aborted) break;
                 if (!chunk || chunk.length === 0) continue;
@@ -464,17 +611,30 @@ function createModelJobs(opts = {}) {
                 throw abortError;
             }
         } catch (err) {
-            error = err;
+            error = writeError ?? err;
         } finally {
-            // Flush + close before flipping status terminal; resolve even if
-            // the stream already errored/destroyed (end() still calls back).
-            await new Promise((resolve) => ws.end(resolve));
+            consumingUpstream = false;
+            // end() can signal completion before the file-close error arrives.
+            ws.end();
+            await journalFinished;
             if (!error && writeError) error = writeError;
             const status = !error ? 'done'
                 : (error.name === 'AbortError' || job.controller.signal.aborted) ? 'aborted'
                 : 'failed';
             const message = status === 'failed' ? String(error?.message || error) : null;
-            stmtFinalize.run(status, message, Date.now(), job.bytesWritten, job.id);
+            let retryMs = 100;
+            while (db.open) {
+                try {
+                    stmtFinalize.run(status, message, Date.now(), job.bytesWritten, job.id);
+                    break;
+                } catch (err) {
+                    job.finalizeError = err;
+                    (opts.logger || console).error('[model-jobs] Failed to finalize ' + job.id, err);
+                    notifyJobWaiters(job);
+                    await sleep(retryMs);
+                    retryMs = Math.min(30000, retryMs * 2);
+                }
+            }
             activeJobs.delete(job.id);
             notifyJobWaiters(job);
         }
@@ -515,18 +675,10 @@ function createModelJobs(opts = {}) {
             return { error: 'Body must be a string', httpStatus: 400 };
         }
         const kind = arg.kind === 'aux' ? 'aux' : 'main';
-        // Per-chat single-job guard — one active generation per chat, enforced
-        // server-side at creation time (design §3 "중단"). Main jobs only: aux
-        // side requests share the send's chat but are not generations.
-        if (kind === 'main') {
-            const running = stmtRunningForChat.get(chatId);
-            if (running) {
-                // jobId + generationId let the client tell "my own job from a
-                // retried send — reattach" apart from a real conflict.
-                return { error: 'A job is already running for this chat', httpStatus: 409, jobId: running.id, generationId: running.generation_id };
-            }
+        const charId = typeof arg.ownerCharId === 'string' && arg.ownerCharId ? arg.ownerCharId : null;
+        if (typeof arg.generationId === 'string' && arg.generationId && isGenerationCancelled(arg.generationId, chatId, charId)) {
+            return { error: 'Generation was already cancelled', httpStatus: 409, aborted: true };
         }
-
         let bodyBuffer;
         if (typeof arg.body === 'string') {
             bodyBuffer = Buffer.from(arg.body, 'utf-8');
@@ -539,25 +691,41 @@ function createModelJobs(opts = {}) {
             bytesWritten: 0,
             waiters: []
         };
-        stmtInsert.run(
-            jobId,
-            chatId,
-            typeof arg.generationId === 'string' ? arg.generationId : null,
-            typeof arg.adapterKind === 'string' ? arg.adapterKind : null,
-            typeof arg.model === 'string' ? arg.model.slice(0, 128) : null,
-            typeof arg.modelLabel === 'string' ? arg.modelLabel.slice(0, 128) : null,
-            parsedTarget.origin + parsedTarget.pathname,
-            kind,
-            arg.streaming ? 1 : 0,
-            Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
-            Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
-            Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
-            Date.now()
-        );
+        // Open the journal before commit so an I/O failure rolls back admission.
+        try {
+            const conflict = db.transaction(() => {
+                const running = kind === 'main' && stmtRunningForOwner.get(chatId, charId);
+                if (running) {
+                    return { error: 'A job is already running for this chat or character', httpStatus: 409,
+                        jobId: running.id, generationId: running.generation_id, chatId: running.chat_id };
+                }
+                stmtInsert.run(
+                    jobId,
+                    chatId,
+                    charId,
+                    typeof arg.generationId === 'string' ? arg.generationId : null,
+                    typeof arg.adapterKind === 'string' ? arg.adapterKind : null,
+                    typeof arg.model === 'string' ? arg.model.slice(0, 128) : null,
+                    typeof arg.modelLabel === 'string' ? arg.modelLabel.slice(0, 128) : null,
+                    parsedTarget.origin + parsedTarget.pathname,
+                    kind,
+                    arg.streaming ? 1 : 0,
+                    Number.isFinite(arg.inputTokens) ? Math.max(0, Math.round(arg.inputTokens)) : null,
+                    Number.isFinite(arg.outputTokens) ? Math.max(0, Math.round(arg.outputTokens)) : null,
+                    Number.isFinite(arg.maxContext) ? Math.max(0, Math.round(arg.maxContext)) : null,
+                    Date.now()
+                );
+                job.fd = fs.openSync(journalPath(jobId), 'wx');
+            }).immediate();
+            if (conflict) return conflict;
+        } catch (err) {
+            if (job.fd !== undefined) {
+                fs.closeSync(job.fd);
+                deleteJobFiles(jobId);
+            }
+            throw err;
+        }
         activeJobs.set(jobId, job);
-        // Touch the journal synchronously so a stream reader attaching right
-        // after the POST returns never races the async open in runJob().
-        fs.closeSync(fs.openSync(journalPath(jobId), 'w'));
 
         const runPromise = runJob(job, {
             targetUrl,
@@ -572,27 +740,89 @@ function createModelJobs(opts = {}) {
         return { jobId, runPromise };
     }
 
+    function preflightClaimJob(jobId) {
+        const row = stmtGet.get(jobId);
+        if (!row) return { error: 'Job not found', httpStatus: 404 };
+        if (activeJobs.get(jobId)?.finalizeError) throw activeJobs.get(jobId).finalizeError;
+        if (row.status === 'running') return { error: 'Job is still running', httpStatus: 409 };
+        return { job: { kind: row.kind, chatId: row.chat_id, ownerCharId: row.char_id ?? null } };
+    }
+
     function claimJob(jobId) {
         const row = stmtGet.get(jobId);
         if (!row) return { error: 'Job not found', httpStatus: 404 };
+        if (activeJobs.get(jobId)?.finalizeError) throw activeJobs.get(jobId).finalizeError;
         if (row.status === 'running') return { error: 'Job is still running', httpStatus: 409 };
         stmtClaim.run(jobId);
         return { success: true };
     }
 
-    // Abort if running (the run loop finalizes status to 'aborted'); delete
-    // record + journal if already terminal.
-    function deleteJob(jobId) {
+    const changeJob = db.transaction((jobId, deleteTerminal) => {
         const row = stmtGet.get(jobId);
         if (!row) return { error: 'Job not found', httpStatus: 404 };
-        const active = activeJobs.get(jobId);
-        if (active) {
-            active.controller.abort();
-            return { success: true, aborted: true };
+        if (row.status === 'running') {
+            const active = activeJobs.get(jobId);
+            stmtCancel.run(Date.now(), active?.bytesWritten ?? row.bytes, jobId);
+            return deleteTerminal ? { success: true, aborted: true }
+                : { success: true, status: 'aborted', aborted: true };
         }
-        stmtDelete.run(jobId);
-        deleteJobFiles(jobId);
-        return { success: true, deleted: true };
+        if (deleteTerminal) {
+            stmtDelete.run(jobId);
+            return { success: true, deleted: true };
+        }
+        return { success: true, status: row.status, aborted: false };
+    });
+
+    function cancelOrDeleteJob(jobId, deleteTerminal) {
+        const result = changeJob.immediate(jobId, deleteTerminal);
+        if (result.aborted || result.deleted) {
+            const active = activeJobs.get(jobId);
+            if (active) {
+                active.finalizeError = null;
+                active.controller.abort();
+                notifyJobWaiters(active);
+            }
+        }
+        if (result.deleted) deleteJobFiles(jobId);
+        return result;
+    }
+
+    function deleteJob(jobId) {
+        return cancelOrDeleteJob(jobId, true);
+    }
+
+    const cancelGenerationTx = db.transaction((generationId, chatId, ownerCharId) => {
+        const rows = ownerCharId
+            ? stmtRunningByGenChatChar.all(generationId, chatId, ownerCharId)
+            : stmtRunningByGenChat.all(generationId, chatId);
+        const endedAt = Date.now();
+        const abortedIds = [];
+        for (const row of rows) {
+            const active = activeJobs.get(row.id);
+            stmtCancel.run(endedAt, active?.bytesWritten ?? row.bytes, row.id);
+            abortedIds.push(row.id);
+        }
+        return abortedIds;
+    });
+
+    function cancelJobsByGeneration(arg) {
+        const generationId = typeof arg?.generationId === 'string' && arg.generationId ? arg.generationId : '';
+        const chatId = typeof arg?.chatId === 'string' && arg.chatId ? arg.chatId : '';
+        if (!generationId || !chatId) {
+            return { error: 'generationId and chatId are required', httpStatus: 400 };
+        }
+        const ownerCharId = typeof arg?.ownerCharId === 'string' && arg.ownerCharId ? arg.ownerCharId : '';
+        recordCancelledGeneration(generationId, chatId, ownerCharId);
+        const abortedIds = cancelGenerationTx.immediate(generationId, chatId, ownerCharId);
+        for (const id of abortedIds) {
+            const active = activeJobs.get(id);
+            if (active) {
+                active.finalizeError = null;
+                active.controller.abort();
+                notifyJobWaiters(active);
+            }
+        }
+        return { success: true, aborted: abortedIds.length, abortedIds };
     }
 
     // Journal replay + live tail as one plain HTTP streaming response.
@@ -614,7 +844,8 @@ function createModelJobs(opts = {}) {
         // client can mirror status/content-type — same as a fetch awaiting
         // headers. Bounded: the job goes terminal on upstream failure/timeout.
         while (!clientGone && row && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
-            await sleep(25);
+            if (activeJobs.get(jobId)?.finalizeError) throw activeJobs.get(jobId).finalizeError;
+            await waitForJobEvent(jobId);
             row = stmtGet.get(jobId);
         }
         if (clientGone) return;
@@ -675,6 +906,7 @@ function createModelJobs(opts = {}) {
                     continue;
                 }
                 if (sawTerminal) break;
+                if (activeJobs.get(jobId)?.finalizeError) throw activeJobs.get(jobId).finalizeError;
                 if (!activeJobs.has(jobId)) {
                     // Terminal — one more read pass catches bytes appended
                     // between our EOF read and this status check.
@@ -704,6 +936,7 @@ function createModelJobs(opts = {}) {
                 headers: req.body?.headers,
                 body: req.body?.body,
                 chatId: req.body?.chatId,
+                ownerCharId: req.body?.ownerCharId,
                 generationId: req.body?.generationId,
                 adapterKind: req.body?.adapterKind,
                 model: req.body?.model,
@@ -716,7 +949,9 @@ function createModelJobs(opts = {}) {
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {
-                res.status(result.httpStatus).send({ error: result.error, jobId: result.jobId, generationId: result.generationId });
+                const payload = { error: result.error, jobId: result.jobId, generationId: result.generationId, chatId: result.chatId };
+                if (result.aborted !== undefined) payload.aborted = result.aborted;
+                res.status(result.httpStatus).send(payload);
                 return;
             }
             res.send({ jobId: result.jobId });
@@ -724,6 +959,11 @@ function createModelJobs(opts = {}) {
 
         app.get('/api/model-jobs', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            if (typeof req.query.generationId === 'string' && req.query.generationId) {
+                const chatId = typeof req.query.chatId === 'string' && req.query.chatId ? req.query.chatId : null;
+                return res.send({ jobs: findJobsByGeneration(req.query.generationId, chatId) });
+            }
+            if (req.query.snapshot === '1') return res.send(snapshotJobs());
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
             const jobs = listJobs(filter);
             if (!jobs) {
@@ -731,6 +971,17 @@ function createModelJobs(opts = {}) {
                 return;
             }
             res.send({ jobs });
+        }));
+
+        app.post('/api/model-jobs/cancel', asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            const result = cancelJobsByGeneration({
+                generationId: req.body?.generationId,
+                chatId: req.body?.chatId,
+                ownerCharId: req.body?.ownerCharId,
+            });
+            if (result.error) return res.status(result.httpStatus).send({ error: result.error });
+            res.send(result);
         }));
 
         app.get('/api/model-jobs/:id/stream', asyncHandler(async (req, res) => {
@@ -748,8 +999,39 @@ function createModelJobs(opts = {}) {
             res.send(job);
         }));
 
+        app.post('/api/model-jobs/:id/cancel', asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            const result = cancelOrDeleteJob(req.params.id, false);
+            if (result.error) return res.status(result.httpStatus).send({ error: result.error });
+            res.send(result);
+        }));
+
         app.post('/api/model-jobs/:id/claim', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            const preflight = preflightClaimJob(req.params.id);
+            if (preflight.error) {
+                res.status(preflight.httpStatus).send({ error: preflight.error });
+                return;
+            }
+            if (typeof opts.flushBeforeClaim === 'function') {
+                try {
+                    await opts.flushBeforeClaim({
+                        ...preflight.job,
+                        claimReason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+                        claimOwnerCharId: typeof req.body?.ownerCharId === 'string' && req.body.ownerCharId.trim()
+                            ? req.body.ownerCharId.trim()
+                            : undefined,
+                    });
+                } catch (err) {
+                    if (err && err.httpStatus) {
+                        const payload = { error: err.message };
+                        if (err.code) payload.code = err.code;
+                        res.status(err.httpStatus).send(payload);
+                        return;
+                    }
+                    throw err;
+                }
+            }
             const result = claimJob(req.params.id);
             if (result.error) {
                 res.status(result.httpStatus).send({ error: result.error });
@@ -773,6 +1055,8 @@ function createModelJobs(opts = {}) {
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
                 generationId: req.body?.generationId,
+                ownerCharId: req.body?.ownerCharId,
+                userMessageId: req.body?.userMessageId,
             });
             if (result.error) {
                 res.status(result.httpStatus).send({ error: result.error });
@@ -783,22 +1067,74 @@ function createModelJobs(opts = {}) {
 
         app.get('/api/pending-sends', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
-            res.send({ pendingSends: listPendingSends() });
+            res.send({
+                pendingSends: listPendingSends({
+                    chatId: typeof req.query.chatId === 'string' ? req.query.chatId : undefined,
+                    ownerCharId: typeof req.query.ownerCharId === 'string' ? req.query.ownerCharId : undefined,
+                    generationId: typeof req.query.generationId === 'string' ? req.query.generationId : undefined,
+                    userMessageId: typeof req.query.userMessageId === 'string' ? req.query.userMessageId : undefined,
+                }),
+            });
         }));
 
         app.delete('/api/pending-sends/:chatId', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
-            res.send(clearPendingSend(req.params.chatId));
+            const owner = typeof req.query.ownerCharId === 'string' ? req.query.ownerCharId : null;
+            const gen = typeof req.query.generationId === 'string' ? req.query.generationId : null;
+            const userMessageId = typeof req.query.userMessageId === 'string' ? req.query.userMessageId : null;
+            const createdAt = parseOptionalCreatedAt(req.query.createdAt);
+            if (Number.isNaN(createdAt)) {
+                return res.status(400).send({ error: 'Invalid createdAt' });
+            }
+            res.send(clearPendingSend(req.params.chatId, gen, owner, userMessageId, createdAt));
         }));
 
         app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
-            res.send(claimPendingSend(req.params.chatId));
+            const generationId = typeof req.body?.generationId === 'string' ? req.body.generationId : null;
+            const queryGen = typeof req.query.generationId === 'string' ? req.query.generationId : null;
+            if (generationId != null && queryGen != null && generationId !== queryGen) {
+                return res.status(400).send({ error: 'Conflicting generationId' });
+            }
+            const bodyOwner = typeof req.body?.ownerCharId === 'string' ? req.body.ownerCharId : null;
+            const queryOwner = typeof req.query.ownerCharId === 'string' ? req.query.ownerCharId : null;
+            if (bodyOwner != null && queryOwner != null && bodyOwner !== queryOwner) {
+                return res.status(400).send({ error: 'Conflicting ownerCharId' });
+            }
+            const bodyMsg = typeof req.body?.userMessageId === 'string' ? req.body.userMessageId : null;
+            const queryMsg = typeof req.query.userMessageId === 'string' ? req.query.userMessageId : null;
+            if (bodyMsg != null && queryMsg != null && bodyMsg !== queryMsg) {
+                return res.status(400).send({ error: 'Conflicting userMessageId' });
+            }
+            const bodyCreatedAt = parseOptionalCreatedAt(req.body?.createdAt);
+            if (Number.isNaN(bodyCreatedAt)) {
+                return res.status(400).send({ error: 'Invalid createdAt' });
+            }
+            const queryCreatedAt = parseOptionalCreatedAt(req.query.createdAt);
+            if (Number.isNaN(queryCreatedAt)) {
+                return res.status(400).send({ error: 'Invalid createdAt' });
+            }
+            if (bodyCreatedAt != null && queryCreatedAt != null && bodyCreatedAt !== queryCreatedAt) {
+                return res.status(400).send({ error: 'Conflicting createdAt' });
+            }
+            res.send(claimPendingSend(
+                req.params.chatId,
+                generationId ?? queryGen,
+                bodyOwner ?? queryOwner,
+                bodyMsg ?? queryMsg,
+                bodyCreatedAt ?? queryCreatedAt
+            ));
         }));
     }
 
     // Boot: fail any jobs left 'running' by a previous process.
     markRunningJobsFailed();
+    db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_running_main_chat ON model_jobs(chat_id)
+        WHERE kind = 'main' AND status = 'running';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_running_main_char ON model_jobs(char_id)
+        WHERE kind = 'main' AND status = 'running' AND char_id IS NOT NULL;
+    `);
 
     // Rotation runs out-of-band (boot + a modest interval) rather than on the
     // createJob hot path — the two full-scan queries don't belong per-insert.

@@ -18,13 +18,13 @@ export function resolveWireModelId(
     const schema = preset.profileSnapshot.schema
     const modelField = schema.find((field) => field.key === 'modelId')
     if (modelField) {
+        const userValue = preset.userValues[modelField.key]
         // If the user values record explicitly carries the modelId key, that
         // intent must be a non-empty string. Empty string / null / wrong type
         // is treated as a configuration error rather than silently falling
         // back to the default model (otherwise corrupted UI/migration data
         // would call the wrong endpoint without the user noticing).
         if (Object.prototype.hasOwnProperty.call(preset.userValues, modelField.key)) {
-            const userValue = preset.userValues[modelField.key]
             if (typeof userValue === 'string' && userValue.length > 0) return userValue
             if (userValue !== undefined) {
                 throw new ModelPresetAdapterError(
@@ -44,4 +44,15 @@ export function resolveWireModelId(
         `${vendorName} adapter requires a modelId`,
         { retryable: false },
     )
+}
+
+export function modelPresetCacheKey(preset: ModelPreset) {
+    let modelId: string | null
+    try {
+        modelId = resolveWireModelId(preset)
+    } catch {
+        // Keep invalid settings distinct from a usable default until the request validates them.
+        modelId = null
+    }
+    return [preset.id, preset.updatedAt, modelId] as const
 }

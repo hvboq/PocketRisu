@@ -1,3 +1,4 @@
+import type { Chat } from '../storage/database.svelte'
 import type { OpenAIChat } from "./index.svelte";
 import { getDatabase } from "../storage/database.svelte";
 import { getUserName } from "../util";
@@ -97,13 +98,13 @@ const userStrings = ["user", "human", "input", "inst", "instruction"]
 function toTitleCase(s:string){
     return s[0].toUpperCase() + s.slice(1).toLowerCase()
 }
-export function getStopStrings(suggesting:boolean=false){
+export function getStopStrings(suggesting:boolean=false, chat?: Chat){
     const db = getDatabase()
     let { userPrefix, seperator } = db.ooba.formating;
     if(!seperator){
         seperator = "\n"
     }
-    const { username } = db
+    const username = getUserName(chat)
     const stopStrings = [
         "GPT4 User",
         "</s>",
@@ -152,7 +153,7 @@ export function unstringlizeChat(text:string, formated:OpenAIChat[], char:string
     return text
 }
 
-export function getUnstringlizerChunks(formated:OpenAIChat[], char:string, mode:'ain'|'normal' = 'normal'){
+export function getUnstringlizerChunks(formated:OpenAIChat[], char:string, mode:'ain'|'normal' = 'normal', chat?: Chat){
     let chunks:string[] = ["system note:", "system:","system note：", "system："]
     let charNames:string[] = []
     const db = getDatabase()
@@ -169,17 +170,17 @@ export function getUnstringlizerChunks(formated:OpenAIChat[], char:string, mode:
             chunks.push(`${char}： `) 
         }
     }
-    if(getUserName()){
-        charNames.push(getUserName())
+    if(getUserName(chat)){
+        charNames.push(getUserName(chat))
         if(mode === 'ain'){
-            chunks.push(`${getUserName()} `)
-            chunks.push(`${getUserName()}　`)
+            chunks.push(`${getUserName(chat)} `)
+            chunks.push(`${getUserName(chat)}　`)
         }
         else{
-            chunks.push(`${getUserName()}:`)
-            chunks.push(`${getUserName()}：`)
-            chunks.push(`${getUserName()}: `)
-            chunks.push(`${getUserName()}： `) 
+            chunks.push(`${getUserName(chat)}:`)
+            chunks.push(`${getUserName(chat)}：`)
+            chunks.push(`${getUserName(chat)}: `)
+            chunks.push(`${getUserName(chat)}： `)
         }
     }
 
@@ -205,7 +206,7 @@ export function getUnstringlizerChunks(formated:OpenAIChat[], char:string, mode:
     return {chunks,extChunk:charNames.concat(chunks)}
 }
 
-export function stringlizeAINChat(formated:OpenAIChat[], char:string, continued: boolean){
+export function stringlizeAINChat(formated:OpenAIChat[], char:string, continued: boolean, chat?: Chat){
     let resultString:string[] = []
     const db = getDatabase()
 
@@ -219,7 +220,7 @@ export function stringlizeAINChat(formated:OpenAIChat[], char:string, continued:
             resultString.push(form.content)
         }
         else if(form.role === 'user'){
-            resultString.push(...formatToAIN(getUserName(), form.content))
+            resultString.push(...formatToAIN(getUserName(chat), form.content))
         }
         else if(form.name || form.role === 'assistant'){
             resultString.push(...formatToAIN(form.name ?? char, form.content))
@@ -230,7 +231,7 @@ export function stringlizeAINChat(formated:OpenAIChat[], char:string, continued:
     }
     let res = resultString.join('\n\n')
     if(!continued){
-        res +=  + `\n\n${char} 「`
+        res += `\n\n${char} 「`
     }
     else{
         res += " 「"
@@ -285,10 +286,10 @@ function extractAINOutputStrings(inputString:string, characters:string[]) {
     return results;
 }
 
-export function unstringlizeAIN(data:string,formated:OpenAIChat[], char:string = ''){
+export function unstringlizeAIN(data:string,formated:OpenAIChat[], char:string = '', chat?: Chat){
 
     const db = getDatabase()
-    const chunksResult = getUnstringlizerChunks(formated, char ,'ain')
+    const chunksResult = getUnstringlizerChunks(formated, char, 'ain', chat)
     const chunks = chunksResult.chunks
     let result:['char'|'user',string][] = []
     data = `${char} 「` + data
@@ -311,7 +312,7 @@ export function unstringlizeAIN(data:string,formated:OpenAIChat[], char:string =
             }
         }
         else{
-            const role = (cont.character.trim() ===  getUserName() ? 'user' : 'char')
+            const role = (cont.character.trim() === getUserName(chat) ? 'user' : 'char')
             result.push([
                 role,
                 `「${cont.content}」`

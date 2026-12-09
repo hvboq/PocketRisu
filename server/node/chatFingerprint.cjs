@@ -35,9 +35,52 @@ function canon(value) {
         let out = '{';
         let first = true;
         for (const key of keys) {
-            const v = record[key];
+            const v = key === '__proto__'
+                ? Object.getOwnPropertyDescriptor(record, key)?.value
+                : record[key];
             if (v === undefined || v === null || typeof v === 'function') continue;
             out += (first ? '' : ',') + JSON.stringify(key) + ':' + canon(v);
+            first = false;
+        }
+        return out + '}';
+    }
+    return 'null';
+}
+
+function canonMetadata(value) {
+    if (value === null || value === undefined) return 'null';
+    const type = typeof value;
+    if (type === 'string') return JSON.stringify(value);
+    if (type === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+    if (type === 'boolean') return value ? 'true' : 'false';
+    if (type === 'bigint') return `"${value.toString()}n"`;
+    if (Array.isArray(value)) {
+        let out = '[';
+        for (let i = 0; i < value.length; i++) out += (i ? ',' : '') + canonMetadata(value[i]);
+        return out + ']';
+    }
+    if (ArrayBuffer.isView(value)) {
+        const view = value;
+        const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+        const keys = Array.from({ length: bytes.length }, (_, i) => String(i)).sort();
+        let out = '{';
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            out += (i ? ',' : '') + JSON.stringify(k) + ':' + JSON.stringify(bytes[Number(k)]);
+        }
+        return out + '}';
+    }
+    if (type === 'object') {
+        const record = value;
+        const keys = Object.keys(record).sort();
+        let out = '{';
+        let first = true;
+        for (const key of keys) {
+            const v = key === '__proto__'
+                ? Object.getOwnPropertyDescriptor(record, key)?.value
+                : record[key];
+            if (v === undefined || typeof v === 'function') continue;
+            out += (first ? '' : ',') + JSON.stringify(key) + ':' + canonMetadata(v);
             first = false;
         }
         return out + '}';
@@ -74,4 +117,33 @@ function prefixFingerprint(fingerprints, count) {
     return hash64(`${count}|` + fingerprints.slice(0, count).join(''));
 }
 
-module.exports = { canon, hash64, messageFingerprint, messageFingerprints, prefixFingerprint };
+const CHAT_META_FP_EXCLUDED = new Set([
+    'message',
+    'lastDate',
+    '_placeholder',
+    '_stub',
+    'isStreaming',
+    'activeStreamingDisplayOptimizationMode',
+]);
+
+function chatMetadataFingerprint(chat) {
+    if (!chat || typeof chat !== 'object' || Array.isArray(chat)) {
+        return hash64('{}');
+    }
+    const filtered = {};
+    for (const key of Object.keys(chat)) {
+        if (CHAT_META_FP_EXCLUDED.has(key)) continue;
+        const val = key === '__proto__'
+            ? Object.getOwnPropertyDescriptor(chat, key)?.value
+            : chat[key];
+        Object.defineProperty(filtered, key, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+    }
+    return hash64(canonMetadata(filtered));
+}
+
+module.exports = { canon, canonMetadata, hash64, messageFingerprint, messageFingerprints, prefixFingerprint, chatMetadataFingerprint };

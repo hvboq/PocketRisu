@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use crate::auth::{check_active_session, check_auth};
-use crate::chat_store::flush_pending_db;
+use crate::chat_store::queue_db_flush;
 use crate::chunk_store::now_ms;
 use crate::http_utils::{read_body_bytes, JSON_TEXT_LIMIT_BYTES};
 use crate::state::AppState;
@@ -90,13 +90,20 @@ fn supporter_name_url() -> String {
     replace_check_suffix(&update_check_url(), "/patreon/name")
 }
 
+fn package_version(raw: &str) -> Option<String> {
+    let package: Value = serde_json::from_str(raw).ok()?;
+    let version = package.get("version")?.as_str()?;
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 pub fn get_current_version(cwd: &Path) -> String {
     fs::read_to_string(cwd.join("package.json"))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0.0.0".to_string())
+        .and_then(|raw| package_version(&raw))
+        .unwrap_or_else(|| {
+            package_version(include_str!("../../../package.json"))
+                .expect("PocketRisu package.json must declare a version")
+        })
 }
 
 pub fn deployment_type(cwd: &Path) -> &'static str {
@@ -143,15 +150,10 @@ fn get_self_update_asset_info(version: &str) -> Option<SelfUpdateAssetInfo> {
     Some(SelfUpdateAssetInfo { filename, url })
 }
 
+#[derive(Default)]
 pub struct SupportersCache {
     pub at_ms: i64,
     pub data: Option<Value>,
-}
-
-impl Default for SupportersCache {
-    fn default() -> Self {
-        Self { at_ms: 0, data: None }
-    }
 }
 
 fn tunnel_disabled() -> bool {
@@ -720,11 +722,11 @@ pub async fn post_self_update(
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     println!("[Update] Self-update to v{target_version} complete. Restarting...");
-                    let _ = flush_pending_db(&st_clone, "self-update").await;
+                    let _ = queue_db_flush(&st_clone, "self-update").await;
                     if let Ok(db) = st_clone.db.lock() {
                         let _ = db.checkpoint_wal("TRUNCATE");
                     }
-                    spawn_detached_restart(&app_dir, st_clone.port);
+                    spawn_detached_restart(&app_dir, st_clone.port, st_clone.dist_dir.as_deref());
                     std::process::exit(0);
                 });
             }
@@ -834,7 +836,94 @@ fn restore_backup_dir(backup_dir: &Path, root_dir: &Path) {
     }
 }
 
+fn custom_backup_keep_entry(app_dir: &Path) -> Result<Option<String>, String> {
+    let marker = app_dir.join("save").join("__backup_path");
+    let raw = match fs::read_to_string(&marker) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to read custom backup path marker: {e}")),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let app_real = crate::backup::resolve_real_ancestor_path(&crate::backup::lexical_resolve_path(app_dir, "."));
+    let target_lexical = crate::backup::lexical_resolve_path(&app_real, trimmed);
+    let target_real = crate::backup::resolve_real_ancestor_path(&target_lexical);
+
+    let app_comps: Vec<Component<'_>> = app_real.components().collect();
+    let tgt_comps: Vec<Component<'_>> = target_real.components().collect();
+    if tgt_comps.len() < app_comps.len() {
+        return Ok(None);
+    }
+    for (a, b) in app_comps.iter().zip(tgt_comps.iter()) {
+        let eq = if cfg!(windows) {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        } else {
+            a == b
+        };
+        if !eq {
+            return Ok(None);
+        }
+    }
+
+    let rest = &tgt_comps[app_comps.len()..];
+    let Some(first) = rest.first() else {
+        return Err("Custom backup directory points at the PocketRisu app root. Move it to a separate folder before updating.".to_string());
+    };
+    let top = first.as_os_str().to_string_lossy().into_owned();
+    let rel_display: String = rest
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let top_cmp = if cfg!(windows) {
+        top.to_ascii_lowercase()
+    } else {
+        top.clone()
+    };
+    if matches!(
+        top_cmp.as_str(),
+        "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp"
+    ) {
+        return Err(format!(
+            "Custom backup directory is inside PocketRisu app files ({rel_display}). Move it to a separate folder such as data/backups before updating."
+        ));
+    }
+    Ok(Some(top))
+}
+
+fn keep_set_contains(keep: &HashSet<String>, name: &str) -> bool {
+    if keep.contains(name) {
+        return true;
+    }
+    if cfg!(windows) {
+        return keep.iter().any(|k| k.eq_ignore_ascii_case(name));
+    }
+    false
+}
+
+fn conflict_dest(conflict_dir: &Path, name: &str) -> PathBuf {
+    let initial = conflict_dir.join(name);
+    if fs::symlink_metadata(&initial).is_err() {
+        return initial;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = conflict_dir.join(format!("{name}.{n}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &str) -> Result<(), String> {
+    let custom_keep = custom_backup_keep_entry(app_dir)?;
+
     let update_tmp = app_dir.join(".update-tmp");
     let prev_backup = update_tmp.join("backup");
     let marker = update_tmp.join("in-progress");
@@ -850,7 +939,7 @@ fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &st
         let _ = copy_dir_recursive(&ssl_src, &ssl_dst);
     }
 
-    let mut keep: HashSet<&str> = [
+    let mut keep: HashSet<String> = [
         "save",
         "backups",
         ".installed-version",
@@ -862,38 +951,64 @@ fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &st
         ".portable",
     ]
     .into_iter()
+    .map(str::to_string)
     .collect();
     if cfg!(windows) {
-        keep.insert("bin");
+        keep.insert("bin".to_string());
+    }
+    if let Some(top) = custom_keep {
+        keep.insert(top);
     }
 
     let manifest_path = app_dir.join(".installed-manifest");
-    let old_manifest: Vec<String> = fs::read_to_string(&manifest_path)
-        .ok()
-        .map(|raw| {
+    let (has_old_manifest, old_manifest) = match fs::read_to_string(&manifest_path) {
+        Ok(raw) => (
+            true,
             raw.lines()
                 .map(|l| l.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect::<Vec<_>>(),
+        ),
+        Err(_) => (false, Vec::new()),
+    };
+    let old_manifest_set: HashSet<String> = old_manifest.iter().cloned().collect();
     let new_entries: Vec<String> = fs::read_dir(source_dir)
         .map_err(|e| e.to_string())?
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
         .collect();
-    let managed: HashSet<String> = old_manifest.into_iter().chain(new_entries.iter().cloned()).collect();
+    let new_entries_set: HashSet<String> = new_entries.iter().cloned().collect();
+    let managed: HashSet<String> = old_manifest
+        .into_iter()
+        .chain(new_entries.iter().cloned())
+        .collect();
 
     let backup_dir = update_tmp.join("backup");
     fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
     fs::write(&marker, format!("v{target_version}")).map_err(|e| e.to_string())?;
 
+    let conflict_dir = app_dir
+        .join("backups")
+        .join(format!("update-conflict-v{target_version}"));
     if let Ok(old_entries) = fs::read_dir(app_dir) {
         for entry in old_entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
                 continue;
             };
-            if keep.contains(name.as_str()) || !managed.contains(&name) {
+            if keep_set_contains(&keep, &name) || !managed.contains(&name) {
+                continue;
+            }
+            if has_old_manifest
+                && !old_manifest_set.contains(&name)
+                && new_entries_set.contains(&name)
+            {
+                if let Err(e) = fs::create_dir_all(&conflict_dir)
+                    .map_err(|err| err.to_string())
+                    .and_then(|()| move_across_volumes(&entry.path(), &conflict_dest(&conflict_dir, &name)))
+                {
+                    restore_backup_dir(&backup_dir, app_dir);
+                    return Err(format!("Failed to evacuate colliding file {name}: {e}"));
+                }
                 continue;
             }
             if let Err(e) = fs::rename(entry.path(), backup_dir.join(&name)) {
@@ -913,7 +1028,7 @@ fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &st
                 continue;
             }
             let dest = app_dir.join(name);
-            if keep.contains(name.as_str()) && dest.exists() {
+            if keep_set_contains(&keep, name) && dest.exists() {
                 continue;
             }
             let _ = if dest.is_dir() {
@@ -928,12 +1043,20 @@ fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &st
                 return Err(format!("Required entry was not installed: {req_entry}"));
             }
         }
+        if !app_dir.join("dist").join("index.html").is_file() {
+            return Err("Required file was not installed: dist/index.html".to_string());
+        }
         Ok(())
     })();
 
     if let Err(e) = move_res {
         restore_backup_dir(&backup_dir, app_dir);
         return Err(e);
+    }
+
+    let new_scripts = source_dir.join("scripts");
+    if new_scripts.is_dir() {
+        let _ = copy_dir_recursive(&new_scripts, &app_dir.join("scripts"));
     }
 
     let _ = fs::write(&manifest_path, format!("{}\n", new_entries.join("\n")));
@@ -951,41 +1074,77 @@ fn apply_extracted_update(app_dir: &Path, source_dir: &Path, target_version: &st
     Ok(())
 }
 
-fn spawn_detached_restart(app_dir: &Path, port: u16) {
+fn spawn_detached_restart(app_dir: &Path, port: u16, explicit_dist: Option<&Path>) {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| app_dir.join("bin").join("pocketrisu-server.exe"));
+    let extra_dist = explicit_dist.filter(|d| *d != app_dir.join("dist"));
+    let port_str = port.to_string();
     if cfg!(windows) {
         let bat_script = std::env::temp_dir().join(format!("risu-restart-{}.bat", now_ms()));
         let utmp = app_dir.join(".update-tmp");
         let lines = [
             "@echo off",
             "ping -n 4 127.0.0.1 >nul",
-            "if exist \"%RISU_UTMP%\\latest-version\" copy /Y \"%RISU_UTMP%\\latest-version\" \"%RISU_APP_DIR%\\.installed-version\" >nul",
+            "if exist \"%RISU_UTMP%\\new-bin\\\" (",
+            "  if exist \"%RISU_APP_DIR%\\bin\\\" (",
+            "    xcopy /E /I /Y \"%RISU_APP_DIR%\\bin\\*\" \"%RISU_UTMP%\\old-bin\\\" >nul",
+            "  )",
+            "  xcopy /E /I /Y \"%RISU_UTMP%\\new-bin\\*\" \"%RISU_APP_DIR%\\bin\\\" >nul",
+            "  if errorlevel 1 (",
+            "    if exist \"%RISU_UTMP%\\old-bin\\\" (",
+            "      xcopy /E /I /Y \"%RISU_UTMP%\\old-bin\\*\" \"%RISU_APP_DIR%\\bin\\\" >nul",
+            "    )",
+            "    goto start",
+            "  )",
+            ")",
+            "if exist \"%RISU_UTMP%\\latest-version\" (",
+            "  copy /Y \"%RISU_UTMP%\\latest-version\" \"%RISU_APP_DIR%\\.installed-version\" >nul",
+            ")",
             "rmdir /s /q \"%RISU_UTMP%\" 2>nul",
+            ":start",
             "cd /d \"%RISU_APP_DIR%\"",
-            &format!("start \"\" \"{}\" --port {port}", exe_path.display()),
+            "if defined RISU_DIST (",
+            "  start \"\" \"%RISU_EXE%\" --port %RISU_PORT% --dist \"%RISU_DIST%\"",
+            ") else (",
+            "  start \"\" \"%RISU_EXE%\" --port %RISU_PORT%",
+            ")",
             "exit /b 0",
         ];
         if fs::write(&bat_script, lines.join("\r\n")).is_ok() {
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/c", bat_script.to_string_lossy().as_ref()])
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.arg("/c")
+                .arg(&bat_script)
                 .env("RISU_APP_DIR", app_dir)
                 .env("RISU_UTMP", &utmp)
+                .env("RISU_EXE", &exe_path)
+                .env("RISU_PORT", &port_str)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            if let Some(dist) = extra_dist {
+                cmd.env("RISU_DIST", dist);
+            } else {
+                cmd.env_remove("RISU_DIST");
+            }
+            let _ = cmd.spawn();
         }
     } else {
-        let _ = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!("sleep 3 && exec \"{}\" --port {port}", exe_path.display()),
-            ])
-            .current_dir(app_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 3 && if [ -n \"$RISU_DIST\" ]; then exec \"$RISU_EXE\" --port \"$RISU_PORT\" --dist \"$RISU_DIST\"; else exec \"$RISU_EXE\" --port \"$RISU_PORT\"; fi",
+        ])
+        .current_dir(app_dir)
+        .env("RISU_EXE", &exe_path)
+        .env("RISU_PORT", &port_str)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if let Some(dist) = extra_dist {
+            cmd.env("RISU_DIST", dist);
+        } else {
+            cmd.env_remove("RISU_DIST");
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -1158,16 +1317,8 @@ async fn download_cloudflared(state: &AppState) -> Result<String, String> {
 }
 
 fn start_tunnel_process(state: Arc<AppState>, cf_path: String, gen: u64) {
-    let port = if state.port == 0 {
-        crate::config::default_port_from_env()
-    } else {
-        state.port
-    };
-    let target = if state.https_mode {
-        format!("https://localhost:{port}")
-    } else {
-        format!("http://localhost:{port}")
-    };
+    let scheme = if state.https_mode { "https" } else { "http" };
+    let target = format!("{scheme}://localhost:{}", state.port);
     let mut args = vec!["tunnel"];
     if state.https_mode {
         args.push("--no-tls-verify");
@@ -1271,4 +1422,169 @@ fn start_tunnel_process(state: Arc<AppState>, cf_path: String, gen: u64) {
             inner.url = None;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OPS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let id = OPS_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pr-ops-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn custom_backup_keep_entry_checks_root_and_managed_dirs() {
+        let tmp = TestDir::new("keep-entry");
+        let app_dir = tmp.path().join("app");
+        let outside = tmp.path().join("outside-backups");
+        fs::create_dir_all(app_dir.join("save")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        assert_eq!(custom_backup_keep_entry(&app_dir).unwrap(), None);
+
+        fs::write(
+            app_dir.join("save").join("__backup_path"),
+            outside.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(custom_backup_keep_entry(&app_dir).unwrap(), None);
+
+        fs::write(
+            app_dir.join("save").join("__backup_path"),
+            app_dir.join("data").join("backups").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            custom_backup_keep_entry(&app_dir).unwrap(),
+            Some("data".to_string())
+        );
+
+        fs::write(
+            app_dir.join("save").join("__backup_path"),
+            app_dir.to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert!(custom_backup_keep_entry(&app_dir).is_err());
+
+        fs::write(
+            app_dir.join("save").join("__backup_path"),
+            app_dir.join("dist").join("backups").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        assert!(custom_backup_keep_entry(&app_dir).is_err());
+    }
+
+    #[test]
+    fn apply_extracted_update_preserves_custom_backups_evacuates_conflicts_and_syncs_scripts() {
+        let tmp = TestDir::new("apply-update");
+        let app_dir = tmp.path().join("app");
+        let src_dir = tmp.path().join("source");
+
+        fs::create_dir_all(app_dir.join("save")).unwrap();
+        fs::create_dir_all(app_dir.join("data").join("backups")).unwrap();
+        fs::create_dir_all(app_dir.join("dist")).unwrap();
+        fs::create_dir_all(app_dir.join("server")).unwrap();
+        fs::create_dir_all(app_dir.join("scripts")).unwrap();
+        fs::write(app_dir.join("dist").join("index.html"), "old-html").unwrap();
+        fs::write(app_dir.join("package.json"), "{\"version\":\"1.18.0\"}").unwrap();
+        fs::write(app_dir.join("scripts").join("updater.cjs"), "old-updater").unwrap();
+        fs::write(
+            app_dir.join("data").join("backups").join("my-backup.bin"),
+            b"keep-me",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("save").join("__backup_path"),
+            app_dir.join("data").join("backups").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join(".installed-manifest"),
+            "dist\nserver\npackage.json\nscripts\n",
+        )
+        .unwrap();
+        fs::write(app_dir.join("notes.txt"), "user-notes").unwrap();
+
+        fs::create_dir_all(src_dir.join("dist")).unwrap();
+        fs::create_dir_all(src_dir.join("server")).unwrap();
+        fs::create_dir_all(src_dir.join("scripts")).unwrap();
+        fs::write(src_dir.join("dist").join("index.html"), "new-html").unwrap();
+        fs::write(src_dir.join("server").join("marker.txt"), "new-server").unwrap();
+        fs::write(src_dir.join("package.json"), "{\"version\":\"1.18.1\"}").unwrap();
+        fs::write(src_dir.join("scripts").join("updater.cjs"), "new-updater").unwrap();
+        fs::write(src_dir.join("notes.txt"), "release-notes").unwrap();
+        if cfg!(windows) {
+            fs::create_dir_all(src_dir.join("bin")).unwrap();
+            fs::write(src_dir.join("bin").join("pocketrisu-server.exe"), b"new-bin").unwrap();
+        }
+
+        apply_extracted_update(&app_dir, &src_dir, "1.18.1").unwrap();
+
+        assert_eq!(
+            fs::read(app_dir.join("data").join("backups").join("my-backup.bin")).unwrap(),
+            b"keep-me"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                app_dir
+                    .join("backups")
+                    .join("update-conflict-v1.18.1")
+                    .join("notes.txt")
+            )
+            .unwrap(),
+            "user-notes"
+        );
+        assert_eq!(
+            fs::read_to_string(app_dir.join("notes.txt")).unwrap(),
+            "release-notes"
+        );
+        assert_eq!(
+            fs::read_to_string(app_dir.join("scripts").join("updater.cjs")).unwrap(),
+            "new-updater"
+        );
+        assert_eq!(
+            fs::read_to_string(app_dir.join("dist").join("index.html")).unwrap(),
+            "new-html"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                fs::read(
+                    app_dir
+                        .join(".update-tmp")
+                        .join("new-bin")
+                        .join("pocketrisu-server.exe")
+                )
+                .unwrap(),
+                b"new-bin"
+            );
+            assert_eq!(
+                fs::read_to_string(app_dir.join(".update-tmp").join("latest-version")).unwrap(),
+                "v1.18.1"
+            );
+        }
+    }
 }

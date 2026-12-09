@@ -27,6 +27,7 @@
         size?: 'default' | 'sm';
         disabled?: boolean;
         name?: string;
+        label?: string;
         value?: string;
         required?: boolean;
         className?: string;
@@ -39,6 +40,7 @@
         size = 'default',
         disabled = false,
         name,
+        label,
         value,
         required,
         className = '',
@@ -51,6 +53,7 @@
     bind:checked
     {disabled}
     {name}
+    aria-label={label}
     {value}
     {required}
     {onCheckedChange}

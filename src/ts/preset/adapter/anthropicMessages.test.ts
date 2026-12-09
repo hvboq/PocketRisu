@@ -1,10 +1,15 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
+import { ModelJobIncompleteJournalError } from '../../process/request/jobFetch'
 import { loadBundledRegistry } from '../registry/loader'
 import { resolveSnapshot } from '../registry/snapshot'
 import type { ModelPreset, ResolvedModelProfileSnapshot } from '../types'
 import { parseAnthropicStreamDelta, sendAnthropicChatRequest, streamAnthropicChatRequest } from './anthropicMessages'
 import { ModelPresetAdapterError } from './error'
 import type { AdapterChatMessage } from './types'
+
+vi.mock('src/ts/globalApi.svelte', () => ({
+    forageStorage: { createAuth: async () => 'test-auth' },
+}))
 
 function makeSnapshot(overrides: Partial<ResolvedModelProfileSnapshot> = {}): ResolvedModelProfileSnapshot {
     return {
@@ -79,7 +84,7 @@ function jsonResponse(body: unknown, init: { status?: number } = {}): Response {
     })
 }
 
-function sseResponse(chunks: string[]): Response {
+function sseResponse(chunks: string[], options: { job?: boolean, tailError?: Error } = {}): Response {
     const encoder = new TextEncoder()
     let i = 0
     const stream = new ReadableStream<Uint8Array>({
@@ -87,14 +92,19 @@ function sseResponse(chunks: string[]): Response {
             if (i < chunks.length) {
                 controller.enqueue(encoder.encode(chunks[i]))
                 i++
+            } else if (options.tailError) {
+                controller.error(options.tailError)
             } else {
                 controller.close()
             }
         },
-    })
+    }, options.tailError ? { highWaterMark: 0 } : undefined)
     return new Response(stream, {
         status: 200,
-        headers: { 'Content-Type': 'text/event-stream' },
+        headers: {
+            'Content-Type': 'text/event-stream',
+            ...(options.job ? { 'x-model-job-id': 'job-1' } : {}),
+        },
     })
 }
 
@@ -746,6 +756,25 @@ describe('streamAnthropicChatRequest', () => {
         expect(usage).toMatchObject({ completionTokens: 5 })
         expect(calls[0].body.stream).toBe(true)
         expect(calls[0].headers.Accept).toBe('text/event-stream')
+    })
+
+    test.each([false, true])('only waits past message_stop for a model job (job=%s)', async job => {
+        const tailError = new ModelJobIncompleteJournalError()
+        const chunk = 'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"Hello"}}\n\n'
+            + 'event: message_stop\ndata: {}\n\n'
+        const { fetchImpl } = captureFetch(sseResponse([chunk], { job, tailError }))
+        const stream = streamAnthropicChatRequest(
+            makePreset(),
+            { messages: messagesWithSystem, fetchImpl },
+            { apiKey: 'k' },
+        )
+
+        await expect(stream.next()).resolves.toMatchObject({ done: false, value: { textDelta: 'Hello' } })
+        if (job) {
+            await expect(stream.next()).rejects.toMatchObject({ kind: 'network', retryable: false, cause: tailError })
+        } else {
+            await expect(stream.next()).resolves.toMatchObject({ done: true })
+        }
     })
 
     test('separates thinking_delta into reasoningDelta, never into textDelta', async () => {

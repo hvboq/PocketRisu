@@ -1,5 +1,5 @@
 import { asBuffer } from 'src/ts/util';
-import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from "../parser/chatVar.svelte";
+import { getChatVarOf, getGlobalChatVar, setChatVarOf } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
 import { LuaEngine, LuaFactory } from "wasmoon";
 import { getCurrentCharacter, getCurrentChat, getDatabase, setDatabase, type Chat, type character, type Message, type triggerscript } from "../storage/database.svelte";
@@ -15,7 +15,7 @@ import { v4 } from "uuid";
 import { getModuleLorebooks, getModuleTriggers } from "./modules";
 import { Mutex } from "../mutex";
 import { tokenize } from "../tokenizer";
-import { fetchNative, readImage } from "../globalApi.svelte";
+import { fetchNative, readImage, trackCharacterForSave, requestImmediateSave } from "../globalApi.svelte";
 import { loadLoreBookV3Prompt } from './lorebook.svelte';
 import { getPersonaPrompt, getUserName, getUserIcon } from '../util';
 let luaFactory:LuaFactory
@@ -27,7 +27,14 @@ let lastRequestsCount = 0
 
 interface BasicScriptingEngineState {
     code?: string;
+    users: number
+    accessKey?: string
+    stopSending?: boolean
+    toggleSnapshot?: Record<string, string>
+    triggerId?: string
+    signal?: AbortSignal
     mutex: Mutex;
+    char?: character | simpleCharacterArgument;
     chat?: Chat;
     setVar?: (key:string, value:string) => boolean|void,
     getVar?: (key:string) => string,
@@ -38,6 +45,20 @@ interface BasicScriptingEngineState {
      * the whole run is held under `mutex.runExclusive`.
      */
     moduleId?: string,
+}
+
+function resolveEngineCharIndex(db: ReturnType<typeof getDatabase>, state: BasicScriptingEngineState): number {
+    const stateChar = state.char
+    if (stateChar && 'chaId' in stateChar && stateChar.chaId) {
+        const idx = db.characters.findIndex((c) => c?.chaId === stateChar.chaId)
+        return idx
+    }
+    return get(selectedCharID)
+}
+
+function getEngineChar(db: ReturnType<typeof getDatabase>, state: BasicScriptingEngineState): character | undefined {
+    const idx = resolveEngineCharIndex(db, state)
+    return db.characters[idx]
 }
 
 interface LuaScriptingEngineState extends BasicScriptingEngineState {
@@ -55,7 +76,6 @@ type ScriptingEngineState = LuaScriptingEngineState | PythonScriptingEngineState
 
 let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
-let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
 
 export async function runScripted(code:string, arg:{
     char?:character|simpleCharacterArgument,
@@ -68,36 +88,54 @@ export async function runScripted(code:string, arg:{
     mode?: string,
     type?: 'lua'|'py',
     moduleId?: string
+    triggerId?: string
+    scriptKey?: string
+    toggleSnapshot?: Record<string, string>
+    signal?: AbortSignal
 }){
     const type: 'lua'|'py' = arg.type ?? 'lua'
     const char = arg.char ?? getCurrentCharacter()
     const data = arg.data ?? ''
-    const setVar = arg.setVar ?? setChatVar
-    const getVar = arg.getVar ?? getChatVar
+    let chat = arg.chat ?? (arg.char && arg.char.type !== 'simple' ? arg.char.chats?.[arg.char.chatPage] : getCurrentChat())
+    const defaultVariables = char && char.type !== 'simple' ? char.defaultVariables : undefined
+    const setVar = arg.setVar ?? ((key: string, value: string) => setChatVarOf(chat, key, value))
+    const getVar = arg.getVar ?? ((key: string) => getChatVarOf(chat, key, defaultVariables))
     const meta = arg.meta ?? {}
     const mode = arg.mode ?? 'manual'
-
-    let chat = arg.chat ?? getCurrentChat()
-    let stopSending = false
     let lowLevelAccess = arg.lowLevelAccess ?? false
 
     if(type === 'lua'){
         await ensureLuaFactory()
     }
-    let ScriptingEngineState = await getOrCreateEngineState(mode, type);
-
-    return await ScriptingEngineState.mutex.runExclusive(async () => {
+    const key = JSON.stringify([type, mode, char?.chaId, chat?.id, arg.moduleId, arg.scriptKey ?? code])
+    const ScriptingEngineState = getOrCreateEngineState(key, type)
+    ScriptingEngineState.users++
+    return ScriptingEngineState.mutex.runExclusive(async () => {
+        if (arg.signal?.aborted) return { stopSending: true, chat, res: undefined }
+        ScriptingEngineState.stopSending = false
+        ScriptingEngineState.toggleSnapshot = arg.toggleSnapshot
+        ScriptingEngineState.signal = arg.signal
+        ScriptingEngineState.triggerId = arg.triggerId
         ScriptingEngineState.moduleId = arg.moduleId
+        ScriptingEngineState.char = char
         ScriptingEngineState.chat = chat
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
         if (code !== ScriptingEngineState.code) {
+            ScriptingEngineState.code = undefined
             let declareAPI:(name: string, func:Function) => void
+            const allowed = (id: string, grants: Set<string>) => {
+                const state = ScriptingEngineState
+                if (id !== state.accessKey || state.signal?.aborted || !grants.has(id)) return false
+                if (!state.signal || !state.char?.chaId || !state.chat?.id) return true
+                const target = getEngineChar(getDatabase(), state)?.chats.find(chat => chat?.id === state.chat.id)
+                return !!target && !target._placeholder
+            }
 
             if(ScriptingEngineState.type === 'lua'){
                 console.log('Creating new Lua engine for mode:', mode)
                 ScriptingEngineState.engine?.global.close()
-                ScriptingEngineState.code = code
+                ScriptingEngineState.engine = undefined
                 ScriptingEngineState.engine = await luaFactory.createEngine({injectObjects: true, enableProxy: false})
                 const luaEngine = ScriptingEngineState.engine
                 const editListeners = new Set<string>()
@@ -121,13 +159,13 @@ export async function runScripted(code:string, arg:{
                 return ScriptingEngineState.getVar(key)
             })
             declareAPI('setChatVar', (id:string,key:string, value:string) => {
-                if(!ScriptingSafeIds.has(id) && !ScriptingEditDisplayIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds) && !allowed(id, ScriptingEditDisplayIds)){
                     return
                 }
                 ScriptingEngineState.setVar(key, value)
             })
             declareAPI('setChatVarChanged', (id:string,key:string, value:string) => {
-                if(!ScriptingSafeIds.has(id) && !ScriptingEditDisplayIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds) && !allowed(id, ScriptingEditDisplayIds)){
                     return
                 }
                 if(ScriptingEngineState.setVar(key, value) === true){
@@ -135,40 +173,41 @@ export async function runScripted(code:string, arg:{
                 }
             })
             declareAPI('getGlobalVar', (id:string, key:string) => {
+                if (key.startsWith('toggle_') && ScriptingEngineState.toggleSnapshot) return ScriptingEngineState.toggleSnapshot[key] ?? 'null'
                 return getGlobalChatVar(key)
             })
             declareAPI('stopChat', (id:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
-                stopSending = true
+                ScriptingEngineState.stopSending = true
             })
             declareAPI('alertError', (id:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 alertError(value)
             })
             declareAPI('alertNormal', (id:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 alertNormal(value)
             })
             declareAPI('alertInput', (id:string, value:string, defaultValue?:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 return alertInput(value, undefined, defaultValue)
             })
             declareAPI('alertSelect', (id:string, value:string[]) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 return alertSelect(value)
             })
             declareAPI('alertConfirm', (id:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 return alertConfirm(value).then(res => res ? true : false)
@@ -211,7 +250,7 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('setChat', (id:string, index:number, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const message = ScriptingEngineState.chat.message?.at(index)
@@ -220,7 +259,7 @@ export async function runScripted(code:string, arg:{
                 }
             })
             declareAPI('setChatRole', (id:string, index:number, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const message = ScriptingEngineState.chat.message?.at(index)
@@ -229,26 +268,26 @@ export async function runScripted(code:string, arg:{
                 }
             })
             declareAPI('cutChat', (id:string, start:number, end:number) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 ScriptingEngineState.chat.message = ScriptingEngineState.chat.message.slice(start,end)
             })
             declareAPI('removeChat', (id:string, index:number) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 ScriptingEngineState.chat.message.splice(index, 1)
             })
             declareAPI('addChat', (id:string, role:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 let roleData:'user'|'char' = role === 'user' ? 'user' : 'char'
                 ScriptingEngineState.chat.message.push({role: roleData, data: value ?? ''})
             })
             declareAPI('insertChat', (id:string, index:number, role:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 let roleData:'user'|'char' = role === 'user' ? 'user' : 'char'
@@ -256,7 +295,7 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getTokens', async (id:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 return await tokenize(value)
@@ -279,7 +318,7 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('sleep', (id:string, time:number) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 return new Promise((resolve) => {
@@ -290,11 +329,15 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('cbs', (value) => {
-                return risuChatParser(value, { chara: getCurrentCharacter() })
+                return risuChatParser(value, {
+                    chara: getEngineChar(getDatabase(), ScriptingEngineState),
+                    chat: ScriptingEngineState.chat,
+                    toggleSnapshot: ScriptingEngineState.toggleSnapshot, triggerId: ScriptingEngineState.triggerId,
+                })
             })
             
             declareAPI('setFullChatMain', (id:string, value:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const realValue = JSON.parse(value)
@@ -347,14 +390,14 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('reloadDisplay', (id:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
             })
 
             declareAPI('reloadChat', (id: string, index: number) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 ReloadChatPointer.update((v) => {
@@ -365,7 +408,7 @@ export async function runScripted(code:string, arg:{
 
             //Low Level Access
             declareAPI('similarity', async (id:string, source:string, value:string[]) => {
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
                 const processer = new HypaProcesser()
@@ -374,7 +417,7 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('request', async (id:string, url:string) => {
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
 
@@ -474,7 +517,7 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('generateImage', async (id: string, value: string, negValue: string = '', options?: ImageGenerationOptions & { name?: string }) => {
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
                 const orientation = options?.orientation
@@ -482,7 +525,9 @@ export async function runScripted(code:string, arg:{
                     return 'Error: Image orientation must be landscape or portrait, received ' + orientation
                 }
 
-                const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
+                const owner = getEngineChar(getDatabase(), ScriptingEngineState)
+                if (!owner) return 'Error: character unavailable'
+                const gen = await generateAIImage(value, owner, negValue, 'inlay', { ...options, signal: ScriptingEngineState.signal })
                 if(!gen){
                     return 'Error: Image generation failed'
                 }
@@ -491,14 +536,14 @@ export async function runScripted(code:string, arg:{
                 imgHTML.src = gen
 
                 const name = typeof options?.name === 'string' && options.name ? options.name : undefined
-                const inlay = await writeInlayImage(imgHTML, { name })
+                const inlay = await writeInlayImage(imgHTML, { name, owner: { chaId: owner.chaId, chatId: ScriptingEngineState.chat.id } })
                 return `{{inlay::${inlay}}}`
             })
 
             declareAPI('getCharacterImageMain', async (id:string) => {
                 try {
                     const db = getDatabase()
-                    const selectedChar = get(selectedCharID)
+                    const selectedChar = resolveEngineCharIndex(db, ScriptingEngineState)
 
                     if (selectedChar < 0 || selectedChar >= db.characters.length) {
                         return ''
@@ -516,7 +561,7 @@ export async function runScripted(code:string, arg:{
 
                     imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    const imgid = await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image})
+                    const imgid = await writeInlayImage(imgObj, { name: character.image, ext: extention, id: character.image, owner: { chaId: character.chaId, chatId: ScriptingEngineState.chat?.id } })
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`
@@ -531,7 +576,7 @@ export async function runScripted(code:string, arg:{
 
             declareAPI('getPersonaImageMain', async (id:string) => {
                 try {
-                    const icon = getUserIcon()
+                    const icon = getUserIcon(ScriptingEngineState.chat)
 
                     if(!icon) {
                         return ''
@@ -543,7 +588,7 @@ export async function runScripted(code:string, arg:{
 
                     imgObj.src = URL.createObjectURL(new Blob([asBuffer(img)], {type: `image/${extention}`}))
 
-                    const imgid = await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon})
+                    const imgid = await writeInlayImage(imgObj, { name: icon, ext: extention, id: icon, owner: { chaId: ScriptingEngineState.char?.chaId, chatId: ScriptingEngineState.chat?.id } })
 
                     if (imgid) {
                         return `{{inlayed::${imgid}}}`
@@ -595,7 +640,7 @@ export async function runScripted(code:string, arg:{
                     role: string,
                     content: string
                 }[] = JSON.parse(promptStr)
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
                 let promptbody:OpenAIChat[] = prompt.map((dict) => {
@@ -659,14 +704,19 @@ export async function runScripted(code:string, arg:{
                 }
 
                 const options = parseLuaOptions(optionsStr) as { streaming?: boolean }
+                const targetChar = getEngineChar(getDatabase(), ScriptingEngineState)
+                if (!targetChar) return JSON.stringify({ success: false, result: 'Character unavailable' })
                 const result = await requestChatData({
                     formated: promptbody,
                     bias: {},
+                    currentChar: targetChar,
+                    currentChat: ScriptingEngineState.chat,
                     useStreaming: options.streaming === true,
                     forceStreaming: options.streaming === true,
                     noMultiGen: true,
                     moduleId: ScriptingEngineState.moduleId,
-                }, 'model')
+                    toggleSnapshot: ScriptingEngineState.toggleSnapshot,
+                }, 'model', ScriptingEngineState.signal)
 
                 if(result.type === 'fail'){
                     return JSON.stringify({
@@ -703,19 +753,23 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('simpleLLM', async (id:string, prompt:string) => {
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
+                const targetChar = getEngineChar(getDatabase(), ScriptingEngineState)
                 const result = await requestChatData({
                     formated: [{
                         role: 'user',
                         content: prompt
                     }],
                     bias: {},
+                    currentChar: targetChar,
+                    currentChat: ScriptingEngineState.chat,
                     useStreaming: false,
                     noMultiGen: true,
                     moduleId: ScriptingEngineState.moduleId,
-                }, 'model')
+                    toggleSnapshot: ScriptingEngineState.toggleSnapshot,
+                }, 'model', ScriptingEngineState.signal)
 
                 if(result.type === 'fail'){
                     return {
@@ -739,39 +793,41 @@ export async function runScripted(code:string, arg:{
             
             declareAPI('getName', (id:string) => {
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getEngineChar(db, ScriptingEngineState)
                 return char.name
             })
 
             declareAPI('setName', (id:string, name:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const char = getEngineChar(db, ScriptingEngineState)
                 if(typeof name !== 'string'){
                     throw('Invalid data type')
                 }
-                db.characters[selectedChar].name = name
+                if (char) {
+                    char.name = name
+                    trackCharacterForSave(char.chaId)
+                    void requestImmediateSave()
+                }
             })
 
             declareAPI('getDescription', (id:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getEngineChar(db, ScriptingEngineState)
                 return char.desc
             })
 
             declareAPI('setDescription', (id:string, desc:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const selectedChar = resolveEngineCharIndex(db, ScriptingEngineState)
                 const char = db.characters[selectedChar]
                 if(!char){
                     return
@@ -780,41 +836,42 @@ export async function runScripted(code:string, arg:{
                     throw('Invalid data type')
                 }
                 char.desc = desc
-                db.characters[selectedChar] = char
+                trackCharacterForSave(char.chaId)
+                void requestImmediateSave()
             })
 
             declareAPI('getCharacterFirstMessage', (id:string) => {
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getEngineChar(db, ScriptingEngineState)
                 return char.firstMessage
             })
 
             declareAPI('setCharacterFirstMessage', (id:string, data:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const selectedChar = resolveEngineCharIndex(db, ScriptingEngineState)
                 const char = db.characters[selectedChar]
                 if(typeof data !== 'string'){
                     return false
                 }
+                if (!char) return false
                 char.firstMessage = data
-                db.characters[selectedChar] = char
+                trackCharacterForSave(char.chaId)
+                void requestImmediateSave()
                 return true
             })
 
             declareAPI('getPersonaName', (id:string) => {
-                return getUserName()
+                return getUserName(ScriptingEngineState.chat)
             })
 
             declareAPI('getPersonaDescription', (id:string) => {
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getEngineChar(db, ScriptingEngineState)
 
-                return risuChatParser(getPersonaPrompt(), { chara: char })
+                return risuChatParser(getPersonaPrompt(ScriptingEngineState.chat), { chara: char, chat: ScriptingEngineState.chat, toggleSnapshot: ScriptingEngineState.toggleSnapshot })
             })
 
             declareAPI('getAuthorsNote', (id:string) => {
@@ -822,47 +879,49 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getBackgroundEmbedding', (id:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getEngineChar(db, ScriptingEngineState)
                 return char.backgroundHTML
             })
 
             declareAPI('setBackgroundEmbedding', (id:string, data:string) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
                 const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const selectedChar = resolveEngineCharIndex(db, ScriptingEngineState)
                 if(typeof data !== 'string'){
                     return false
                 }
+                if (!db.characters[selectedChar]) return false
                 db.characters[selectedChar].backgroundHTML = data
+                trackCharacterForSave(db.characters[selectedChar].chaId)
+                void requestImmediateSave()
                 return true
             })
 
             // Lore books
             declareAPI('getLoreBooksMain', (id:string, search:string) => {
                 const db = getDatabase()
-                const selectedChar = db.characters[get(selectedCharID)]
+                const selectedChar = getEngineChar(db, ScriptingEngineState)
                 if (selectedChar.type !== 'character') {
                     return
                 }
 
                 const loreSources = [
-                    selectedChar.chats[selectedChar.chatPage]?.localLore ?? [],
+                    (ScriptingEngineState.chat ?? selectedChar.chats[selectedChar.chatPage])?.localLore ?? [],
                     selectedChar.globalLore,
-                    getModuleLorebooks()
+                    getModuleLorebooks({ char: selectedChar, chat: ScriptingEngineState.chat })
                 ]
 
                 const found = []
                 for (const source of loreSources) {
                     for (const b of source) {
                         if (b.comment === search) {
-                            found.push({ ...b, content: risuChatParser(b.content, { chara: selectedChar }) })
+                            found.push({ ...b, content: risuChatParser(b.content, { chara: selectedChar, chat: ScriptingEngineState.chat, toggleSnapshot: ScriptingEngineState.toggleSnapshot }) })
                         }
                     }
                 }
@@ -879,11 +938,12 @@ export async function runScripted(code:string, arg:{
             }
 
             declareAPI('upsertLocalLoreBook', (id:string, name:string, content:string, options:upsertLoreBookOptions) => {
-                if(!ScriptingSafeIds.has(id)){
+                if(!allowed(id, ScriptingSafeIds)){
                     return
                 }
 
-                if (char.type !== 'character') {
+                const targetChar = getEngineChar(getDatabase(), ScriptingEngineState)
+                if (!targetChar || targetChar.type !== 'character') {
                     return
                 }
 
@@ -895,7 +955,7 @@ export async function runScripted(code:string, arg:{
                     secondKey = '',
                 } = options
 
-                const currentChat = char.chats[char.chatPage]
+                const currentChat = ScriptingEngineState.chat ?? targetChar.chats[targetChar.chatPage]
 
                 const newLocalLoreBooks = currentChat.localLore.filter((book) => book.comment !== name)
                 newLocalLoreBooks.push({
@@ -913,19 +973,19 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('loadLoreBooksMain', async (id:string, reserve:number) => {
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
 
                 const db = getDatabase()
 
-                const selectedChar = db.characters[get(selectedCharID)]
+                const selectedChar = getEngineChar(db, ScriptingEngineState)
 
-                if (selectedChar.type !== 'character') {
+                if (!selectedChar || selectedChar.type !== 'character') {
                     return
                 }
 
-                const fullLoreBooks = (await loadLoreBookV3Prompt()).actives
+                const fullLoreBooks = (await loadLoreBookV3Prompt({ char: selectedChar, chat: ScriptingEngineState.chat, toggleSnapshot: ScriptingEngineState.toggleSnapshot })).actives
                 const maxContext = db.maxContext - reserve
                 if (maxContext < 0) {
                     return JSON.stringify([])
@@ -935,7 +995,7 @@ export async function runScripted(code:string, arg:{
                 const loreBooks = []
 
                 for (const book of fullLoreBooks) {
-                    const parsed = risuChatParser(book.prompt, { chara: selectedChar }).trim()
+                    const parsed = risuChatParser(book.prompt, { chara: selectedChar, chat: ScriptingEngineState.chat, toggleSnapshot: ScriptingEngineState.toggleSnapshot }).trim()
                     if (parsed.length === 0) {
                         continue
                     }
@@ -960,7 +1020,7 @@ export async function runScripted(code:string, arg:{
                     role: string,
                     content: string
                 }[] = JSON.parse(promptStr)
-                if(!ScriptingLowLevelIds.has(id)){
+                if(!allowed(id, ScriptingLowLevelIds)){
                     return
                 }
                 let promptbody:OpenAIChat[] = prompt.map((dict) => {
@@ -1039,7 +1099,10 @@ export async function runScripted(code:string, arg:{
                     forceStreaming: options.streaming === true,
                     noMultiGen: true,
                     moduleId: ScriptingEngineState.moduleId,
-                }, mode as 'emotion' | 'memory' | 'otherAx' | 'submodel' | 'translate')
+                    toggleSnapshot: ScriptingEngineState.toggleSnapshot,
+                    currentChar: getEngineChar(getDatabase(), ScriptingEngineState),
+                    currentChat: ScriptingEngineState.chat,
+                }, mode as 'emotion' | 'memory' | 'otherAx' | 'submodel' | 'translate', ScriptingEngineState.signal)
 
                 if(result.type === 'fail'){
                     return JSON.stringify({
@@ -1082,7 +1145,7 @@ export async function runScripted(code:string, arg:{
                 }
 
                 const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
+                const selchar = getEngineChar(db, ScriptingEngineState)
 
                 let pointer = chat.message.length - 1
                 while (pointer >= 0) {
@@ -1121,7 +1184,7 @@ export async function runScripted(code:string, arg:{
                 }
 
                 const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
+                const selchar = getEngineChar(db, ScriptingEngineState)
 
                 let pointer = chat.message.length - 1
                 while (pointer >= 0) {
@@ -1161,7 +1224,7 @@ export async function runScripted(code:string, arg:{
             }
             ScriptingEngineState.code = code
         }
-        let accessKey = v4()
+        const accessKey = ScriptingEngineState.accessKey = v4()
         if(mode === 'editDisplay'){
             ScriptingEditDisplayIds.add(accessKey)
         }
@@ -1172,120 +1235,134 @@ export async function runScripted(code:string, arg:{
             }
         }
         let res:any
-        if(ScriptingEngineState.type === 'lua'){
-            const luaEngine = ScriptingEngineState.engine
-            try {
+        try {
+            if(ScriptingEngineState.type === 'lua'){
+                const luaEngine = ScriptingEngineState.engine
+                try {
+                    switch(mode){
+                        case 'input':{
+                            const func = luaEngine.global.get('onInput')
+                            if(func){
+                                res = await func(accessKey)
+                            }
+                            break
+                        }
+                        case 'output':{
+                            const func = luaEngine.global.get('onOutput')
+                            if(func){
+                                res = await func(accessKey)
+                            }
+                            break
+                        }
+                        case 'start':{
+                            const func = luaEngine.global.get('onStart')
+                            if(func){
+                                res = await func(accessKey)
+                            }
+                            break
+                        }
+                        case 'onButtonClick':{
+                            const func = luaEngine.global.get('onButtonClick')
+                            if(func){
+                                res = await func(accessKey, data)
+                            }
+                            break
+                        }
+                        case 'onFormSubmit':{
+                            const func = luaEngine.global.get('onFormSubmit')
+                            if(func){
+                                res = await func(accessKey, data, JSON.stringify(meta))
+                            }
+                            break
+                        }
+                        case 'editRequest':
+                        case 'editDisplay':
+                        case 'editInput':
+                        case 'editOutput':{
+                            if (!ScriptingEngineState.editListeners?.has(mode)) {
+                                res = data
+                                break
+                            }
+                            const func = luaEngine.global.get('callListenMain')
+                            if(func){
+                                // editDisplay receives and returns raw strings.
+                                const directString = mode === 'editDisplay'
+                                const value = directString ? data : JSON.stringify(data)
+                                const serializedMeta = JSON.stringify(meta)
+
+                                res = await func(mode, accessKey, value, serializedMeta)
+                                if (!directString) {
+                                    res = JSON.parse(res)
+                                }
+                            }
+                            break
+                        }
+                        default:{
+                            const func = luaEngine.global.get(mode)
+                            if(func){
+                                res = await func(accessKey)
+                            }
+                            break
+                        }
+                    }
+                    if(res === false){
+                        ScriptingEngineState.stopSending = true
+                    }
+                } catch (error) {
+                    console.error(error)
+                }
+            }
+            if(ScriptingEngineState.type === 'py'){
                 switch(mode){
                     case 'input':{
-                        const func = luaEngine.global.get('onInput')
-                        if(func){
-                            res = await func(accessKey)
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`onInput('${accessKey}')`)
                         break
                     }
                     case 'output':{
-                        const func = luaEngine.global.get('onOutput')
-                        if(func){
-                            res = await func(accessKey)
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`onOutput('${accessKey}')`)
                         break
                     }
                     case 'start':{
-                        const func = luaEngine.global.get('onStart')
-                        if(func){
-                            res = await func(accessKey)
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`onStart('${accessKey}')`)
                         break
                     }
                     case 'onButtonClick':{
-                        const func = luaEngine.global.get('onButtonClick')
-                        if(func){
-                            res = await func(accessKey, data)
-                        }
-                        break
-                    }
-                    case 'onFormSubmit':{
-                        const func = luaEngine.global.get('onFormSubmit')
-                        if(func){
-                            res = await func(accessKey, data, JSON.stringify(meta))
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`onButtonClick('${accessKey}', '${data as string}')`)
                         break
                     }
                     case 'editRequest':
                     case 'editDisplay':
                     case 'editInput':
                     case 'editOutput':{
-                        if (!ScriptingEngineState.editListeners?.has(mode)) {
-                            res = data
-                            break
-                        }
-                        const func = luaEngine.global.get('callListenMain')
-                        if(func){
-                            // editDisplay receives and returns raw strings.
-                            const directString = mode === 'editDisplay'
-                            const value = directString ? data : JSON.stringify(data)
-                            const serializedMeta = JSON.stringify(meta)
-
-                            res = await func(mode, accessKey, value, serializedMeta)
-                            if (!directString) {
-                                res = JSON.parse(res)
-                            }
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`callListenMain('${mode}', '${accessKey}', '${JSON.stringify(data)}', '${JSON.stringify(meta)}')`)
+                        res = JSON.parse(res)
                         break
                     }
                     default:{
-                        const func = luaEngine.global.get(mode)
-                        if(func){
-                            res = await func(accessKey)
-                        }
+                        res = await ScriptingEngineState.pyodide?.python(`${mode}('${accessKey}')`)
                         break
                     }
-                }   
-                if(res === false){
-                    stopSending = true
-                }
-            } catch (error) {
-                console.error(error)
-            }
-        }
-        if(ScriptingEngineState.type === 'py'){
-            switch(mode){
-                case 'input':{
-                    res = await ScriptingEngineState.pyodide?.python(`onInput('${accessKey}')`)
-                    break
-                }
-                case 'output':{
-                    res = await ScriptingEngineState.pyodide?.python(`onOutput('${accessKey}')`)
-                    break
-                }
-                case 'start':{
-                    res = await ScriptingEngineState.pyodide?.python(`onStart('${accessKey}')`)
-                    break
-                }
-                case 'onButtonClick':{
-                    res = await ScriptingEngineState.pyodide?.python(`onButtonClick('${accessKey}', '${data as string}')`)
-                    break
-                }
-                case 'editRequest':
-                case 'editDisplay':
-                case 'editInput':
-                case 'editOutput':{
-                    res = await ScriptingEngineState.pyodide?.python(`callListenMain('${mode}', '${accessKey}', '${JSON.stringify(data)}', '${JSON.stringify(meta)}')`)
-                    res = JSON.parse(res)
-                    break
-                }
-                default:{
-                    res = await ScriptingEngineState.pyodide?.python(`${mode}('${accessKey}')`)
-                    break
                 }
             }
-        }
-        ScriptingSafeIds.delete(accessKey)
-        ScriptingLowLevelIds.delete(accessKey)
-        chat = ScriptingEngineState.chat
+            chat = ScriptingEngineState.chat
 
-        return {
-            stopSending, chat, res
+            return {
+                stopSending: ScriptingEngineState.stopSending, chat, res
+            }
+        } finally {
+            ScriptingSafeIds.delete(accessKey)
+            ScriptingLowLevelIds.delete(accessKey)
+            ScriptingEditDisplayIds.delete(accessKey)
+            ScriptingEngineState.accessKey = undefined
+        }
+    }).finally(() => {
+        ScriptingEngineState.users--
+        for (const [idleKey, state] of ScriptingEngines) {
+            if (ScriptingEngines.size <= 32) break
+            if (state.users) continue
+            if (state.type === 'lua') state.engine?.global.close()
+            else state.pyodide?.close()
+            ScriptingEngines.delete(idleKey)
         }
     })
 }
@@ -1330,35 +1407,11 @@ async function ensureLuaFactory() {
     }
 }
 
-async function getOrCreateEngineState(
-    mode: string, 
-    type: 'lua'|'py'
-): Promise<ScriptingEngineState> {
-    let engineState = ScriptingEngines.get(mode);
-    if (engineState) {
-        return engineState;
-    }
-    
-    let pendingCreation = pendingEngineCreations.get(mode);
-    if (pendingCreation) {
-        return pendingCreation;
-    }
-    
-    const creationPromise = (() => {
-        const engineState: ScriptingEngineState = {
-            mutex: new Mutex(),
-            type: type,
-        };
-        ScriptingEngines.set(mode, engineState);
-
-        pendingEngineCreations.delete(mode);
-
-        return Promise.resolve(engineState);
-    })();
-    
-    pendingEngineCreations.set(mode, creationPromise);
-    
-    return creationPromise;
+function getOrCreateEngineState(key: string, type: 'lua' | 'py'): ScriptingEngineState {
+    const state = ScriptingEngines.get(key) ?? { mutex: new Mutex(), type, users: 0 }
+    ScriptingEngines.delete(key)
+    ScriptingEngines.set(key, state)
+    return state
 }
 
 function luaCodeWrapper(code:string){
@@ -1537,7 +1590,7 @@ ${code}
 `
 }
 
-export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:character|simpleCharacterArgument, mode:string, content:T, meta?:object):Promise<T>{
+export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:character|simpleCharacterArgument, mode:string, content:T, meta?:object, chatOverride?:Chat, toggleSnapshot?:Record<string, string>, signal?: AbortSignal):Promise<T>{
     switch(mode){
         case 'editinput':
             mode = 'editInput'
@@ -1554,16 +1607,18 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
 
     try {
         let data = content
+        const targetChat = chatOverride ?? (char.type !== 'simple' ? char.chats?.[char.chatPage] : undefined)
 
         const triggers = char.triggerscript.map((v) => {
             v.lowLevelAccess = false
             return v
-        }).concat(getModuleTriggers())
+        }).concat(getModuleTriggers({ char, chat: targetChat }))
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){
                 const runResult = await runScripted(trigger.effect[0].code, {
                     char: char,
+                    chat: targetChat, toggleSnapshot, signal, moduleId: trigger.moduleId, scriptKey: String(triggers.indexOf(trigger)),
                     lowLevelAccess: false,
                     mode: mode,
                     data,
@@ -1580,7 +1635,7 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     }
 }
 
-export async function runLuaInteractionTrigger(type: 'button'|'form', char: character|simpleCharacterArgument, triggerKey: string, meta?: object, chat: Chat = getCurrentChat()): Promise<any> {
+export async function runLuaInteractionTrigger(type: 'button'|'form', char: character|simpleCharacterArgument, triggerKey: string, meta?: object, chat: Chat = char.type === 'simple' ? getCurrentChat() : char.chats?.[char.chatPage]): Promise<any> {
     const mode = type === 'button' ? 'onButtonClick' : 'onFormSubmit'
     // The caller awaits this while the user can open another chat, so every
     // script here works on, and keeps its variables in, the chat it started on.
@@ -1593,7 +1648,7 @@ export async function runLuaInteractionTrigger(type: 'button'|'form', char: char
         const triggers = char.triggerscript.map<triggerscript>((v) => ({
             ...v,
             lowLevelAccess: char.type !== 'simple' ? char.lowLevelAccess ?? false : false
-        })).concat(getModuleTriggers())
+        })).concat(getModuleTriggers({ char, chat }))
 
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){

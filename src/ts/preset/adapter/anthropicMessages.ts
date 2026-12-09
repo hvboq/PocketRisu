@@ -6,7 +6,7 @@ import {
     normalizeHttpStatus,
 } from './error'
 import { prepareAdapterRequest } from './resolveCredential'
-import { parseSseStream } from './sse'
+import { drainResponseBody, MODEL_JOB_ID_HEADER, parseSseStream } from './sse'
 import type {
     AdapterChatMessage,
     AdapterChatOptions,
@@ -126,7 +126,7 @@ export async function* streamAnthropicChatRequest(
     try {
         for await (const event of parseSseStream(response.body)) {
             if (event.event === 'ping') continue
-            if (event.event === 'message_stop') return
+            if (event.event === 'message_stop') break
             if (event.event === 'error') {
                 throw deriveStreamError(event.data)
             }
@@ -144,6 +144,7 @@ export async function* streamAnthropicChatRequest(
             const delta = parseAnthropicStreamDelta(event.event, raw)
             if (delta) yield delta
         }
+        if (response.headers.has(MODEL_JOB_ID_HEADER)) await drainResponseBody(response.body)
     } catch (err) {
         if (err instanceof ModelPresetAdapterError) throw err
         throw normalizeFetchError(err)

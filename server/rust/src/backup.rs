@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,8 +36,9 @@ use crate::archive_guards::{
 };
 use crate::auth::{check_active_session, check_auth, check_backup_download_auth, header_str};
 use crate::chat_store::{
-    decode_database_with_persistent_chat_ids_report, flush_pending_db, init_chat_store_from_disk,
-    invalidate_db_cache, REMOTE_MIGRATION_MARKER_KEY,
+    decode_database_with_persistent_chat_ids_report, init_chat_store_from_disk,
+    invalidate_db_cache, queue_db_flush, DELETED_CHAT_IDS_KEY, REMOTE_MIGRATION_MARKER_KEY,
+    UNLISTED_CHAT_BODY_PREFIX, UNLISTED_CHAT_POSTS_KEY,
 };
 use crate::chunk_store::now_ms;
 use crate::cold_storage::{
@@ -153,7 +155,7 @@ pub fn lexical_resolve_path(base: &Path, input: &str) -> PathBuf {
     strip_windows_verbatim(&out)
 }
 
-fn resolve_real_ancestor_path(target: &Path) -> PathBuf {
+pub fn resolve_real_ancestor_path(target: &Path) -> PathBuf {
     let mut cur = strip_windows_verbatim(target);
     let mut tail = Vec::new();
     while !cur.exists() {
@@ -484,7 +486,7 @@ pub async fn get_backup_export_settings_estimate(
     if let Err((code, err)) = check_auth(&state, &headers) {
         return (code, err).into_response();
     }
-    if let Err(e) = flush_pending_db(&state, "settings-estimate").await {
+    if let Err(e) = queue_db_flush(&state, "settings-estimate").await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -523,7 +525,7 @@ pub async fn get_backup_export(
     let settings_only = query.get("mode").map(|s| s.as_str()) == Some("settings");
     let include_module_assets = query.get("moduleAssets").map(|s| s.as_str()) != Some("0");
 
-    if let Err(e) = flush_pending_db(&state, "backup-export").await {
+    if let Err(e) = queue_db_flush(&state, "backup-export").await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -869,6 +871,14 @@ impl Drop for PreImportGuard {
     }
 }
 
+struct InlayImportStagingGuard<'a>(&'a Path);
+
+impl Drop for InlayImportStagingGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
+}
+
 pub async fn import_backup_from_stream<S, F>(
     state: Arc<AppState>,
     mut data_source: S,
@@ -884,20 +894,18 @@ where
         state: Arc::clone(&state),
     };
 
-    const BATCH_SIZE: usize = 5000;
-    const BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
-
     let staging_dir = state.save_dir.join("inlays_import_staging");
     let backup_inlay_dir = state.save_dir.join("inlays_import_backup");
     let _ = fs::remove_dir_all(&staging_dir);
     let _ = fs::remove_dir_all(&backup_inlay_dir);
     fs::create_dir_all(&staging_dir)
         .map_err(|e| ImportError::plain(format!("create inlay staging dir: {e}")))?;
+    let _staging_guard = InlayImportStagingGuard(&staging_dir);
     let staging_canon = fs::canonicalize(&staging_dir)
         .map(|p| strip_windows_verbatim(&p))
         .unwrap_or_else(|_| staging_dir.clone());
 
-    flush_pending_db(&state, "backup-import")
+    queue_db_flush(&state, "backup-import")
         .await
         .map_err(ImportError::plain)?;
     {
@@ -921,33 +929,22 @@ where
     let mut assets_restored = 0usize;
     let mut bytes_received = 0usize;
 
-    let mut pending_kv_writes: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut pending_kv_bytes = 0usize;
+    // A leading dot is forbidden in an inlay ID, and the spool is removed before activation.
+    let staged_kv_path = staging_canon.join(".kv-import");
+    let staged_kv_file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&staged_kv_path)
+        .map_err(|e| ImportError::plain(format!("create backup KV staging file: {e}")))?;
+    let mut staged_kv_values = BufWriter::new(staged_kv_file);
+    let mut staged_kv_entries: Vec<(String, usize)> = Vec::new();
     let mut seen_entry_names: HashSet<String> = HashSet::new();
     let mut imported_inlay_ids: HashSet<String> = HashSet::new();
     let mut imported_sidecar_ids: HashSet<String> = HashSet::new();
     let mut explicit_sidecar_map: HashMap<String, InlaySidecarMeta> = HashMap::new();
     let mut legacy_inlay_info_map: HashMap<String, InlaySidecarMeta> = HashMap::new();
     let mut imported_keys: HashSet<String> = HashSet::new();
-    let mut created_keys: HashSet<String> = HashSet::new();
-
-    let flush_kv_batch = |writes: &mut Vec<(String, Vec<u8>)>, created: &mut HashSet<String>| -> Result<(), String> {
-        if writes.is_empty() {
-            return Ok(());
-        }
-        let mut db = state.db.lock().expect("db lock");
-        db.with_transaction(|tx_db| {
-            for (k, v) in writes.iter() {
-                if tx_db.kv_get_updated_at(k)?.is_none() {
-                    created.insert(k.clone());
-                }
-                tx_db.kv_set(k, v)?;
-            }
-            Ok(())
-        })?;
-        writes.clear();
-        Ok(())
-    };
 
     let mut next_entry_threshold: usize = 8;
 
@@ -1139,14 +1136,18 @@ where
                         let storage_val = if storage_key.starts_with("coldstorage/") {
                             let (cold_data, _) = parse_cold_storage_json_buffer(data, &name, true)
                                 .map_err(ImportError::plain)?;
-                            encode_cold_storage_canonical_buffer(&cold_data)
-                                .map_err(ImportError::plain)?
+                            Cow::Owned(
+                                encode_cold_storage_canonical_buffer(&cold_data)
+                                    .map_err(ImportError::plain)?,
+                            )
                         } else {
-                            data.to_vec()
+                            Cow::Borrowed(data)
                         };
-                        pending_kv_bytes += storage_val.len();
+                        staged_kv_values.write_all(&storage_val).map_err(|e| {
+                            ImportError::plain(format!("write backup KV staging file: {e}"))
+                        })?;
                         imported_keys.insert(storage_key.clone());
-                        pending_kv_writes.push((storage_key, storage_val));
+                        staged_kv_entries.push((storage_key, storage_val.len()));
                         assets_restored += 1;
                     }
                 }
@@ -1156,15 +1157,7 @@ where
                 pending_buf.drain(..offset);
             }
 
-            if pending_kv_writes.len() >= BATCH_SIZE || pending_kv_bytes >= BATCH_MAX_BYTES {
-                flush_kv_batch(&mut pending_kv_writes, &mut created_keys)
-                    .map_err(ImportError::plain)?;
-                pending_kv_bytes = 0;
-            }
-
-            next_entry_threshold = if pending_buf.is_empty() {
-                8
-            } else if pending_buf.len() < 4 {
+            next_entry_threshold = if pending_buf.len() < 4 {
                 8
             } else {
                 let name_len =
@@ -1203,6 +1196,7 @@ where
         if !pending_buf.is_empty() {
             return Err(ImportError::plain("Backup stream ended with incomplete entry"));
         }
+        drop(pending_buf);
         let Some(pending_db) = pending_database else {
             return Err(ImportError::plain("Backup does not contain database.risudat"));
         };
@@ -1214,14 +1208,28 @@ where
             }
         }
 
+        let staged_file = staged_kv_values
+            .into_inner()
+            .map_err(|e| ImportError::plain(format!("flush backup KV staging file: {e}")))?;
+        let mut staged_values = BufReader::new(staged_file);
+        staged_values
+            .rewind()
+            .map_err(|e| ImportError::plain(format!("rewind backup KV staging file: {e}")))?;
+
         let mut db = state.db.lock().expect("db lock");
         db.with_transaction(|tx_db| {
-            for (k, v) in pending_kv_writes.drain(..) {
-                if tx_db.kv_get_updated_at(&k)?.is_none() {
-                    created_keys.insert(k.clone());
-                }
-                tx_db.kv_set(&k, &v)?;
+            let mut value = Vec::new();
+            for (key, len) in staged_kv_entries {
+                value.resize(len, 0);
+                staged_values
+                    .read_exact(&mut value)
+                    .map_err(|e| format!("read backup KV staging file: {e}"))?;
+                tx_db.kv_set(&key, &value)?;
             }
+            drop(value);
+            drop(staged_values);
+            fs::remove_file(&staged_kv_path)
+                .map_err(|e| format!("remove backup KV staging file: {e}"))?;
             tx_db.kv_set(DB_BLOB_KEY, &pending_db)?;
             tx_db.kv_del_prefix(plugin_storage::PREFIX)?;
             for prefix in REPLACED_PREFIXES {
@@ -1232,6 +1240,9 @@ where
                 }
             }
             tx_db.kv_del(REMOTE_MIGRATION_MARKER_KEY)?;
+            tx_db.kv_del(UNLISTED_CHAT_POSTS_KEY)?;
+            tx_db.kv_del_prefix(UNLISTED_CHAT_BODY_PREFIX)?;
+            tx_db.kv_del(DELETED_CHAT_IDS_KEY)?;
             tx_db.clear_entities();
             Ok(())
         })
@@ -1241,16 +1252,6 @@ where
     .await;
 
     if let Err(err) = stream_res {
-        if !created_keys.is_empty() {
-            let mut db = state.db.lock().expect("db lock");
-            let _ = db.with_transaction(|tx_db| {
-                for key in &created_keys {
-                    let _ = tx_db.kv_del(key);
-                }
-                Ok(())
-            });
-        }
-        let _ = fs::remove_dir_all(&staging_dir);
         let _ = fs::remove_dir_all(&backup_inlay_dir);
         return Err(err);
     }
@@ -1276,10 +1277,7 @@ where
         let _ = fs::remove_dir_all(&backup_inlay_dir);
         Ok(())
     })();
-    if let Err(e) = swap_res {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(ImportError::plain(e));
-    }
+    swap_res.map_err(ImportError::plain)?;
 
     let db_raw_opt = state
         .db
@@ -1581,7 +1579,7 @@ pub async fn post_backup_server_save(
     if let Err((code, err)) = check_active_session(&state, &headers, false, false) {
         return (code, err).into_response();
     }
-    if let Err(e) = flush_pending_db(&state, "server-backup-save").await {
+    if let Err(e) = queue_db_flush(&state, "server-backup-save").await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -1650,11 +1648,17 @@ pub async fn post_backup_server_save(
                     return Err("Client disconnected during backup save".to_string());
                 }
                 let val_opt = match &entry.source {
-                    ExportEntrySource::Kv(key) => {
-                        state_task.db.lock().expect("db lock").kv_get(key).ok().flatten()
-                    }
+                    ExportEntrySource::Kv(key) => state_task
+                        .db
+                        .lock()
+                        .expect("db lock")
+                        .kv_get(key)
+                        .map_err(|err| format!("read backup entry {}: {err}", entry.backup_name))?,
                     ExportEntrySource::Buffer(buf) => Some(buf.clone()),
-                    ExportEntrySource::File(p) => fs::read(p).ok(),
+                    ExportEntrySource::File(path) => Some(
+                        fs::read(path)
+                            .map_err(|err| format!("read backup entry {}: {err}", entry.backup_name))?,
+                    ),
                 };
                 if let Some(val) = val_opt {
                     let enc = encode_backup_entry(&entry.backup_name, &val);
@@ -1662,7 +1666,7 @@ pub async fn post_backup_server_save(
                     bytes_written += val.len() as u64;
                 }
                 written += 1;
-                if written % 50 == 0 || written == entries.len() {
+                if written.is_multiple_of(50) || written == entries.len() {
                     let line = json!({
                         "type": "progress",
                         "current": written,
@@ -1774,7 +1778,7 @@ pub async fn get_backup_server_list(
             }),
         ));
     }
-    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    backups.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
     let list: Vec<Value> = backups.into_iter().map(|(_, v)| v).collect();
     (StatusCode::OK, Json(json!({ "backups": list }))).into_response()
 }
@@ -2169,4 +2173,101 @@ pub async fn put_backup_server_path(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestSaveDir(PathBuf);
+
+    impl Drop for TestSaveDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_backup_import_preserves_live_assets_and_cleans_staging() {
+        let temp = TestSaveDir(
+            std::env::temp_dir().join(format!("pocketrisu-backup-import-{}", uuid::Uuid::new_v4())),
+        );
+        let state = AppState::init(temp.0.clone(), None, 0).unwrap();
+        let encode_db = |marker| {
+            encode_risu_save_legacy(&json!({ "characters": [], "marker": marker }), false).unwrap()
+        };
+        let original_db = encode_db("original");
+        let imported_db = encode_db("imported");
+        {
+            let db = state.db.lock().unwrap();
+            db.kv_set(DB_BLOB_KEY, &original_db).unwrap();
+            db.kv_set("assets/shared.png", b"original asset").unwrap();
+            db.kv_set("assets/original-only.png", b"still here").unwrap();
+        }
+        let inlay = state.inlay_dir.join("sample.png");
+        fs::write(&inlay, b"original inlay").unwrap();
+
+        let mut upload = encode_backup_entry("database.risudat", &imported_db);
+        upload.extend(encode_backup_entry("shared.png", b"replacement asset"));
+        upload.extend(encode_backup_entry("inlay/sample.png", b"replacement inlay"));
+        // Reach the old stream batch boundary before simulating the disconnect.
+        for index in 0..4_999 {
+            upload.extend(encode_backup_entry(&format!("new-{index}.png"), b"new asset"));
+        }
+        let upload = Bytes::from(upload);
+        let mut received = 0usize;
+        let result = import_backup_from_stream(
+            Arc::clone(&state),
+            stream::iter([Ok(upload.clone()), Err("upload disconnected".to_string())]),
+            0,
+            None,
+            |bytes| received = bytes,
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("interrupted import succeeded");
+        };
+        assert_eq!(err.message, "upload disconnected");
+        assert_eq!(received, upload.len());
+        {
+            let db = state.db.lock().unwrap();
+            assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap(), Some(original_db));
+            assert_eq!(
+                db.kv_get("assets/shared.png").unwrap().as_deref(),
+                Some(&b"original asset"[..])
+            );
+            assert!(db.kv_get("assets/original-only.png").unwrap().is_some());
+            assert!(db.kv_get("assets/new-0.png").unwrap().is_none());
+        }
+        assert_eq!(fs::read(&inlay).unwrap(), b"original inlay");
+        let staging = state.save_dir.join("inlays_import_staging");
+        assert!(!staging.exists());
+
+        let result = import_backup_from_stream(
+            Arc::clone(&state),
+            stream::iter([Ok(upload)]),
+            0,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.assets_restored, 5_001);
+        {
+            let db = state.db.lock().unwrap();
+            assert_eq!(db.kv_get(DB_BLOB_KEY).unwrap(), Some(imported_db));
+            assert_eq!(
+                db.kv_get("assets/shared.png").unwrap().as_deref(),
+                Some(&b"replacement asset"[..])
+            );
+            assert_eq!(
+                db.kv_get("assets/new-0.png").unwrap().as_deref(),
+                Some(&b"new asset"[..])
+            );
+            assert!(db.kv_get("assets/original-only.png").unwrap().is_none());
+        }
+        assert_eq!(fs::read(inlay).unwrap(), b"replacement inlay");
+        assert!(!state.inlay_dir.join(".kv-import").exists());
+        assert!(!staging.exists());
+    }
 }

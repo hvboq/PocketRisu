@@ -1,4 +1,6 @@
 <script lang="ts">
+    import ConversationActivityBadge from '../UI/GUI/ConversationActivityBadge.svelte'
+    import { activityByCharacter } from 'src/ts/status/replyActivity'
     // Character manager: the management surface for the sidebar rail.
     // Desktop: overlay above the chat (z-40, chat stays mounted). Mobile:
     // mounted inline in the characters tab (`inline`, search from the header).
@@ -17,6 +19,7 @@
     import SettingTabs from "src/lib/UI/GUI/SettingTabs.svelte";
     import ShDropdownMenuItem from "src/lib/UI/GUI/ShDropdownMenuItem.svelte";
     import ShDropdownMenuSeparator from "src/lib/UI/GUI/ShDropdownMenuSeparator.svelte";
+    import { showConversation } from "../UI/GUI/conversationActivity";
     import CharacterRow from "./CharacterRow.svelte";
     import CharacterOrderList from "./CharacterOrderList.svelte";
     import { createIncrementalList } from "src/lib/UI/incrementalList.svelte";
@@ -113,7 +116,12 @@
             return;
         }
         if (entry.index < 0) return;
-        changeChar(entry.index);
+        const unread = $activityByCharacter.get(entry.chaId)?.unread
+        if (unread?.length) {
+            await showConversation(unread.reduce((a, b) => a.completedAt >= b.completedAt ? a : b))
+            return
+        }
+        await changeChar(findCharacterIndexbyId(entry.chaId));
         close();
     }
 
@@ -262,8 +270,8 @@
         clearSelection();
     }
 
-    function bulkList(items: { name: string }[], max = 8): string {
-        const lines = items.slice(0, max).map((it) => `• ${it.name}`);
+    function bulkList(items: { name: string, reason?: string }[], max = 8): string {
+        const lines = items.slice(0, max).map((it) => `• ${it.name}${it.reason ? " — " + it.reason : ""}`);
         if (items.length > max) lines.push(`• … +${items.length - max}`);
         return lines.join('\n');
     }
@@ -392,9 +400,8 @@
                         </div>
                     {/if}
                 </div>
-                {#if !gridCompact}
-                    <span class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
-                {/if}
+                <ConversationActivityBadge running={$activityByCharacter.get(entry.chaId)?.running.length} unread={$activityByCharacter.get(entry.chaId)?.unread.length} />
+                <span class:sr-only={gridCompact} class="w-full text-center text-xs leading-tight line-clamp-2 break-all">{entry.name}</span>
             </button>
         {/each}
     </div>

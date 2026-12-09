@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError, type JobFetchOptions } from './jobFetch'
+import {
+    cancelModelJob, isNoRetryJobError, makeJobFetch,
+    ModelJobBusyError, ModelJobConnectionLostError, ModelJobIncompleteJournalError, type JobFetchOptions,
+} from './jobFetch'
+import { ModelPresetAdapterError, normalizeFetchError } from 'src/ts/preset/adapter/error'
+import { MODEL_JOB_ID_HEADER } from 'src/ts/preset/adapter/sse'
 
 vi.mock('src/ts/globalApi.svelte', () => ({
     forageStorage: { createAuth: async () => 'test-auth' },
@@ -12,15 +17,17 @@ vi.mock('src/ts/globalApi.svelte', () => ({
 // declares only the behavior it cares about (creation outcome, stream bytes,
 // final job status).
 
-function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
+function streamOf(...chunks: (string | Uint8Array)[]): ReadableStream<Uint8Array> {
     const enc = new TextEncoder()
     return new ReadableStream({
         start(c) {
-            for (const chunk of chunks) c.enqueue(enc.encode(chunk))
+            for (const chunk of chunks) c.enqueue(typeof chunk === 'string' ? enc.encode(chunk) : chunk)
             c.close()
         },
     })
 }
+
+type JobStatus = { status: string, error?: string, bytes?: number }
 
 interface ServerBehavior {
     create?: { status: number, body?: unknown }
@@ -28,11 +35,12 @@ interface ServerBehavior {
     streamChunks?: string[]
     /** Per-attach chunk sets: successive GET /stream calls consume successive
      *  entries (the last repeats) — for reconnect tests. Overrides streamChunks. */
-    streamChunksQueue?: string[][]
+    streamChunksQueue?: (string | Uint8Array)[][]
     /** Defaults to a healthy stream (content-type + upstream-status 200). */
     streamHeaders?: Record<string, string>
     /** Body of the never-closing kind for abort tests. */
     streamNeverEnds?: boolean
+    cancelStatus?: number
     /** Reject this many GET /stream fetches (network-level) before serving.
      *  Infinity = reject every attach — for retry-exhaustion tests. */
     streamRejectTimes?: number
@@ -41,10 +49,14 @@ interface ServerBehavior {
     /** Answer this many GET /stream fetches with a middlebox 504 (no
      *  x-model-job-* headers) before serving — for gateway-timeout tests. */
     streamIntermediaryTimes?: number
+    /** Response for GET /api/model-jobs?generationId=...&chatId=... */
+    lookupByGeneration?: { status: number, body?: unknown }
+    /** Response for POST /api/model-jobs/cancel */
+    cancelByGenerationStatus?: number
     /** GET /api/model-jobs/:id after the stream ends. */
-    job?: { status: string, error?: string }
+    job?: JobStatus
     /** Successive GET /api/model-jobs/:id responses (last repeats). Overrides job. */
-    jobQueue?: { status: string, error?: string }[]
+    jobQueue?: JobStatus[]
     jobReject?: Error
 }
 
@@ -74,7 +86,7 @@ function setupServer(behavior: ServerBehavior) {
                 'x-model-job-id': 'job-1',
                 'x-model-job-upstream-status': '200',
             }
-            let chunks = behavior.streamChunks ?? []
+            let chunks: (string | Uint8Array)[] = behavior.streamChunks ?? []
             if (behavior.streamChunksQueue) {
                 chunks = behavior.streamChunksQueue.length > 1
                     ? behavior.streamChunksQueue.shift()!
@@ -84,6 +96,18 @@ function setupServer(behavior: ServerBehavior) {
                 ? new ReadableStream<Uint8Array>({ start() { /* never closes */ } })
                 : streamOf(...chunks)
             return new Response(body, { status: behavior.streamHttpStatus ?? 200, headers })
+        }
+        if (url === '/api/model-jobs/cancel' && method === 'POST') {
+            return new Response(JSON.stringify({ success: true, aborted: 1, abortedIds: ['job-1'] }), {
+                status: behavior.cancelByGenerationStatus ?? 200,
+            })
+        }
+        if (url.startsWith('/api/model-jobs?generationId=') && method === 'GET') {
+            const lookup = behavior.lookupByGeneration ?? { status: 200, body: { jobs: [] } }
+            return new Response(JSON.stringify(lookup.body ?? {}), { status: lookup.status })
+        }
+        if (url === '/api/model-jobs/job-1/cancel' && method === 'POST') {
+            return new Response('{"aborted":true}', { status: behavior.cancelStatus ?? 200 })
         }
         if (url === '/api/model-jobs/job-1' && method === 'DELETE') {
             return new Response('{"success":true}', { status: 200 })
@@ -147,6 +171,20 @@ afterEach(() => {
 // --- tests ------------------------------------------------------------------
 
 describe('makeJobFetch', () => {
+    test.each([true, false])('waits for the recovery target save before starting a job (saved: %s)', async (saved) => {
+        const { calls } = setupServer({ job: { status: 'done' } })
+        let finishSave!: (saved: boolean) => void
+        const saveChatBeforeStart = () => new Promise<boolean>(resolve => { finishSave = resolve })
+        const request = makeJobFetch(makeOpts({ saveChatBeforeStart }))('https://provider.example/v1/chat', { method: 'POST' })
+
+        expect(calls).toEqual([])
+        finishSave(saved)
+        const response = await request
+        expect(response.status).toBe(saved ? 200 : 503)
+        expect(callsFor(calls, '/api/model-jobs', 'POST')).toHaveLength(saved ? 1 : 0)
+        await response.text()
+    })
+
     test('streams journal bytes through and claims after a clean done', async () => {
         const { calls } = setupServer({ streamChunks: ['hel', 'lo ', 'world'], job: { status: 'done' } })
         const res = await makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
@@ -260,6 +298,37 @@ describe('makeJobFetch', () => {
         })
     })
 
+    test('replays a short stream from a completed job before claiming it', async () => {
+        const reply = 'hello 🙂 world'
+        const bytes = new TextEncoder().encode(reply)
+        const { calls } = setupServer({
+            // The first stream ends inside the emoji, and the replay uses different chunk boundaries.
+            streamChunksQueue: [[bytes.subarray(0, 8)], [bytes.subarray(0, 3), bytes.subarray(3)]],
+            job: { status: 'done', bytes: bytes.length },
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(res.headers.get(MODEL_JOB_ID_HEADER)).toBe('job-1')
+        expect(await drain(res)).toBe(reply)
+        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(2)
+        await vi.waitFor(() => {
+            expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+        })
+    })
+
+    test.each([
+        { bytes: 15, attaches: 4 },
+        { bytes: 2, attaches: 1 },
+    ])('does not claim a completed job when its declared $bytes bytes cannot match the stream', async ({ bytes, attaches }) => {
+        const { calls } = setupServer({ streamChunks: ['partial'], job: { status: 'done', bytes } })
+        const opts = makeOpts({ reconnectBaseDelayMs: 1 })
+        const res = await makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        await expect(drain(res)).rejects.toThrow(ModelJobIncompleteJournalError)
+        expect(isNoRetryJobError(new ModelJobIncompleteJournalError())).toBe(true)
+        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(attaches)
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
+        expect(opts.fallbackFetch).not.toHaveBeenCalled()
+    })
+
     test('reattach cycles without progress eventually error the body (끊김 ≠ 완료), no claim', async () => {
         // Server accepts every reattach but the job never progresses nor
         // finishes — the no-progress cap must break the loop.
@@ -302,7 +371,7 @@ describe('makeJobFetch', () => {
         expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
     })
 
-    test('abort fires a job DELETE', async () => {
+    test('abort requests cancellation without deleting the journal', async () => {
         const { calls } = setupServer({ streamNeverEnds: true })
         const controller = new AbortController()
         const res = await makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
@@ -313,11 +382,12 @@ describe('makeJobFetch', () => {
         void res.body!.getReader().read().catch(() => {})
         controller.abort()
         await vi.waitFor(() => {
-            expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1/cancel', 'POST')).toHaveLength(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(0)
         })
     })
 
-    test('an abort that lands while the create response is read still DELETEs the job', async () => {
+    test('an abort that lands while the create response is read still cancels the job', async () => {
         const { calls, fetchMock } = setupServer({ streamNeverEnds: true })
         const controller = new AbortController()
         // Abort right as the create response comes back: the abort event
@@ -331,123 +401,188 @@ describe('makeJobFetch', () => {
             method: 'POST', body: '{}', signal: controller.signal,
         }).catch(() => {})
         await vi.waitFor(() => {
-            expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1/cancel', 'POST')).toHaveLength(1)
+            expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(0)
         })
     })
 
-    test('an abort while the create body is still arriving finds the job by generation and DELETEs it', async () => {
-        const { calls, fetchMock } = setupServer({ streamNeverEnds: true })
+    test('an abort while creation is in flight cancels both main and aux by generationId and cancels a delayed jobId response', async () => {
+        for (const jobKind of ['main', 'aux'] as const) {
+            const calls: { url: string, init?: RequestInit }[] = []
+            let resolveCreate!: (res: Response) => void
+            const controller = new AbortController()
+            vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+                const url = String(input)
+                const method = init?.method ?? 'GET'
+                calls.push({ url, init })
+                if (url === '/api/model-jobs' && method === 'POST') {
+                    return new Promise<Response>((resolve) => { resolveCreate = resolve })
+                }
+                if (url === '/api/model-jobs/cancel' && method === 'POST') {
+                    return new Response('{"success":true,"aborted":1}', { status: 200 })
+                }
+                if (url === '/api/model-jobs/job-1/cancel' && method === 'POST') {
+                    return new Response('{"success":true,"aborted":true}', { status: 200 })
+                }
+                throw new Error(`unexpected fetch: ${method} ${url}`)
+            }))
+
+            const pending = makeJobFetch(makeOpts({ jobKind, ownerCharId: 'char-1' }))('https://provider.example/v1/chat', {
+                method: 'POST', body: '{}', signal: controller.signal,
+            })
+            await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs', 'POST')).toHaveLength(1))
+            controller.abort()
+            await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+            await vi.waitFor(() => {
+                const byGen = callsFor(calls, '/api/model-jobs/cancel', 'POST')
+                expect(byGen).toHaveLength(1)
+                expect(JSON.parse(byGen[0].init?.body as string)).toEqual({
+                    generationId: 'gen-1',
+                    chatId: 'chat-1',
+                    ownerCharId: 'char-1',
+                })
+            })
+            // Even when POST /api/model-jobs finishes late, its returned jobId is cancelled.
+            resolveCreate(new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 }))
+            await vi.waitFor(() => {
+                expect(callsFor(calls, '/api/model-jobs/job-1/cancel', 'POST')).toHaveLength(1)
+            })
+        }
+    })
+
+    test('creation 404 or 405 (unsupported endpoint) falls back to direct fetch', async () => {
+        for (const status of [404, 405]) {
+            setupServer({ create: { status, body: {} } })
+            const opts = makeOpts()
+            const init = { method: 'POST', body: '{}' }
+            const res = await makeJobFetch(opts)('https://provider.example/v1/chat', init)
+            expect(await res.text()).toBe('fallback')
+            expect(opts.fallbackFetch).toHaveBeenCalledWith('https://provider.example/v1/chat', init)
+        }
+    })
+
+    test('dropped creation response or gateway 502/504 reconciles own running or completed job without fallbackFetch', async () => {
+        for (const scenario of [
+            { createReject: new TypeError('Failed to fetch'), status: 'running' },
+            { create: { status: 504, body: {} }, status: 'done' },
+        ]) {
+            const { calls } = setupServer({
+                ...scenario,
+                lookupByGeneration: {
+                    status: 200,
+                    body: { jobs: [{ id: 'job-1', chatId: 'chat-1', generationId: 'gen-1', status: scenario.status }] },
+                },
+                streamChunks: ['reconciled reply'],
+                job: { status: 'done' },
+            })
+            const opts = makeOpts()
+            const res = await makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+            expect(await res.text()).toBe('reconciled reply')
+            expect(opts.fallbackFetch).not.toHaveBeenCalled()
+            expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(1)
+        }
+    })
+
+    test('dropped creation response throws ModelJobConnectionLostError without fallback when reconciliation is unavailable or returns 404/405', async () => {
+        for (const lookupStatus of [503, 404, 405]) {
+            setupServer({
+                createReject: new TypeError('Failed to fetch'),
+                lookupByGeneration: { status: lookupStatus, body: {} },
+            })
+            const opts = makeOpts()
+            await expect(makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
+                .rejects.toThrow(ModelJobConnectionLostError)
+            expect(opts.fallbackFetch).not.toHaveBeenCalled()
+        }
+    })
+
+    test('abort while reconciliation GET is pending rejects immediately and cancels late-found job', async () => {
+        const calls: { url: string, init?: RequestInit }[] = []
+        let resolveLookup!: (res: Response) => void
+        let rejectDelayedCreate!: (err: Error) => void
         const controller = new AbortController()
-        vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
             const url = String(input)
             const method = init?.method ?? 'GET'
+            calls.push({ url, init })
             if (url === '/api/model-jobs' && method === 'POST') {
-                calls.push({ url, init })
-                // Headers arrived; the body errors when the request is aborted.
-                const body = new ReadableStream<Uint8Array>({
-                    start(c) { init?.signal?.addEventListener('abort', () => c.error(new DOMException('The operation was aborted.', 'AbortError'))) },
-                })
-                setTimeout(() => controller.abort(), 5)
-                return new Response(body, { status: 200 })
+                return new Promise<Response>((_res, rej) => { rejectDelayedCreate = rej })
             }
-            if (url === '/api/model-jobs?active=1') {
-                calls.push({ url, init })
-                return new Response(JSON.stringify({ jobs: [
-                    { id: 'job-other', chatId: 'chat-1', generationId: 'gen-other' },
-                    { id: 'job-1', chatId: 'chat-1', generationId: 'gen-1' },
-                ] }), { status: 200 })
+            if (url.startsWith('/api/model-jobs?generationId=') && method === 'GET') {
+                return new Promise<Response>((resolve) => { resolveLookup = resolve })
             }
-            return fetchMock(input, init)
-        })
-        await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', {
+            if (url === '/api/model-jobs/cancel' && method === 'POST') {
+                return new Response('{"success":true,"aborted":1}', { status: 200 })
+            }
+            if (url === '/api/model-jobs/job-late/cancel' && method === 'POST') {
+                return new Response('{"success":true,"aborted":true}', { status: 200 })
+            }
+            throw new Error(`unexpected fetch: ${method} ${url}`)
+        }))
+
+        // 1) Abort during creation, followed by delayed creation network failure -> fires second cancel.
+        const p1 = makeJobFetch(makeOpts({ jobKind: 'aux', ownerCharId: 'char-1' }))('https://provider.example/v1/chat', {
             method: 'POST', body: '{}', signal: controller.signal,
-        })).rejects.toMatchObject({ name: 'AbortError' })
-        await vi.waitFor(() => {
-            expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(1)
         })
-        expect(callsFor(calls, '/api/model-jobs/job-other', 'DELETE')).toHaveLength(0)
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs', 'POST')).toHaveLength(1))
+        controller.abort()
+        await expect(p1).rejects.toMatchObject({ name: 'AbortError' })
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/cancel', 'POST')).toHaveLength(1))
+        rejectDelayedCreate(new TypeError('network lost'))
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/cancel', 'POST')).toHaveLength(2))
+
+        // 2) Ambiguous creation 502 enters reconcile GET; abort during pending GET rejects immediately & cancels late find.
+        const c2 = new AbortController()
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+            calls.push({ url, init })
+            if (url === '/api/model-jobs' && method === 'POST') {
+                return new Response('{}', { status: 502 })
+            }
+            if (url.startsWith('/api/model-jobs?generationId=') && method === 'GET') {
+                return new Promise<Response>((resolve) => { resolveLookup = resolve })
+            }
+            if (url === '/api/model-jobs/cancel' && method === 'POST') {
+                return new Response('{"success":true,"aborted":0}', { status: 200 })
+            }
+            if (url === '/api/model-jobs/job-late/cancel' && method === 'POST') {
+                return new Response('{"success":true,"aborted":true}', { status: 200 })
+            }
+            throw new Error(`unexpected fetch: ${method} ${url}`)
+        }))
+        const p2 = makeJobFetch(makeOpts({ jobKind: 'aux', ownerCharId: 'char-1' }))('https://provider.example/v1/chat', {
+            method: 'POST', body: '{}', signal: c2.signal,
+        })
+        await vi.waitFor(() => expect(calls.some((c) => c.url.startsWith('/api/model-jobs?generationId='))).toBe(true))
+        c2.abort()
+        await expect(p2).rejects.toMatchObject({ name: 'AbortError' })
+        resolveLookup(new Response(JSON.stringify({ jobs: [{ id: 'job-late', chatId: 'chat-1', generationId: 'gen-1' }] }), { status: 200 }))
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/job-late/cancel', 'POST')).toHaveLength(1))
     })
 
-    test('creation 409 for another generation throws ModelJobBusyError and never falls back', async () => {
-        setupServer({ create: { status: 409, body: { error: 'busy', jobId: 'job-1', generationId: 'gen-other' } } })
+    test('isNoRetryJobError detects ModelJob errors across adapter cause chain', () => {
+        const lostWrapped = normalizeFetchError(new ModelJobConnectionLostError())
+        const busyWrapped = new ModelPresetAdapterError('network', 'wrapped', { cause: new ModelJobBusyError() })
+        expect(isNoRetryJobError(lostWrapped)).toBe(true)
+        expect(lostWrapped.retryable).toBe(false)
+        expect(isNoRetryJobError(busyWrapped)).toBe(true)
+        expect(isNoRetryJobError(new TypeError('plain network error'))).toBe(false)
+    })
+
+    test('creation 500 when server confirms no job created rejects without calling fallbackFetch', async () => {
+        setupServer({
+            create: { status: 500, body: {} },
+            lookupByGeneration: { status: 200, body: { jobs: [] } },
+        })
         const opts = makeOpts()
         await expect(makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
-            .rejects.toThrow(ModelJobBusyError)
+            .rejects.toThrow('model job creation failed (500)')
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
     })
 
-    test('creation 409 without a generationId (older server) still throws ModelJobBusyError', async () => {
-        setupServer({ create: { status: 409, body: { error: 'busy', jobId: 'job-1' } } })
-        await expect(makeJobFetch(makeOpts())('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
-            .rejects.toThrow(ModelJobBusyError)
-    })
-
-    test('creation 409 for this generation\'s own job reattaches to it instead of failing (issue #87)', async () => {
-        // The send pipeline retried after the first attempt lost its stream;
-        // the server still holds our job → resume it, no new job, no busy error.
-        const { calls } = setupServer({
-            create: { status: 409, body: { error: 'busy', jobId: 'job-1', generationId: 'gen-1' } },
-            streamChunks: ['resumed'],
-            job: { status: 'done' },
-        })
-        const opts = makeOpts()
-        const res = await makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
-        expect(res.status).toBe(200)
-        expect(await res.text()).toBe('resumed')
-        expect(opts.fallbackFetch).not.toHaveBeenCalled()
-        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(1)
-        await vi.waitFor(() => {
-            expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
-        })
-    })
-
-    test('a gateway error page on the initial attach retries like a network failure (issue #87)', async () => {
-        // The reverse proxy in front of the server gave up on the pre-header
-        // wait (thinking model, slow first byte). Its 504 carries no
-        // x-model-job-* headers, so it is a transport failure, not our answer.
-        const { calls } = setupServer({
-            streamIntermediaryTimes: 2,
-            streamChunks: ['hello'],
-            job: { status: 'done' },
-        })
-        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
-        expect(await res.text()).toBe('hello')
-        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(3)
-    })
-
-    test('a headerless 500 on the initial attach stays definitive (server-side auth/handler error, not a gateway)', async () => {
-        const { calls } = setupServer({ streamHttpStatus: 500, streamHeaders: { 'content-type': 'application/json' } })
-        await expect(makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
-            .rejects.toThrow(TypeError)
-        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(1)
-    })
-
-    test('gateway errors on every initial attach end in ModelJobConnectionLostError, job left running', async () => {
-        const { calls } = setupServer({ streamIntermediaryTimes: Infinity })
-        await expect(makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' }))
-            .rejects.toThrow(ModelJobConnectionLostError)
-        expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(0)
-    })
-
-    test('creation network failure falls back to the direct fetch with the same args', async () => {
-        setupServer({ createReject: new TypeError('Failed to fetch') })
-        const opts = makeOpts()
-        const init = { method: 'POST', body: '{}' }
-        const res = await makeJobFetch(opts)('https://provider.example/v1/chat', init)
-        expect(await res.text()).toBe('fallback')
-        expect(opts.fallbackFetch).toHaveBeenCalledWith('https://provider.example/v1/chat', init)
-    })
-
-    test('creation 5xx (misbehaving/older server) falls back to the direct fetch', async () => {
-        setupServer({ create: { status: 500, body: {} } })
-        const opts = makeOpts()
-        const res = await makeJobFetch(opts)('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
-        expect(await res.text()).toBe('fallback')
-        expect(opts.fallbackFetch).toHaveBeenCalledTimes(1)
-    })
-
-    test('creation abort surfaces the abort instead of falling back', async () => {
-        setupServer({ createReject: new DOMException('The operation was aborted.', 'AbortError') })
+    test('pre-aborted signal throws AbortError before dispatching job creation', async () => {
+        const { calls } = setupServer({})
         const controller = new AbortController()
         controller.abort()
         const opts = makeOpts()
@@ -456,6 +591,15 @@ describe('makeJobFetch', () => {
             body: '{}',
             signal: controller.signal,
         })).rejects.toThrow('aborted')
+        expect(calls).toHaveLength(0)
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
     })
+})
+
+test.each([404, 405, 503])('cancel with HTTP %i never deletes the journal', async status => {
+    const { calls } = setupServer({ cancelStatus: status })
+    const response = await cancelModelJob('job-1')
+    expect(callsFor(calls, '/api/model-jobs/job-1/cancel', 'POST')).toHaveLength(1)
+    expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(0)
+    expect(response.status).toBe(status)
 })

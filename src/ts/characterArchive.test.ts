@@ -1,4 +1,4 @@
-import { describe, test, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, test, expect, vi, beforeEach } from 'vitest'
 import { get } from 'svelte/store'
 
 // Deactivate → activate before the deactivation's save reached the server:
@@ -20,6 +20,7 @@ class CharacterArchiveError extends Error {
 const flushSaves = vi.fn<() => Promise<boolean>>()
 const trackCharacterForSave = vi.fn()
 const requestImmediateSave = vi.fn()
+const removeChatDraft = vi.fn()
 const storage = {
     activateCharacter: vi.fn(),
     archiveCharacter: vi.fn(),
@@ -52,6 +53,11 @@ vi.mock('./alert', () => ({
     notifySuccess: () => {},
 }))
 vi.mock('./characters', () => ({ changeChar: () => {}, deselectCharacter: () => deselectCharacter() }))
+vi.mock('./storage/chatDraft', () => ({
+    loadChatDraft: async () => null,
+    loadSubmittedDrafts: async () => [],
+    removeChatDraft: (chaId: string, chatId: string) => removeChatDraft(chaId, chatId),
+}))
 vi.mock('./storage/chatStorage', () => ({ convertStubsToPlaceholders: (chats: any[]) => chats }))
 vi.mock('./storage/nodeStorage', () => ({ CharacterArchiveError }))
 vi.mock('src/lang', () => ({
@@ -59,6 +65,7 @@ vi.mock('src/lang', () => ({
 }))
 
 const { activateCharacter, archiveCharacter, archiveCharacters, restoreTrashedCharacter, trashDeactivatedCharacter } = await import('./characterArchive')
+const { getComposerDraft, resetComposerDrafts } = await import('src/lib/ChatScreens/composerDraft.svelte')
 
 const stub = { chaId: 'c1', name: 'One', archivedAt: 1000 }
 const restored = () => ({ chaId: 'c1', name: 'One', chats: [{ id: 'x', name: 'Chat', _stub: true }] })
@@ -66,6 +73,31 @@ const restored = () => ({ chaId: 'c1', name: 'One', chats: [{ id: 'x', name: 'Ch
 beforeEach(() => {
     vi.clearAllMocks()
     flushSaves.mockResolvedValue(true)
+})
+
+afterEach(() => resetComposerDrafts())
+
+test.each(['deactivate', 'bulk trash'])('preserves the composer draft during %s', async (action) => {
+    state.db = { characters: [restored()], nodeOnlyArchivedCharacters: [] }
+    const draft = getComposerDraft('c1', 'x')
+    draft.setText('Unsent message')
+    draft.setText('Unsent translation', true)
+    draft.addFile('attachment')
+    const archived = { ...stub, chatIds: ['x'] }
+
+    if (action === 'deactivate') {
+        storage.archiveCharacter.mockResolvedValueOnce(archived)
+        expect(await archiveCharacter(0, { skipConfirm: true })).toBe(true)
+    } else {
+        storage.archiveCharacters.mockResolvedValueOnce([{ chaId: 'c1', ok: true, stub: archived }])
+        expect(await archiveCharacters(['c1'], { trash: true })).toMatchObject({ done: 1 })
+    }
+
+    expect(state.db.characters).toEqual([])
+    expect(removeChatDraft).not.toHaveBeenCalled()
+    expect(draft.text).toBe('Unsent message')
+    expect(draft.translation).toBe('Unsent translation')
+    expect(draft.files.map(file => file.id)).toEqual(['attachment'])
 })
 
 describe('activateCharacter', () => {

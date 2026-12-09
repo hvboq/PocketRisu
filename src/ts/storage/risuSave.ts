@@ -1,4 +1,4 @@
-import { Packr, Unpackr, decode } from "msgpackr/index-no-eval";
+import { Packr, Unpackr } from "msgpackr/index-no-eval";
 import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
 import { forageStorage } from "../globalApi.svelte";
@@ -10,8 +10,34 @@ const packr = new Packr({
 
 const unpackr = new Unpackr({
     int64AsType: 'number',
-    useRecords:false
+    useRecords: false,
+    mapsAsObjects: false,
 })
+
+function mapsToPlainObjects(value: any): any {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value
+    }
+    if (value instanceof Map) {
+        const out: Record<string, any> = {}
+        for (const [k, v] of value.entries()) {
+            Object.defineProperty(out, String(k), {
+                value: mapsToPlainObjects(v),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            })
+        }
+        return out
+    }
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            value[i] = mapsToPlainObjects(value[i])
+        }
+        return value
+    }
+    return value
+}
 
 
 // NodeOnly: server cannot resolve remote blocks, always disable
@@ -628,10 +654,10 @@ export async function decodeRisuSave(data:Uint8Array){
         switch(header){
             case "compressed":
                 data = data.slice(magicCompressedHeader.length)
-                return decode(fflate.decompressSync(data))
+                return mapsToPlainObjects(unpackr.decode(fflate.decompressSync(data)))
             case "raw":
                 data = data.slice(magicHeader.length)
-                return unpackr.decode(data)
+                return mapsToPlainObjects(unpackr.decode(data))
             case "stream":{
                 await checkCompressionStreams()
                 data = data.slice(magicStreamCompressedHeader.length)
@@ -640,14 +666,14 @@ export async function decodeRisuSave(data:Uint8Array){
                 writer.write(data as any);
                 writer.close();
                 const buf = await new Response(cs.readable).arrayBuffer()
-                return unpackr.decode(new Uint8Array(buf))
+                return mapsToPlainObjects(unpackr.decode(new Uint8Array(buf)))
             }
             case "risusave":{
                 const decoder = new RisuSaveDecoder();
                 return await decoder.decode(data);
             }
         }
-        return unpackr.decode(data)
+        return mapsToPlainObjects(unpackr.decode(data))
     }
     catch (error) {
         console.error('Error decoding RisuSave data:', error);
@@ -655,14 +681,14 @@ export async function decodeRisuSave(data:Uint8Array){
             console.log('risudecode')
             const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU",'utf-8'))
             const realData = data.subarray(risuSaveHeader.length)
-            const dec = unpackr.decode(realData)
+            const dec = mapsToPlainObjects(unpackr.decode(realData))
             return dec   
         } catch (error) {
             const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)))
             try {
                 return JSON.parse(buf.toString('utf-8'))                            
             } catch (error) {
-                return unpackr.decode(buf)
+                return mapsToPlainObjects(unpackr.decode(buf))
             }
         }
     }
@@ -1360,8 +1386,13 @@ export class RisuSavePatcher {
 
         if (toSave.botPreset) {
             const normBotPresets = normalizeJSON(curBotPresets) ?? []
-            const ops = diffArrayWithIdGuard(compare, '/botPresets', lastBotPresets, normBotPresets, 'id')
-            for (const op of ops) patch.push(op)
+            if (Array.isArray(lastBotPresets)) {
+                const ops = diffArrayWithIdGuard(compare, '/botPresets', lastBotPresets, normBotPresets, 'id')
+                for (const op of ops) patch.push(op)
+            } else {
+                const op = Object.hasOwn(this.lastSyncedDb, 'botPresets') ? 'replace' : 'add'
+                patch.push({ op, path: '/botPresets', value: normBotPresets })
+            }
             this.hashBlocks['botPresets'] = calculateHash(normBotPresets);
             this.lastSyncedDb.botPresets = normBotPresets;
             this.presetBytes = utf8ByteLength(JSON.stringify(normBotPresets));
@@ -1374,7 +1405,7 @@ export class RisuSavePatcher {
             // module should pay normalize + protocol hash + diff.
             const lastModulesArr: any[] = Array.isArray(lastModules) ? lastModules : []
             const curModulesArr: any[] = Array.isArray(curModules) ? curModules : []
-            let structural = lastModulesArr.length !== curModulesArr.length
+            let structural = !Array.isArray(lastModules) || lastModulesArr.length !== curModulesArr.length
             if (!structural) {
                 const lastModIds = lastModulesArr.map((m: any) => m?.id)
                 const curModIds = curModulesArr.map((m: any) => m?.id)
@@ -1387,10 +1418,10 @@ export class RisuSavePatcher {
             }
 
             if (structural) {
-                // Structural change → single whole-array replace, exactly like
-                // diffArrayWithIdGuard, and rebuild the per-module baselines.
+                // Write the whole array and rebuild the per-module baselines.
                 const normModules = normalizeJSON(curModulesArr) ?? []
-                patch.push({ op: 'replace', path: '/modules', value: normModules })
+                const op = Object.hasOwn(this.lastSyncedDb, 'modules') ? 'replace' : 'add'
+                patch.push({ op, path: '/modules', value: normModules })
                 this.hashBlocks['modules'] = calculateHash(normModules);
                 this.lastSyncedDb.modules = normModules;
                 this.lastModuleJsons = new JsonSizeMap();
@@ -1516,12 +1547,11 @@ export class RisuSavePatcher {
             }
         }
 
-        this.lastSyncedDb = {
-            characters: this.lastSyncedDb.characters,
-            botPresets: this.lastSyncedDb.botPresets,
-            modules: this.lastSyncedDb.modules,
-            ...nextRoot
+        // Legacy saves may omit a collection until its first tracked edit.
+        for (const key of ['characters', 'botPresets', 'modules']) {
+            if (Object.hasOwn(this.lastSyncedDb, key)) nextRoot[key] = this.lastSyncedDb[key]
         }
+        this.lastSyncedDb = nextRoot
 
         return {
             patch,

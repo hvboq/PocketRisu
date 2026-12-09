@@ -35,9 +35,10 @@ function enrichDescriptor(descriptor, kind, ownerId) {
  * arrays are never mutated. Empty arrays stay inline because they cost nothing
  * and preserve old UI initialization semantics.
  */
-function stripAssetManifests(dbObj, store, { activate = true } = {}) {
-    if (!dbObj || typeof dbObj !== 'object') return { db: dbObj, migrated: [] };
+function stripAssetManifests(dbObj, store, { activate = true, stageOnly = false } = {}) {
+    if (!dbObj || typeof dbObj !== 'object') return { db: dbObj, migrated: [], ...(stageOnly ? { stagedOps: [] } : {}) };
     const migrated = [];
+    const stagedOps = [];
     const out = { ...dbObj };
 
     // `reconcile` is used when reading the canonical database.bin. Creating the
@@ -46,6 +47,11 @@ function stripAssetManifests(dbObj, store, { activate = true } = {}) {
     // A normal read of already-live content therefore cannot prune/re-activate
     // revisions behind an accepted manifest edit.
     function putCanonical(kind, ownerId, items) {
+        if (stageOnly) {
+            const prepared = store.prepareManifest(kind, ownerId, items, { activate });
+            if (prepared.pendingOp) stagedOps.push(prepared.pendingOp);
+            return prepared.descriptor;
+        }
         if (activate !== 'reconcile') {
             return store.putManifest(kind, ownerId, items, { activate });
         }
@@ -134,7 +140,7 @@ function stripAssetManifests(dbObj, store, { activate = true } = {}) {
         });
     }
 
-    return { db: out, migrated };
+    return { db: out, migrated, ...(stageOnly ? { stagedOps } : {}) };
 }
 
 function loadDescriptorItems(store, descriptor) {

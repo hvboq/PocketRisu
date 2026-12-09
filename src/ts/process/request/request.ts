@@ -4,7 +4,7 @@ import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
 import { pluginProcess, pluginV2 } from "../../plugins/plugins.svelte";
-import { getCurrentCharacter, getCurrentChat, getDatabase, type character, type MessageGenerationInfo } from "../../storage/database.svelte";
+import { getCurrentCharacter, getCurrentChat, getDatabase, type Chat, type character, type MessageGenerationInfo } from "../../storage/database.svelte";
 import { tokenizeNum, encodeWithTokenizer } from "../../tokenizer";
 import { v4 as uuidv4 } from "uuid";
 import { simplifySchema, sleep } from "../../util";
@@ -35,7 +35,7 @@ import { formatReasoningParts } from "src/ts/preset/adapter/reasoning";
 import { TOOL_CAPABLE_ADAPTER_KINDS, type AdapterKind, type ModelPreset } from "src/ts/preset/types";
 import { resolveWireModelId } from "src/ts/preset/adapter/wireInvariants";
 import { pumpPresetStream } from "./presetStreamPump";
-import { makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
+import { isNoRetryJobError, makeJobFetch, ModelJobBusyError, ModelJobConnectionLostError } from "./jobFetch";
 import { toLogSource, toRequestKind } from "./logSource";
 import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential, applyPromptPresetParams, presetSupportsVision } from "./modelPresetBinding";
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
@@ -55,6 +55,13 @@ interface requestDataArgument{
     bias: {[key:number]:number}
     biasString?: [string,number][]
     currentChar?: character
+    settings?: ReturnType<typeof getDatabase>
+    toggleSnapshot?: Record<string, string>
+    runId?: string
+    deferClaim?: (claim: () => Promise<void>) => void
+    saveChatBeforeContinuationJob?: () => Promise<boolean>
+    saveChatBeforeClassicJob?: () => Promise<boolean>
+    currentChat?: Chat
     temperature?: number
     maxTokens?:number
     PresensePenalty?: number
@@ -140,10 +147,40 @@ export type requestDataResponse = {
 
 export interface StreamResponseChunk{[key:string]:string}
 
+function resolveArgChar(arg: Pick<requestDataArgument, 'currentChar' | 'currentChat' | 'realChatId'>): character | undefined {
+    if (arg.currentChar) return arg.currentChar
+    const chatId = arg.currentChat?.id ?? arg.realChatId
+    if (chatId) return getDatabase()?.characters.find(c => c?.chats.some(chat => chat.id === chatId))
+    return getCurrentCharacter()
+}
+
+function resolveArgChat(arg: Pick<requestDataArgument, 'currentChar' | 'currentChat' | 'realChatId'>): Chat | undefined {
+    if (arg.currentChat) {
+        return arg.currentChat
+    }
+    if (arg.realChatId) {
+        const chars = getDatabase()?.characters ?? []
+        for (const char of chars) {
+            const found = char?.chats?.find((c) => c?.id === arg.realChatId)
+            if (found) {
+                return found
+            }
+        }
+        return undefined
+    }
+    if (arg.currentChar) {
+        return arg.currentChar.chats?.[arg.currentChar.chatPage]
+    }
+    return getCurrentChat()
+}
+
 export async function requestChatData(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const fallBackModels:string[] = safeStructuredClone(db?.fallbackModels?.[model] ?? [])
-    const tools = arg.tools ?? (await getTools())
+    arg.currentChar ??= resolveArgChar(arg)
+    arg.currentChat ??= resolveArgChat(arg)
+    if ((arg.realChatId || arg.currentChat?.id) && (!arg.currentChar || !arg.currentChat)) return { type: 'fail', result: 'Chat unavailable' }
+    const tools = arg.tools ?? (await getTools({ char: arg.currentChar, chat: arg.currentChat }))
     fallBackModels.push('')
     let da:requestDataResponse
 
@@ -181,21 +218,22 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
             }
             
             try{
-                const currentChar = getCurrentCharacter()
+                const currentChar = resolveArgChar(arg)
                 if(currentChar){
                     const perf = performance.now()
                     const d = await runTrigger(currentChar, 'request', {
-                        chat: getCurrentChat(),
-                        displayMode: true,
+                        chat: resolveArgChat(arg),
+                        displayMode: true, signal: abortSignal, toggleSnapshot: arg.toggleSnapshot,
                         displayData: JSON.stringify(arg.formated)
                     })
-        
-                    const got = JSON.parse(d.displayData)
-                    if(!got || !Array.isArray(got)){
-                        throw new Error('Invalid return')
+                    if(d){
+                        const got = JSON.parse(d.displayData)
+                        if(!Array.isArray(got)){
+                            throw new Error('Invalid return')
+                        }
+                        arg.formated = got
+                        console.log('Trigger time', performance.now() - perf)
                     }
-                    arg.formated = got
-                    console.log('Trigger time', performance.now() - perf)
                 }
             }
             catch(e){
@@ -305,11 +343,9 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
     }
 }
 
-export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
+export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[], db = getDatabase()){
 
     const flags = Array.isArray(modelInfo) ? modelInfo : modelInfo.flags
-    
-    const db = getDatabase()
     let systemPrompt:OpenAIChat|null = null
 
     if(!flags.includes(LLMFlags.hasFullSystemPrompt)){
@@ -393,7 +429,7 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
 
 
 export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const targ:RequestDataArgumentExtended = arg
 
     // P4 dual-regime dispatch (plan v6 §7). Resolve the per-chat ModelPreset
@@ -402,10 +438,10 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
     // is forced — fallbacks are classic model ids.
     let classicModel: string | undefined
     if(!arg.staticModel){
-        const currentChat = getCurrentChat()
-        const binding = resolveChatModelBinding(currentChat, model, arg.moduleId)
+        const currentChat = resolveArgChat(arg)
+        const binding = resolveChatModelBinding(currentChat, model, arg.moduleId, db)
         if(binding.kind === 'modelPreset'){
-            return requestModelPreset(targ, applyPromptPresetParams(binding.preset, currentChat, model), abortSignal, model)
+            return requestModelPreset(targ, applyPromptPresetParams(binding.preset, currentChat, model, db), abortSignal, model)
         }
         if(binding.kind === 'block'){
             return {
@@ -436,6 +472,7 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
     targ.temperature = arg.temperature ?? (db.temperature / 100)
     targ.bias = arg.bias
     targ.currentChar = arg.currentChar
+    targ.currentChat = resolveArgChat(arg)
     targ.useStreaming = arg.forceStreaming ? true : db.useStreaming && arg.useStreaming
     targ.continue = arg.continue ?? false
     targ.biasString = arg.biasString ?? []
@@ -457,7 +494,7 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
 
     const format = targ.modelInfo.format
 
-    targ.formated = reformater(targ.formated, targ.modelInfo)
+    targ.formated = reformater(targ.formated, targ.modelInfo, db)
 
     switch(format){
         case LLMFormat.OpenAICompatible:
@@ -770,6 +807,8 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     const transportFetch = useServerJob
         ? makeJobFetch({
             realChatId: arg.realChatId ?? genId,
+            ownerCharId: resolveArgChar(arg)?.chaId,
+            deferClaim: arg.realChatId ? arg.deferClaim : undefined,
             generationId: genId,
             adapterKind: kind,
             model: wireModel,
@@ -778,6 +817,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             outputTokens: arg.generationInfo?.outputTokens,
             maxContext: arg.generationInfo?.maxContext,
             jobKind: arg.realChatId ? 'main' : 'aux',
+            saveChatBeforeStart: arg.saveChatBeforeContinuationJob,
             streaming: resolvePresetStreaming(preset, arg),
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
@@ -824,7 +864,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         && (caps?.includes('cache') ?? false)
         && !tools && !arg.previewBody
         && (cacheAuthKind === 'x-goog-api-key' || cacheAuthKind === 'google-service-account')) {
-        const cacheChatKey = getCurrentChat()?.id
+        const cacheChatKey = resolveArgChat(arg)?.id
         if (cacheChatKey) {
             cache = {
                 promptCaching: preset.promptCaching,
@@ -871,7 +911,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // Also guarded: reformater runs outside the request try below, so a throw returns
     // a graceful fail instead of propagating (mirrors the previewBody/request catches).
     try {
-        arg.formated = reformater(safeStructuredClone(arg.formated), presetFlags)
+        arg.formated = reformater(safeStructuredClone(arg.formated), presetFlags, arg.settings)
     } catch (err) {
         return { type: 'fail', result: err instanceof Error ? err.message : String(err), model: wireModel, modelLabel: preset.name }
     }
@@ -936,7 +976,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             anthropicCache1h: getDatabase().claude1HourCaching === true,
         }
         if (reportStatus) {
-            safeStatus(() => startStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId, phase: 'connecting', now: Date.now() }))
+            safeStatus(() => startStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId, chaId: resolveArgChar(arg)?.chaId, chatName: resolveArgChat(arg)?.name, runId: arg.runId, charName: resolveArgChar(arg)?.name || undefined, phase: 'connecting', now: Date.now() }))
         }
         if(useStreaming){
             const gen = streamModelPreset(kind, preset, options, credential)
@@ -1035,7 +1075,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             // chat): a re-send would only hit the per-chat guard again, so
             // spending the retry budget here just replaces the real failure
             // text with "busy" (issue #87).
-            noRetry: err instanceof ModelJobBusyError || err instanceof ModelJobConnectionLostError,
+            noRetry: isNoRetryJobError(err),
         }
     }
 }
@@ -1145,7 +1185,7 @@ async function executeModelPresetTool(
         return { text: 'Tool call has invalid JSON arguments: ' + (e instanceof Error ? e.message : String(e)), response: [] }
     }
     try {
-        const response = await callTool(call.name, parsedArgs)
+        const response = await callTool(call.name, parsedArgs, { char: arg.currentChar, chat: arg.currentChat })
         const text = toolResponseText(response)
         return { text: text.length > 0 ? text : 'Tool call returned no text response', response }
     } catch (e) {
@@ -1156,12 +1196,12 @@ async function executeModelPresetTool(
 
 async function requestNovelAI(arg:RequestDataArgumentExtended):Promise<requestDataResponse>{
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
     const temperature = arg.temperature
     const maxTokens = arg.maxTokens
     const biasString = arg.biasString
-    const currentChar = getCurrentCharacter()
+    const currentChar = resolveArgChar(arg)
     const prompt = stringlizeNAIChat(formated, currentChar?.name ?? '', arg.continue)
     const abortSignal = arg.abortSignal
     let logit_bias_exp:{
@@ -1266,20 +1306,20 @@ async function requestNovelAI(arg:RequestDataArgumentExtended):Promise<requestDa
 
 async function requestOobaLegacy(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
     const maxTokens = arg.maxTokens
-    const currentChar = getCurrentCharacter()
+    const currentChar = resolveArgChar(arg)
     const useStreaming = arg.useStreaming
     const abortSignal = arg.abortSignal
     let streamUrl = db.textgenWebUIStreamURL.replace(/\/api.*/, "/api/v1/stream")
     let blockingUrl = db.textgenWebUIBlockingURL.replace(/\/api.*/, "/api/v1/generate")
     let bodyTemplate:{[key:string]:any} = {}
-    const prompt = applyChatTemplate(formated)
-    let stopStrings = getStopStrings(false)
+    const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: currentChar, chat: resolveArgChat(arg) })
+    let stopStrings = getStopStrings(false, resolveArgChat(arg))
     if(db.localStopStrings){
         stopStrings = db.localStopStrings.map((v) => {
-            return risuChatParser(v.replace(/\\n/g, "\n"))
+            return risuChatParser(v.replace(/\\n/g, "\n"), {chara: arg.currentChar, chat: arg.currentChat, toggleSnapshot: arg.toggleSnapshot})
         })
     }
 
@@ -1405,15 +1445,15 @@ async function requestOobaLegacy(arg:RequestDataArgumentExtended):Promise<reques
 
 async function requestOoba(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
     const maxTokens = arg.maxTokens
     const temperature = arg.temperature
-    const prompt = applyChatTemplate(formated)
-    let stopStrings = getStopStrings(false)
+    const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: resolveArgChar(arg), chat: resolveArgChat(arg) })
+    let stopStrings = getStopStrings(false, resolveArgChat(arg))
     if(db.localStopStrings){
         stopStrings = db.localStopStrings.map((v) => {
-            return risuChatParser(v.replace(/\\n/g, "\n"))
+            return risuChatParser(v.replace(/\\n/g, "\n"), {chara: arg.currentChar, chat: arg.currentChat, toggleSnapshot: arg.toggleSnapshot})
         })
     }
     let bodyTemplate:Record<string, any> = {
@@ -1476,7 +1516,7 @@ async function requestOoba(arg:RequestDataArgumentExtended):Promise<requestDataR
 }
 
 async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const isV3Model = arg.aiModel.startsWith('pluginmodel:::')
     const responseModel = isV3Model ? arg.aiModel : 'custom'
     const logStarted = Date.now()
@@ -1532,7 +1572,7 @@ async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDat
         }, [
             'frequency_penalty','min_p','presence_penalty','repetition_penalty','top_k','top_p','temperature'
         ], {}, arg.mode, {
-            modelId: arg.aiModel
+            modelId: arg.aiModel, settings: db
         }) : {
             bias: bias,
             prompt_chat: formated,
@@ -1607,7 +1647,7 @@ async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDat
 }
 
 async function requestEcho(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const delay = db.echoDelay ?? 0
     const message = db.echoMessage ?? "Echo Message"
 
@@ -1623,11 +1663,11 @@ async function requestEcho(arg:RequestDataArgumentExtended):Promise<requestDataR
 
 async function requestKobold(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const maxTokens = arg.maxTokens
     const abortSignal = arg.abortSignal
 
-    const prompt = applyChatTemplate(formated)
+    const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: resolveArgChar(arg), chat: resolveArgChat(arg) })
     const url = new URL(db.koboldURL)
     if(url.pathname.length < 3){
         url.pathname = 'api/v1/generate'
@@ -1691,11 +1731,11 @@ async function requestKobold(arg:RequestDataArgumentExtended):Promise<requestDat
 async function requestNovelList(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
 
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const maxTokens = arg.maxTokens
     const temperature = arg.temperature
     const biasString = arg.biasString
-    const currentChar = getCurrentCharacter()
+    const currentChar = resolveArgChar(arg)
     const aiModel = arg.aiModel
     const auth_key = db.novellistAPI;
     const api_server_url = 'https://api.tringpt.com/';
@@ -1765,7 +1805,7 @@ async function requestNovelList(arg:RequestDataArgumentExtended):Promise<request
     }
 
     const result = response.data.data[0];
-    const unstr = unstringlizeAIN(result, formated, currentChar?.name ?? '')
+    const unstr = unstringlizeAIN(result, formated, currentChar?.name ?? '', resolveArgChat(arg))
     return {
         'type': 'multiline',
         'result': unstr
@@ -1774,7 +1814,7 @@ async function requestNovelList(arg:RequestDataArgumentExtended):Promise<request
 
 async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
 
     if(arg.previewBody){
         return {
@@ -1846,7 +1886,7 @@ async function requestOllama(arg:RequestDataArgumentExtended):Promise<requestDat
 
 async function requestCohere(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
 
     let lastChatPrompt = ''
@@ -1978,9 +2018,9 @@ async function requestCohere(arg:RequestDataArgumentExtended):Promise<requestDat
 
 async function requestHorde(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
-    const currentChar = getCurrentCharacter()
+    const currentChar = resolveArgChar(arg)
     const abortSignal = arg.abortSignal
 
     if(arg.previewBody){
@@ -1992,7 +2032,7 @@ async function requestHorde(arg:RequestDataArgumentExtended):Promise<requestData
         }
     }
 
-    const prompt = applyChatTemplate(formated)
+    const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: currentChar, chat: resolveArgChat(arg) })
 
     const realModel = aiModel.split(":::")[1]
 
@@ -2105,13 +2145,13 @@ async function requestHorde(arg:RequestDataArgumentExtended):Promise<requestData
 
 async function requestWebLLM(arg:RequestDataArgumentExtended):Promise<requestDataResponse> {
     const formated = arg.formated
-    const db = getDatabase()
+    const db = arg.settings ?? getDatabase()
     const aiModel = arg.aiModel
-    const currentChar = getCurrentCharacter()
+    const currentChar = resolveArgChar(arg)
     const maxTokens = arg.maxTokens
     const temperature = arg.temperature
     const realModel = aiModel.split(":::")[1]
-    const prompt = applyChatTemplate(formated)
+    const prompt = applyChatTemplate(formated, { type: db.instructChatTemplate, custom: db.JinjaTemplate, char: currentChar, chat: resolveArgChat(arg) })
 
     if(arg.previewBody){
         return {

@@ -50,6 +50,7 @@ impl RunningServer {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .env_remove("PORT")
+            .env_remove("RISU_TUNNEL_DISABLED")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(dir) = current_dir {
@@ -313,6 +314,85 @@ fn healthz_and_auth_without_dist() {
     let api_missing = server.request("GET", "/api/nonexistent");
     assert_eq!(api_missing.status, 404);
     api_missing.assert_not_html();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quick_tunnel_uses_the_bound_ephemeral_port() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = TempDir::new("tunnel-ephemeral");
+    let bin_dir = cwd.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let fake_cloudflared = bin_dir.join("cloudflared");
+    fs::write(
+        &fake_cloudflared,
+        r#"#!/bin/sh
+set -e
+printf '%s\n' "$@" > tunnel-args.tmp
+mv tunnel-args.tmp tunnel-args
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cloudflared, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let server = RunningServer::spawn(&["--port", "0"], Some(cwd.path()));
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let credentials = serde_json::json!({ "password": "test-password" });
+    client
+        .post(format!("{base}/api/set_password"))
+        .json(&credentials)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login: serde_json::Value = client
+        .post(format!("{base}/api/login"))
+        .json(&credentials)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let start: serde_json::Value = client
+        .post(format!("{base}/api/tunnel/start"))
+        .header("risu-auth", login["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start["status"], "starting");
+
+    let args_path = cwd.path().join("tunnel-args");
+    let args = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match tokio::fs::read_to_string(&args_path).await {
+                Ok(args) => break args,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("read fake cloudflared arguments: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("fake cloudflared records its arguments");
+    assert_eq!(
+        args,
+        format!("tunnel\n--url\nhttp://localhost:{}\n", server.addr.port())
+    );
 }
 
 #[test]

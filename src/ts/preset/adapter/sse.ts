@@ -1,5 +1,16 @@
 import type { AdapterStreamEvent } from './types'
 
+export const MODEL_JOB_ID_HEADER = 'x-model-job-id'
+
+export async function drainResponseBody(body: ReadableStream<Uint8Array>): Promise<void> {
+    const reader = body.getReader()
+    try {
+        while (!(await reader.read()).done) { /* let the transport verify EOF */ }
+    } finally {
+        reader.releaseLock()
+    }
+}
+
 export async function* parseSseStream(
     input: ReadableStream<Uint8Array>,
 ): AsyncGenerator<AdapterStreamEvent, void, void> {

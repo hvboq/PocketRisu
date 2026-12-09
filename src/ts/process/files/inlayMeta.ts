@@ -1,3 +1,4 @@
+import type { SendTarget } from '../sendTarget'
 import { getCurrentCharacter } from "../../storage/database.svelte";
 import { NodeStorage } from "../../storage/nodeStorage";
 
@@ -40,23 +41,19 @@ class NodeInlayMetaStorage {
     async getItems(ids: string[]): Promise<Record<string, InlayAssetMeta>> {
         const result: Record<string, InlayAssetMeta> = {}
         if (!Array.isArray(ids) || ids.length === 0) return result
-        try {
-            const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
-            for (const row of rows) {
-                try {
-                    const id = row.key.replace(INLAY_META_PREFIX, '')
-                    const raw = JSON.parse(new TextDecoder().decode(row.value))
-                    const createdAt = typeof raw?.createdAt === 'number' ? raw.createdAt : 0
-                    const updatedAt = typeof raw?.updatedAt === 'number' ? raw.updatedAt : createdAt
-                    const charId = typeof raw?.charId === 'string' ? raw.charId : undefined
-                    const chatId = typeof raw?.chatId === 'string' ? raw.chatId : undefined
-                    result[id] = { createdAt, updatedAt, charId, chatId }
-                } catch {
-                    // skip corrupt meta entries
-                }
+        const rows = await this.nodeStorage.getItems(ids.map((id) => this.serverKey(id)))
+        for (const row of rows) {
+            try {
+                const id = row.key.replace(INLAY_META_PREFIX, '')
+                const raw = JSON.parse(new TextDecoder().decode(row.value))
+                const createdAt = typeof raw?.createdAt === 'number' ? raw.createdAt : 0
+                const updatedAt = typeof raw?.updatedAt === 'number' ? raw.updatedAt : createdAt
+                const charId = typeof raw?.charId === 'string' ? raw.charId : undefined
+                const chatId = typeof raw?.chatId === 'string' ? raw.chatId : undefined
+                result[id] = { createdAt, updatedAt, charId, chatId }
+            } catch {
+                // skip corrupt meta entries
             }
-        } catch {
-            // best-effort batch read
         }
         return result
     }
@@ -72,7 +69,7 @@ class NodeInlayMetaStorage {
     async entries(): Promise<[string, InlayAssetMeta][]> {
         const allKeys = await this.nodeStorage.keys(INLAY_META_PREFIX)
         const ids = allKeys.map((k) => k.replace(INLAY_META_PREFIX, ''))
-        const metas = await this.getItems(ids)
+        const metas = await this.getItems(ids).catch(() => ({}))
         return Object.entries(metas)
     }
 }
@@ -103,9 +100,9 @@ export async function getInlayMetasBatch(ids: string[]): Promise<Record<string, 
     return await getStorage().getItems(ids)
 }
 
-export function buildInlayMeta(existingMeta?: InlayAssetMeta | null): InlayAssetMeta {
+export function buildInlayMeta(existingMeta?: InlayAssetMeta | null, owner?: SendTarget): InlayAssetMeta {
     const now = Date.now()
-    const currentChar = getCurrentCharacter()
+    const currentChar = owner ? undefined : getCurrentCharacter()
     const currentCharId = typeof currentChar?.chaId === 'string' ? currentChar.chaId : undefined
     const currentChat = currentChar?.chats?.[currentChar?.chatPage ?? 0]
     const currentChatId = typeof currentChat?.id === 'string' ? currentChat.id : undefined
@@ -113,7 +110,7 @@ export function buildInlayMeta(existingMeta?: InlayAssetMeta | null): InlayAsset
     return {
         createdAt: (existingMeta?.createdAt && existingMeta.createdAt > 0) ? existingMeta.createdAt : now,
         updatedAt: now,
-        charId: (existingMeta?.charId && existingMeta.charId.length > 0) ? existingMeta.charId : currentCharId,
-        chatId: (existingMeta?.chatId && existingMeta.chatId.length > 0) ? existingMeta.chatId : currentChatId,
+        charId: (existingMeta?.charId && existingMeta.charId.length > 0) ? existingMeta.charId : owner?.chaId ?? currentCharId,
+        chatId: (existingMeta?.chatId && existingMeta.chatId.length > 0) ? existingMeta.chatId : owner?.chatId ?? currentChatId,
     }
 }

@@ -1,6 +1,7 @@
 import { get, writable, type Writable } from "svelte/store"
-import type { Database, Message } from "./storage/database.svelte"
+import type { Chat, Database, Message, character } from "./storage/database.svelte"
 import { getDatabase } from "./storage/database.svelte"
+import { getActiveParserContext } from "./parser/chatVar.svelte"
 import { selectedCharID } from "./stores.svelte"
 import { createBlankChar, getCharImage } from "./characters"
 import { isIOS } from "src/ts/platform"
@@ -28,6 +29,28 @@ export function messageForm(arg:Message[], loadPages:number){
         })
     }
     return a.slice(0, loadPages)
+}
+
+export function getSuggestionHistory(messages: readonly Message[] = [], limit = 10): Message[] {
+    const history: Message[] = []
+    for (let i = messages.length - 1; i >= 0 && history.length < limit; i--) {
+        const message = messages[i]
+        if (message.disabled === 'allBefore') break
+        if (!message.disabled && !message.isComment) history.push(message)
+    }
+    return history.reverse()
+}
+
+export function parseSuggestionList(response: string): string[] {
+    const options: string[] = []
+    for (const raw of response.split(/\r\n?|\n/)) {
+        const line = raw.trim()
+        if (/^([-*_])(?:[ \t]*\1){2,}$/.test(line)) continue
+        // A dot followed immediately by another digit is part of a number.
+        const option = /^(?:-\s*|[*+•]\s+|\d+(?:\)|\.(?!\d))\s*)(.+)$/.exec(line)?.[1].trim()
+        if (option) options.push(option)
+    }
+    return options
 }
 
 export function sleep(ms: number) {
@@ -62,33 +85,36 @@ export async function selectMultipleFile(ext:string[]){
     return arr
 }
 
-export const replacePlaceholders = (msg:string, name:string) => {
-    let db = getDatabase()
-    let selectedChar = get(selectedCharID)
-    let currentChar = db.characters[selectedChar]
-    return msg  .replace(/({{char}})|({{Char}})|(<Char>)|(<char>)/gi, currentChar.name)
-                .replace(/({{user}})|({{User}})|(<User>)|(<user>)/gi, getUserName())
-                .replace(/(\{\{((set)|(get))var::.+?\}\})/gu,'')
+export const replacePlaceholders = (msg: string, name: string, char?: character, chat?: Chat) => {
+    const currentChar = char ?? getDatabase().characters[get(selectedCharID)]
+    const userName = getUserName(chat)
+    return msg
+        .replace(/\{\{(?:set|get)var::(?:\{\{[^{}\r\n]*\}\}|.)+?\}\}/gu, '')
+        .replace(/(<user>|\{\{user\}\})|<char>|\{\{char\}\}/gi,
+            (_, userPlaceholder) => userPlaceholder ? userName : (currentChar?.name ?? name))
 }
 
-export function checkPersonaBinded(){
+export function checkPersonaBinded(chat?:Chat){
     try {
         let db = getDatabase()
-        const selectedChar = get(selectedCharID)
-        const character = db.characters[selectedChar]
-        const chat = character.chats[character.chatPage]
-        if(!chat.bindedPersona){
+        let targetChat = chat ?? getActiveParserContext()?.chat
+        if(!targetChat){
+            const selectedChar = get(selectedCharID)
+            const character = db.characters[selectedChar]
+            targetChat = character.chats[character.chatPage]
+        }
+        if(!targetChat?.bindedPersona){
             return null
         }
-        const persona = db.personas.find(v => v.id === chat.bindedPersona)
+        const persona = db.personas.find(v => v.id === targetChat.bindedPersona)
         return persona 
     } catch (error) {
         return null
     }
 }
 
-export function getUserName(){
-    const bindedPersona = checkPersonaBinded()
+export function getUserName(chat?:Chat){
+    const bindedPersona = checkPersonaBinded(chat)
     if(bindedPersona){
         return bindedPersona.name
     }
@@ -96,8 +122,8 @@ export function getUserName(){
     return db.username ?? 'User'
 }
 
-export function getUserIcon(){
-    const bindedPersona = checkPersonaBinded()
+export function getUserIcon(chat?:Chat){
+    const bindedPersona = checkPersonaBinded(chat)
     if(bindedPersona){
         return bindedPersona.icon
     }
@@ -105,8 +131,8 @@ export function getUserIcon(){
     return db.userIcon ?? ''
 }
 
-export function getPersonaPrompt(){
-    const bindedPersona = checkPersonaBinded()
+export function getPersonaPrompt(chat?:Chat){
+    const bindedPersona = checkPersonaBinded(chat)
     if(bindedPersona){
         return bindedPersona.personaPrompt
     }
@@ -282,8 +308,7 @@ export async function getEmotion(db:Database,chaEmotion:{[key:string]: [string, 
     return datas
 }
 
-export function getAuthorNoteDefaultText(){
-    const db = getDatabase()
+export function getAuthorNoteDefaultText(db = getDatabase()){
     const template = db.promptTemplate
     if(!template){
         return ''

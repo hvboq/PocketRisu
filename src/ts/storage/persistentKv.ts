@@ -63,6 +63,25 @@ export async function writePersistentJson<T>(storageKey: string, value: T): Prom
     await forageStorage.setItem(storageKey, encoder.encode(JSON.stringify(value)));
 }
 
+export async function getPersistentItemVersion(storageKey: string): Promise<string | null> {
+    await ensureStorageReady();
+    return (await forageStorage.realStorage?.getItemVersion?.(storageKey)) ?? null;
+}
+
+export async function writePersistentJsonIfVersion<T>(storageKey: string, value: T, version: string): Promise<boolean> {
+    await ensureStorageReady();
+    try {
+        await forageStorage.setItem(storageKey, encoder.encode(JSON.stringify(value)), version);
+        return true;
+    } catch (error) {
+        if (error instanceof Error) {
+            if (error.name === 'ConflictError' && (error as { code?: unknown }).code === 'KV_ETAG_MISMATCH') return false;
+            if (error.name === 'StorageRequestError' && (error as { status?: unknown }).status === 423) return false;
+        }
+        throw error;
+    }
+}
+
 export async function readPersistentBytes(storageKey: string): Promise<Uint8Array | null> {
     await ensureStorageReady();
     return await forageStorage.getItem(storageKey);

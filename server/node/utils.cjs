@@ -1,4 +1,4 @@
-const { Packr, Unpackr, decode } = require('msgpackr');
+const { Packr, Unpackr, C1 } = require('msgpackr');
 const fflate = require('fflate');
 const { randomUUID, createHash, timingSafeEqual } = require('crypto');
 const { logger } = require('./logs.cjs');
@@ -35,8 +35,56 @@ const packr = new Packr({
 
 const unpackr = new Unpackr({
     int64AsType: 'number',
-    useRecords: false
+    useRecords: false,
+    mapsAsObjects: false,
 });
+
+function isC1MarkerValue(value) {
+    return value === C1 || Boolean(value && typeof value === 'object' && value.constructor && value.constructor.name === 'C1Type');
+}
+
+function isPlainRecordObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) {
+        return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Convert msgpackr Map values back into plain objects using defineProperty so own
+ * `"__proto__"` keys survive decode without invoking Object.prototype.__proto__.
+ */
+function mapsToPlainObjects(value) {
+    if (isC1MarkerValue(value)) {
+        throw new Error('msgpack decode failed: reserved marker 0xc1');
+    }
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
+    }
+    if (value instanceof Map) {
+        const out = {};
+        for (const [k, v] of value.entries()) {
+            if (isC1MarkerValue(k)) {
+                throw new Error('msgpack decode failed: reserved marker 0xc1');
+            }
+            Object.defineProperty(out, String(k), {
+                value: mapsToPlainObjects(v),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        return out;
+    }
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            value[i] = mapsToPlainObjects(value[i]);
+        }
+        return value;
+    }
+    return value;
+}
 
 /**
  * Ensure every bot preset in a decoded database has a stable string id.
@@ -236,10 +284,11 @@ class RisuSaveDecoder {
         // were saved as remote blocks by upstream RisuAI or by an earlier
         // NodeOnly version. It also gets the block type the REMOTE block names.
         // `onBlockError({ name, type, error })` is told about every block that
-        // could not be read or applied and was skipped.
+        // could not be read or applied, or about a missing root block.
         const { resolveRemote = null, onBlockError = null } = options;
         let offset = magicRisuSaveHeader.length;
         let db = {};
+        let hasRoot = false;
 
         while (offset < data.length) {
             let type = -1;
@@ -303,6 +352,7 @@ class RisuSaveDecoder {
                 switch (this.blocks[key].type) {
                     case RisuSaveType.ROOT: {
                         const rootData = JSON.parse(this.blocks[key].content);
+                        hasRoot ||= isPlainRecordObject(rootData);
                         for (const rootKey in rootData) {
                             if (!db[rootKey] && !rootKey.startsWith('__')) {
                                 db[rootKey] = rootData[rootKey];
@@ -392,6 +442,9 @@ class RisuSaveDecoder {
                 }
             }
         }
+        if (!hasRoot) {
+            onBlockError?.({ name: 'root', type: RisuSaveType.ROOT, error: new Error('Missing or invalid root block') });
+        }
         if(!Array.isArray(db.characters)){
             db.characters = [];
         }
@@ -435,34 +488,37 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         switch (header) {
             case "compressed":
                 data = data.slice(magicCompressedHeader.length);
-                return decode(fflate.decompressSync(data));
+                return mapsToPlainObjects(unpackr.decode(fflate.decompressSync(data)));
             case "raw":
                 data = data.slice(magicHeader.length);
-                return unpackr.decode(data);
+                return mapsToPlainObjects(unpackr.decode(data));
             case "stream": {
                 data = data.slice(magicStreamCompressedHeader.length);
-                return unpackr.decode(await gunzipStream(data));
+                return mapsToPlainObjects(unpackr.decode(await gunzipStream(data)));
             }
             case "risusave": {
                 const decoder = new RisuSaveDecoder();
                 return await decoder.decode(data, options);
             }
         }
-        return unpackr.decode(data);
+        return mapsToPlainObjects(unpackr.decode(data));
     } catch (error) {
         logger.error('Error decoding RisuSave data:', error);
-        try {
-            const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU", 'utf-8'));
-            const realData = data.subarray(risuSaveHeader.length);
-            const dec = unpackr.decode(realData);
-            return dec;
-        } catch (error) {
-            const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)));
+        const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU", 'utf-8'));
+        if (data.length > risuSaveHeader.length && risuSaveHeader.every((b, i) => data[i] === b)) {
             try {
-                return JSON.parse(buf.toString('utf-8'));
-            } catch (error) {
-                return unpackr.decode(buf);
+                const realData = data.subarray(risuSaveHeader.length);
+                const dec = mapsToPlainObjects(unpackr.decode(realData));
+                return dec;
+            } catch (_) {
+                // Fall through to decompression fallback
             }
+        }
+        const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)));
+        try {
+            return JSON.parse(buf.toString('utf-8'));
+        } catch (error) {
+            return mapsToPlainObjects(unpackr.decode(buf));
         }
     }
 }
@@ -605,15 +661,77 @@ function normalizeJSON(value) {
     const result = {};
     for (const key in value) {
         if (Object.prototype.hasOwnProperty.call(value, key)) {
-            const propValue = value[key];
+            const propValue = Object.getOwnPropertyDescriptor(value, key)?.value;
             if (propValue !== undefined) {
                 const normalized = normalizeJSON(propValue);
-                if (normalized !== undefined)
-                    result[key] = normalized;
+                if (normalized !== undefined) {
+                    Object.defineProperty(result, key, {
+                        value: normalized,
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    });
+                }
             }
         }
     }
     return result;
+}
+
+/**
+ * Canonical JSON serialization for cross-runtime SHA-256 hashing.
+ * Domain invariant: operates on ECMAScript IEEE-754 finite numbers (`f64`),
+ * matching Rust `chat_store::write_canonical_json` (`as_f64` + `format_f64_js`)
+ * and frontend `canonicalChatBodyJson`.
+ */
+function canonicalizeJsonForHash(value) {
+    if (value === null || value === undefined) return 'null';
+    if (typeof value === 'boolean') return value ? 'true' : 'false';
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) return 'null';
+        return Object.is(value, -0) ? '0' : JSON.stringify(value);
+    }
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        return '[' + value.map((item) => canonicalizeJsonForHash(item)).join(',') + ']';
+    }
+    if (typeof value === 'object') {
+        const keys = Object.keys(value).filter((k) => {
+            const desc = Object.getOwnPropertyDescriptor(value, k);
+            return desc !== undefined && desc.value !== undefined;
+        });
+        keys.sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+        return '{' + keys.map((k) => {
+            const propVal = Object.getOwnPropertyDescriptor(value, k)?.value;
+            return JSON.stringify(k) + ':' + canonicalizeJsonForHash(propVal);
+        }).join(',') + '}';
+    }
+    return 'null';
+}
+
+function stripChatStubFieldsForHash(normalized) {
+    if (normalized && typeof normalized === 'object' && !Array.isArray(normalized)) {
+        delete normalized._stub;
+        delete normalized.name;
+        delete normalized.lastDate;
+        delete normalized.folderId;
+        delete normalized.modules;
+    }
+    return normalized;
+}
+
+function computeChatContentHash(chat) {
+    const normalized = stripChatStubFieldsForHash(normalizeJSON(chat));
+    const canonical = canonicalizeJsonForHash(normalized);
+    return 'v2:' + createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function computeLegacyFullChatHash(chat) {
+    return calculateHash(normalizeJSON(chat)).toString(16);
+}
+
+function computeLegacyBodyChatHash(chat) {
+    return calculateHash(stripChatStubFieldsForHash(normalizeJSON(chat))).toString(16);
 }
 
 // Strip auth/control and hop-by-hop headers before forwarding a client-supplied
@@ -756,11 +874,17 @@ module.exports = {
     encodeRisuSaveLegacy,
     calculateHash,
     normalizeJSON,
+    canonicalizeJsonForHash,
+    stripChatStubFieldsForHash,
+    computeChatContentHash,
+    computeLegacyFullChatHash,
+    computeLegacyBodyChatHash,
     normalizeForwardHeaders,
     timingSafeStringEqual,
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
+    isPlainRecordObject,
     checkHeader,
     checkCompressionStreams,
     hasRemoteBlocks,

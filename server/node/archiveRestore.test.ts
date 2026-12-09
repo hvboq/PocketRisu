@@ -59,7 +59,8 @@ function reservePort(): Promise<number> {
 }
 
 async function waitForServer() {
-    const deadline = Date.now() + 10_000
+    // Allow a cold child process to start under parallel suite load.
+    const deadline = Date.now() + 20_000
     while (Date.now() < deadline) {
         if (child.exitCode !== null) {
             throw new Error(`server exited early\nstdout:\n${stdout}\nstderr:\n${stderr}`)
@@ -332,7 +333,7 @@ describe('reactivated characters whose chat bodies only the archive rows hold', 
         await new Promise((resolve) => setTimeout(resolve, 6500))
         const back = (await diskDb()).characters.find((c: any) => c.chaId === 'back')
         expect(back.chats[0].message).toEqual([{ role: 'user', data: 'from the row' }, { role: 'char', data: 'reply' }])
-    }, 20_000)
+    })
 
     // A legacy hybrid chat (`_stub: true` with its messages still inline)
     // already has its body, possibly newer than the row: loading only drops
@@ -355,7 +356,7 @@ describe('reactivated characters whose chat bodies only the archive rows hold', 
         expect(opened.status).toBe(200)
         const chat = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await opened.arrayBuffer())))
         expect(chat.message).toEqual([{ role: 'user', data: 'newer, on disk' }])
-    }, 20_000)
+    })
 })
 
 // Activation registers the chats; the client's save then puts the character

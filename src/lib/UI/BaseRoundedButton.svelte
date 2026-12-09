@@ -2,13 +2,15 @@
   interface Props {
     isDisabled?: boolean;
     onClick: () => void;
+    label?: string;
     children?: import('svelte').Snippet;
   }
 
-  let { isDisabled = false, onClick, children }: Props = $props();
+  let { isDisabled = false, onClick, label, children }: Props = $props();
 </script>
 
 <button
+  aria-label={label}
   disabled={isDisabled}
   onclick={onClick}
   class="flex h-[56px] w-[56px] cursor-pointer select-none items-center justify-center

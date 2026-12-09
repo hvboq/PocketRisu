@@ -21,6 +21,7 @@ import { applyModelPresetDefaults } from '../preset/dbDefaults';
 import type { ApiKeyPoolEntry, ModelBindingFields, ModelBindingSet, ModelPreset, ModelPresetMigrationSummary, RegistryCache } from '../preset/types';
 import { emptyModelBinding } from '../preset/types';
 import { isChatStub } from './chatStub';
+import { deterministicLegacyMessageId } from './chatFingerprint';
 
 //APP_VERSION_POINT is to locate the app version in the database file for version bumping
 export let appVer = "2026.2.291" //<APP_VERSION_POINT>
@@ -534,6 +535,9 @@ export function setDatabase(data:Database){
     data.openrouterMiddleOut ??= false
     data.memoryLimitThickness ??= 1
     data.modules ??= []
+    if (data.modules.some(module => module == null)) {
+        data.modules = data.modules.filter(module => module != null)
+    }
     data.moduleFolders ??= []
     data.enabledModules ??= []
     data.additionalParams ??= []
@@ -2279,16 +2283,27 @@ export type FormatingOrderItem = 'main'|'jailbreak'|'chats'|'lorebook'|'globalNo
  * Ensure a Chat object has all required fields.
  * Call at trust boundaries: after hydration, before assigning to character.chats, etc.
  */
-export function normalizeChat(chat: Partial<Chat>): Chat {
+export function normalizeChat(chat: Partial<Chat>, indexOffset = 0): Chat {
     const c = chat as Chat
     if (!Array.isArray(c.message)) c.message = []
     if (typeof c.note !== 'string') c.note = ''
     if (typeof c.name !== 'string') c.name = ''
     if (!Array.isArray(c.localLore)) c.localLore = []
     // Every message needs a stable id: memory summaries, bookmarks and edit
-    // detection key on it. Imports and older saves may lack one.
-    for (const message of c.message) {
-        if (message && !message.chatId) message.chatId = uuidv4()
+    // detection key on it. Imports and older saves may lack one. Assign
+    // deterministically so concurrent clients converge on the same ID.
+    const usedIds = new Set<string>()
+    for (const m of c.message) {
+        if (m && typeof m.chatId === 'string' && m.chatId) {
+            usedIds.add(m.chatId)
+        }
+    }
+    const chatKey = typeof c.id === 'string' ? c.id : ''
+    for (let i = 0; i < c.message.length; i++) {
+        const message = c.message[i]
+        if (message && !message.chatId) {
+            message.chatId = deterministicLegacyMessageId(chatKey, indexOffset + i, message, usedIds)
+        }
     }
     return c
 }
@@ -2339,6 +2354,7 @@ export interface Chat{
      * (temperature, top_p, penalties, ...). Off (or absent) => preset params only.
      * No effect in classic mode, where prompt-preset params already apply. */
     usePromptPresetParams?: boolean
+    unclaimedRecoveredJobIds?: string[]
     /** Runtime-only: true while awaiting hydration from server. Never persisted. */
     _placeholder?: boolean
 }
@@ -2390,6 +2406,14 @@ export interface ChatFolder{
     folded:boolean
 }
 
+export interface PendingContinuation {
+    generationId: string
+    prefix: string
+    applied?: true
+    appliedFingerprint?: string
+    discarded?: true
+}
+
 export interface Message{
     role: 'user'|'char'
     data: string
@@ -2397,6 +2421,9 @@ export interface Message{
     chatId?:string
     time?: number
     generationInfo?: MessageGenerationInfo
+    generatedReplyFingerprint?: string
+    pendingContinuation?: PendingContinuation
+    pendingContinuations?: PendingContinuation[]
     promptInfo?: MessagePresetInfo
     name?:string
     otherUser?:boolean
@@ -2410,6 +2437,7 @@ export interface MessageGenerationInfo{
     model?: string
     modelId?: string
     generationId?: string
+    continuationPrefix?: string
     inputTokens?: number
     outputTokens?: number
     maxContext?: number

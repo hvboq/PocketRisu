@@ -1,7 +1,7 @@
 <script lang="ts">
     import { DynamicGUI, settingsOpen, sideBarStore, openPresetList, openCharacterManager, openModelPresetList, openModelProfileBrowser, openPersonaList, personaSelectCallback, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, MobileGUI, loadedStore, accountImportBlocking, alertStore, LoadingStatusState, bookmarkListOpen, popupStore, popUpEditorStore } from './ts/stores.svelte';
     import Sidebar from './lib/SideBars/Sidebar.svelte';
-    import { DBState } from './ts/stores.svelte';
+    import { DBState, selIdState } from './ts/stores.svelte';
     import ChatScreen from './lib/ChatScreens/ChatScreen.svelte';
     import AlertComp from './lib/Others/AlertComp.svelte';
     import RealmPopUp from './lib/UI/Realm/RealmPopUp.svelte';
@@ -11,8 +11,8 @@
     import Settings from './lib/Setting/Settings.svelte';
     import RisuAccountImportScreen from './lib/Setting/RisuAccountImportScreen.svelte';
     import { showRealmInfoStore, importCharacterProcess } from './ts/characterCards';
-    import { importPreset, getDatabase, setDatabase } from './ts/storage/database.svelte';
-    import { readModule } from './ts/process/modules';
+    import { importPreset, setDatabase } from './ts/storage/database.svelte';
+    import { importLegacyModule } from './ts/process/modules';
     import { notifySuccess } from './ts/alert';
     import { language } from './lang';
     import SavePopupIconComp from './lib/Others/SavePopupIcon.svelte';
@@ -41,6 +41,20 @@
     import PopupList from './lib/UI/PopupList.svelte';
     import LoadingOverlay from './lib/Others/LoadingOverlay.svelte';
     import Toaster from './lib/UI/GUI/Toaster.svelte';
+    import ConversationActivityPanel from './lib/UI/GUI/ConversationActivityPanel.svelte'
+    import ConversationLiveAnnouncer from './lib/UI/GUI/ConversationLiveAnnouncer.svelte'
+    import { chatGenKey, registerActiveChatKeyResolver } from './ts/process/generationState'
+    import { totalUnreadChats } from './ts/status/replyActivity'
+    const baseTitle = document.title
+    $effect(() => { document.title = $totalUnreadChats ? '(' + $totalUnreadChats + ') ' + baseTitle : baseTitle })
+    $effect(() => {
+        registerActiveChatKeyResolver(() => {
+            const char = DBState?.db?.characters?.[selIdState.selId]
+            const chat = char?.chats?.[char.chatPage]
+            return chat ? chatGenKey(chat.id) : undefined
+        })
+        return () => registerActiveChatKeyResolver(null)
+    })
     import RequestStatusToaster from './lib/UI/GUI/RequestStatusToaster.svelte';
     import { createKeepAliveAudio } from './ts/keepAliveAudio';
     import { RISU_APP_INTERNAL_DRAG_TYPE, RISU_SIDEBAR_DRAG_TYPE } from './ts/dragTypes';
@@ -92,11 +106,7 @@
         await importPreset({ name: file.name, data })
         notifySuccess(language.successImport)
     } else if (name.endsWith('.risum')) {
-        const data = new Uint8Array(await file.arrayBuffer())
-        const module = await readModule(Buffer.from(data))
-        const db = getDatabase()
-        db.modules.push(module)
-        notifySuccess(language.successImport)
+        await importLegacyModule(new Uint8Array(await file.arrayBuffer()))
     } else {
         await importCharacterProcess({
             name: file.name,
@@ -291,6 +301,8 @@
     {#if assetViewerStore.open}
         <AssetViewer />
     {/if}
+    <ConversationActivityPanel />
+    <ConversationLiveAnnouncer />
     <Toaster />
     <RequestStatusToaster />
 </main>

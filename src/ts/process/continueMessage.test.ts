@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest'
-import { writeContinuedMessage } from './continueMessage'
+import { syncSelectedSwipe, writeContinuedMessage } from './continueMessage'
 import type { Message } from '../storage/database.svelte'
 
 const update = (data: string) => ({
@@ -23,6 +23,13 @@ describe('continue', () => {
             data: 'B and more', chatId: 'old-id', swipeId: 1, name: 'Bob', disabled: false,
         })
         expect(messages[0].swipes).toBe(swipes)
+        expect(swipes).toEqual(['A', 'B and more', 'C'])
+    })
+
+    test('uses the visible text for an older saved swipe before moving away', () => {
+        const message: Message = { role: 'char', data: 'B and more', swipes: ['A', 'B', 'C'], swipeId: 1 }
+        expect(syncSelectedSwipe(message)).toBe(1)
+        expect(message.swipes).toEqual(['A', 'B and more', 'C'])
     })
 
     test('a message without an id gets the new one', () => {

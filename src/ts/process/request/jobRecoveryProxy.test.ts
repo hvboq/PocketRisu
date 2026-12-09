@@ -1,4 +1,4 @@
-import { describe, expect, test, vi, afterEach } from 'vitest'
+import { describe, expect, test, vi, beforeAll, afterEach } from 'vitest'
 import { flushSync } from 'svelte'
 import { makeStateProxy, observeReactive } from './proxyFixture.svelte'
 
@@ -18,15 +18,22 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('src/ts/globalApi.svelte', () => ({
-    forageStorage: { createAuth: async () => 'test-auth' },
+    forageStorage: { createAuth: async () => 'test-auth', getWriterLockState: async () => 'active' },
 }))
 vi.mock('src/ts/storage/database.svelte', () => ({
     getDatabase: () => mocks.db,
 }))
 vi.mock('src/ts/storage/chatStorage', () => ({
     ensureChatHydrated: (...args: unknown[]) => mocks.hydrate(...args),
-    saveChatToServer: async (chaId: string, index: number, chatId: string, chat: any) => {
-        mocks.saved.push({ chaId, index, chatId, chat: JSON.parse(JSON.stringify(chat)) })
+    updateChatFromServer: async (chaId: string, index: number, chatId: string, live: any, update: (chat: any, original: any) => boolean, canApply: () => boolean) => {
+        if (!canApply()) return null
+        const next = JSON.parse(JSON.stringify(live))
+        if (update(next, live)) {
+            mocks.saved.push({ chaId, index, chatId, chat: JSON.parse(JSON.stringify(next)) })
+            if (!next.unclaimedRecoveredJobIds) delete live.unclaimedRecoveredJobIds
+            Object.assign(live, next)
+        }
+        return next
     },
 }))
 vi.mock('src/ts/alert', () => ({
@@ -67,6 +74,10 @@ function stubServer() {
         throw new Error(`unexpected fetch: ${method} ${url}`)
     }))
 }
+
+beforeAll(async () => {
+    await import('./jobRecovery')
+})
 
 afterEach(() => {
     vi.unstubAllGlobals()
@@ -132,7 +143,9 @@ describe('recovery against a real $state proxy (field-bug pin)', () => {
         // Persisted: the save watcher only tracks the ON-SCREEN chat, so
         // recovery has to save this itself or the text dies on the next reload
         // (field bug 2026-07-29).
-        expect(mocks.saved).toHaveLength(1)
+        expect(mocks.saved).toHaveLength(2)
+        expect(mocks.saved[0].chat.unclaimedRecoveredJobIds).toEqual(['job-1'])
+        expect(mocks.saved[1].chat.unclaimedRecoveredJobIds).toBeUndefined()
         expect(mocks.saved[0]).toMatchObject({ chaId: 'cha-1', index: 0, chatId: 'chat-1' })
         expect(mocks.saved[0].chat.message[1].data).toBe('Hello from the journal')
         obs.stop()
@@ -163,7 +176,9 @@ describe('recovery against a real $state proxy (field-bug pin)', () => {
         expect(mocks.db.characters[0].chats[0].message).toHaveLength(2)
         expect(mocks.db.characters[0].chats[0].message[1].data).toBe('Hello from the journal')
         expect(obs.current).toBe(2) // reactive observer saw the push
-        expect(mocks.saved).toHaveLength(1)
+        expect(mocks.saved).toHaveLength(2)
+        expect(mocks.saved[0].chat.unclaimedRecoveredJobIds).toEqual(['job-1'])
+        expect(mocks.saved[1].chat.unclaimedRecoveredJobIds).toBeUndefined()
         expect(mocks.saved[0].chat.message).toHaveLength(2)
         obs.stop()
     })

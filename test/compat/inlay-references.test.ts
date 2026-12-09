@@ -119,9 +119,18 @@ describe('inlay references', () => {
     const firstSave = path.join(first.cwd, 'save')
     const { key, meta } = archiveMetaRow(firstSave)
     for (const id of ['a-data', 'a-swipe', 'a-var']) expect(meta.inlayRefs[id]).toBeGreaterThan(0)
-    delete meta.inlayRefsVersion
+    meta.inlayRefsVersion = 2
     meta.inlayRefs = { 'a-data': 1 }
     const sqlite = new Database(path.join(firstSave, 'risuai.db'))
+    const payloadKey = key.replace('archive-meta/', 'archive/')
+    const payloadRow = sqlite.prepare('SELECT value FROM kv WHERE key = ?').get(payloadKey) as { value: Buffer }
+    const payload = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(payloadRow.value))) as any
+    const archivedChat = payload.character.chats[0]
+    const coldKey = 'archived-inlay-chat'
+    const coldMessages = [...archivedChat.message, { role: 'char', data: '{{inlay::archived-cold}}' }]
+    archivedChat.message = [{ role: 'char', data: '\uEF01COLDSTORAGE\uEF01' + coldKey }]
+    sqlite.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run(`coldstorage/${coldKey}`, Buffer.from(JSON.stringify(coldMessages)))
+    sqlite.prepare('UPDATE kv SET value = ? WHERE key = ?').run(encodeDb(payload), payloadKey)
     sqlite.prepare('UPDATE kv SET value = ? WHERE key = ?').run(Buffer.from(JSON.stringify(meta), 'utf-8'), key)
     sqlite.close()
 
@@ -130,12 +139,22 @@ describe('inlay references', () => {
     const after = await createClient(second.port, second.password)
     const result = await scan(after)
     expect(result.sources.archived).toBe(1)
-    for (const id of ['a-data', 'a-swipe', 'a-var']) expect(result.refCounts[id]).toBeGreaterThan(0)
+    for (const id of ['a-data', 'a-swipe', 'a-var', 'archived-cold']) expect(result.refCounts[id]).toBeGreaterThan(0)
+
+    const protectedIds = ['l-data', 'l-swipe', 'l-var', 'a-data', 'a-swipe', 'a-var', 'archived-cold']
+    const removal = await after.fetch('/api/inlays/remove-with-draft-check', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [...protectedIds, 'unused-control'] }),
+    })
+    expect(removal.status).toBe(200)
+    expect(await removal.json()).toEqual({ removed: ['unused-control'], referenced: protectedIds })
+
     await stop(second)
 
     // Stored, so the next scan does not decode the payload again.
     const updated = archiveMetaRow(path.join(second.cwd, 'save')).meta
-    expect(updated.inlayRefsVersion).toBe(2)
+    expect(updated.inlayRefsVersion).toBe(3)
     expect(updated.inlayRefs['a-swipe']).toBeGreaterThan(0)
     expect(updated.chatIds).toEqual(meta.chatIds)
   })

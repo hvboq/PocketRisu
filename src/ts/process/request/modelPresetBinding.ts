@@ -50,8 +50,8 @@ export function resolveChatModelBinding(
     chat: Chat | null | undefined,
     mode: ModelModeExtended,
     moduleId?: string,
+    db = getDatabase(),
 ): ResolvedBinding {
-    const db = getDatabase()
     const lock = db.nodeOnlyModelModeLock ?? 'none'
 
     // Per-module override. Wins over everything below — including mode 'model' —
@@ -150,9 +150,9 @@ export function classicModelIdFor(
 
 /** The classic model id `chat` would send `mode` to, or undefined when that
  * request goes to a ModelPreset (or is blocked). */
-export function resolveClassicModelId(chat: Chat | null | undefined, mode: ModelModeExtended, moduleId?: string): string | undefined {
-    const binding = resolveChatModelBinding(chat, mode, moduleId)
-    return binding.kind === 'classic' ? classicModelIdFor(binding, mode) : undefined
+export function resolveClassicModelId(chat: Chat | null | undefined, mode: ModelModeExtended, moduleId?: string, db = getDatabase()): string | undefined {
+    const binding = resolveChatModelBinding(chat, mode, moduleId, db)
+    return binding.kind === 'classic' ? classicModelIdFor(binding, mode, db) : undefined
 }
 
 export function presetSupportsVision(preset: ModelPreset): boolean {
@@ -306,13 +306,13 @@ export function applyPromptPresetParams(
     preset: ModelPreset,
     chat: Chat | null | undefined,
     mode: ModelModeExtended,
+    db = getDatabase(),
 ): ModelPreset {
     if (mode !== 'model') return preset
     if (!chat?.usePromptPresetParams) return preset
     const schema = preset.profileSnapshot?.schema
     if (!schema || schema.length === 0) return preset
 
-    const db = getDatabase()
     const overrides: Record<string, unknown> = {}
     for (const field of schema) {
         if (field.mapsTo?.target !== 'body') continue

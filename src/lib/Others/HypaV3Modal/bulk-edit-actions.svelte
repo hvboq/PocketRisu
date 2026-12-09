@@ -117,6 +117,7 @@
         <!-- Bulk Toggle Important Button -->
         <button
           class="px-3 py-2 rounded-sm border border-yellow-600 hover:bg-yellow-700 text-yellow-300 text-sm transition-colors flex items-center gap-2 {bulkEditState.selectedSummaries.size === 0 ? 'opacity-50 cursor-not-allowed' : ''}"
+          aria-label={language.hypaV3Modal.toggleSelectedImportant}
           onclick={bulkToggleImportant}
           disabled={bulkEditState.selectedSummaries.size === 0}
         >

@@ -1,3 +1,4 @@
+import { captureSendTarget, resolveChatTarget } from 'src/ts/process/sendTarget'
 import { allowedDbKeys, customProviderStore, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type RisuPlugin } from "../plugins.svelte";
 import { SandboxHost } from "./factory";
 import { getCurrentChat, getDatabase, normalizeChat } from "src/ts/storage/database.svelte";
@@ -23,8 +24,8 @@ import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
 import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
-import { endAllGenerations } from "src/ts/process/generationState";
-import { sendChat as processSendChat, doingChat } from "src/ts/process/index.svelte";
+import { chatGenKey, isCharacterPreparing, isCharacterInMaintenance, isCharacterGenerating } from "src/ts/process/generationState";
+import { sendChat as processSendChat } from "src/ts/process/index.svelte";
 import { processScriptFull, type ScriptMode } from "src/ts/process/scripts";
 import { getModelInfo } from "src/ts/model/modellist";
 import type { ModelModeExtended } from "src/ts/process/request/shared";
@@ -1481,7 +1482,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             return searchLLMCache(partialKey)
         },
         getTranslationCache: async (key: string) => {
-            return getLLMCache(key)
+            return (await getLLMCache(key, true)) ?? getLLMCache(key)
         },
         _getAliases: () => {
             return {
@@ -1527,6 +1528,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             }, options.mode)
         },
         sendChat: async (message: string) => {
+            const target = captureSendTarget()
             const conf = await getPermission('sendChat');
             if(!conf){
                 return false;
@@ -1536,27 +1538,21 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 throw new Error("Message must be a string");
             }
 
-            if(get(doingChat)){
+            const loc = resolveChatTarget(target)
+            if (!loc || loc.chat._placeholder) throw new Error("Chat unavailable")
+            const { char, chat } = loc
+
+            if(isCharacterPreparing(char.chaId) || isCharacterInMaintenance(char.chaId) || isCharacterGenerating(char.chaId, char.chats?.map((c) => chatGenKey(c?.id)))){
                 throw new Error("A chat is already in progress");
             }
 
+
             // The model the main request would go to: a plugin provider there
             // (global or slot-pinned) is blocked; a ModelPreset main is not.
-            const mainModelId = resolveClassicModelId(getCurrentChat(), 'model')
+            const mainModelId = resolveClassicModelId(chat, 'model')
             if(mainModelId && getModelInfo(mainModelId).id.startsWith('pluginmodel:::')){
                 // Executing plugin provider is block because it can be used for loopholes for ipc right now.
                 throw new Error("Sending chat with plugin-based model is currently blocked");
-            }
-
-            const charId = get(selectedCharID);
-            const char = DBState.db.characters[charId];
-            if(!char){
-                throw new Error("No character selected");
-            }
-
-            const chat = char.chats[char.chatPage];
-            if(!chat){
-                throw new Error("No active chat found");
             }
 
             if(message){
@@ -1567,15 +1563,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 });
             }
 
-            try {
-                await processSendChat(-1, {});
-            } finally {
-                // Plugin API path does not pass through the UI unlock logic,
-                // so release doingChat here on both success and failure.
-                endAllGenerations();
-            }
-
-            return true;
+            return await processSendChat(-1, { targetChaId: char.chaId, targetChatId: chat.id });
         },
         addPluginChannelListener: (channelName: string, callback: Function) => {
             pluginChannel.set(plugin.name + channelName, callback);

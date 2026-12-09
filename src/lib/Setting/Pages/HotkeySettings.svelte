@@ -3,8 +3,6 @@
     import { DBState } from "src/ts/stores.svelte";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
     import ShToggle from "src/lib/UI/GUI/ShToggle.svelte";
-
-    
 </script>
 
 <SettingPage title={language.hotkey}>
@@ -30,7 +28,18 @@
                             aria-label={`${language.hotkeyDesc[hotkey.action]} key`}
                             class="h-8 w-20 rounded-md border border-darkborderc bg-transparent text-center text-sm text-textcolor outline-none focus-visible:border-borderc focus-visible:ring-2 focus-visible:ring-borderc/50"
                             onkeydown={(e) => {
+                                if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
+                                    return;
+                                }
                                 e.preventDefault();
+                                if (e.key === 'Escape') {
+                                    e.currentTarget.blur();
+                                    return;
+                                }
+                                if (e.key === 'Backspace' || e.key === 'Delete') {
+                                    hotkey.key = '';
+                                    return;
+                                }
                                 hotkey.key = e.key;
                             }}
                         >

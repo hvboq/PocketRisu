@@ -286,7 +286,7 @@
 
                 {/if}
                 {#if !wide700.current && !$MobileGUI}
-                    <button class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
+                    <button type="button" aria-label={language.close} class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
                         settingsOpen.set(false)
                     }}> <CircleXIcon size={DBState.db.settingsCloseButtonSize} /> </button>
                 {/if}
@@ -349,7 +349,7 @@
             </div>
             {/key}
             {#if !$MobileGUI}
-                <button class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
+                <button type="button" aria-label={wide700.current ? language.close : language.backToList} class="absolute top-2 right-2 hover:text-primary text-textcolor" onclick={() => {
                     if(window.innerWidth >= 700){
                         settingsOpen.set(false)
                     }

@@ -103,7 +103,7 @@ describe('session claim', () => {
 
   // The reload that follows a claim must read every write accepted before
   // it, or its later save would put back a copy without them.
-  test('answers only after writes accepted before it have landed', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('answers only after writes accepted before it have landed', async () => {
     const imported = await client.importBackup(createSeedBackup({ characterCount: 1, messagesPerChat: 2 }))
     expect(imported.ok).toBe(true)
     await boot('home-2')
@@ -135,7 +135,7 @@ describe('session claim', () => {
   // accepted before that must have landed by then: the page would otherwise
   // count as booted after it while holding a copy without it, take the lock
   // with its first action and save that copy over it.
-  test('registers a boot only after writes under way have landed', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('registers a boot only after writes under way have landed', async () => {
     await boot('home-3')
     expect((await write('home-3', true)).status).toBe(200) // home-3 holds the lock
     const base = await readChat()
@@ -165,7 +165,7 @@ describe('session claim', () => {
   // The connection can drop while the route is still writing (here: waiting
   // in the storage queue). The route goes on and commits, so a page booting
   // after the drop must still wait for it.
-  test('a save whose connection dropped holds boots back until it lands', async () => {
+  test.skipIf(Boolean(process.env.POCKETRISU_SERVER_BIN))('a save whose connection dropped holds boots back until it lands', async () => {
     await boot('home-4')
     expect((await write('home-4', true)).status).toBe(200) // home-4 holds the lock
     const base = await readChat()

@@ -1,15 +1,19 @@
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { NodeStorage } from 'src/ts/storage/nodeStorage'
+import { getInlayMetasBatch } from '../inlayMeta'
 import type { InlayAsset } from '../inlays'
 import {
     createInlayFromData,
     getInlayAsset,
     getInlayAssetBlob,
+    getInlayInfosBatch,
     getCharacterChatIndex,
     listInlayAssets,
     listInlayExplorerItems,
     postInlayAsset,
     removeInlayAsset,
+    removeInlayAssets,
     scanLocalInlayReferences,
     setInlayAsset,
     writeInlayImage,
@@ -236,7 +240,7 @@ describe('getInlayAssetBlob', () => {
         expect(result).toBeNull()
     })
 
-    test('returns Blob data when stored as Blob', async () => {
+    test('reads data in either format without recreating missing image info', async () => {
         const blob = new Blob(['binary-data'], { type: 'image/png' })
         const asset: InlayAsset = {
             data: blob,
@@ -247,12 +251,16 @@ describe('getInlayAssetBlob', () => {
             type: 'image',
         }
         await setInlayAsset('blob-id', asset)
+        nodeStorageMap.delete('inlay_info/blob-id')
 
         const result = await getInlayAssetBlob('blob-id')
         expect(result!.data).toBeInstanceOf(Blob)
+        expect(await result!.data.text()).toBe('binary-data')
+        expect((await getInlayAsset('blob-id'))?.data).toMatch(/^data:image\/png;base64,/)
+        expect(nodeStorageMap.has('inlay_info/blob-id')).toBe(false)
     })
 
-    test('migrates string data to Blob', async () => {
+    test('decodes cached string data without rewriting the image or its metadata', async () => {
         const b64 = 'data:image/png;base64,aGVsbG8='
         const asset: InlayAsset = {
             data: b64,
@@ -263,13 +271,14 @@ describe('getInlayAssetBlob', () => {
             type: 'image',
         }
         await setInlayAsset('legacy-id', asset)
+        const stored = nodeStorageMap.get('inlay/legacy-id')
+        const meta = inlayMetaMap.get('legacy-id')
 
         const result = await getInlayAssetBlob('legacy-id')
         expect(result!.data).toBeInstanceOf(Blob)
-
-        // After migration, subsequent blob fetch also returns Blob
-        const result2 = await getInlayAssetBlob('legacy-id')
-        expect(result2!.data).toBeInstanceOf(Blob)
+        expect(await result!.data.text()).toBe('hello')
+        expect(nodeStorageMap.get('inlay/legacy-id')).toBe(stored)
+        expect(inlayMetaMap.get('legacy-id')).toBe(meta)
     })
 })
 
@@ -351,6 +360,41 @@ describe('getCharacterChatIndex', () => {
 })
 
 describe('listInlayExplorerItems', () => {
+    test.each(['info', 'metadata'])('retries the list after a failed %s request without caching guessed details', async (batch) => {
+        await setInlayAsset('clip', {
+            data: new Blob(['audio-data']), ext: 'wav', name: 'clip.wav', type: 'audio',
+        })
+        const getInfo = vi.spyOn(NodeStorage.prototype, 'getItems')
+        const getMeta = vi.mocked(getInlayMetasBatch)
+        const read = batch === 'info' ? getInfo : getMeta
+        read.mockRejectedValueOnce(new Error('Temporary storage failure'))
+        try {
+            await expect(listInlayExplorerItems()).rejects.toThrow('Temporary storage failure')
+            await expect(listInlayExplorerItems()).resolves.toMatchObject([
+                { id: 'clip', name: 'clip.wav', type: 'audio', hasMeta: true },
+            ])
+            getInfo.mockRejectedValueOnce(new Error('Temporary storage failure'))
+            await expect(getInlayInfosBatch(['clip'])).resolves.toEqual({})
+        } finally {
+            getInfo.mockRestore()
+        }
+    })
+
+    test('keeps both detail reads within the server limit for a large list', async () => {
+        const placeholder = new Uint8Array()
+        for (let index = 0; index < 2001; index++) nodeStorageMap.set(`inlay/item-${index}`, placeholder)
+        const getInfo = vi.spyOn(NodeStorage.prototype, 'getItems')
+        try {
+            const items = await listInlayExplorerItems()
+            expect(items).toHaveLength(2001)
+            expect(items.at(-1)?.id).toBe('item-2000')
+            expect(getInfo.mock.calls.map(([keys]) => keys.length)).toEqual([2000, 1])
+            expect(vi.mocked(getInlayMetasBatch).mock.calls.map(([ids]) => ids.length)).toEqual([2000, 1])
+        } finally {
+            getInfo.mockRestore()
+        }
+    })
+
     test('returns lightweight explorer items without loading full asset body', async () => {
         inlayMetaMap.set('img-1', {
             charId: 'char-1',
@@ -403,6 +447,26 @@ describe('listInlayExplorerItems', () => {
 describe('removeInlayAsset', () => {
     test('does not throw when removing a non-existent id', async () => {
         await expect(removeInlayAsset('nope')).resolves.not.toThrow()
+    })
+
+    test('reports only successful bulk deletions and leaves failed assets intact for retry', async () => {
+        const asset: InlayAsset = {
+            data: 'data:image/png;base64,aGVsbG8=', ext: 'png', name: 'test.png', type: 'image',
+        }
+        await setInlayAsset('retry', asset)
+        await setInlayAsset('remove', asset)
+        const remove = vi.spyOn(NodeStorage.prototype, 'removeItem').mockRejectedValueOnce(new Error('Unavailable'))
+        try {
+            await expect(removeInlayAssets(['retry', 'remove'])).resolves.toEqual(['remove'])
+            expect(nodeStorageMap.has('inlay/retry')).toBe(true)
+            expect(nodeStorageMap.has('inlay_info/retry')).toBe(true)
+            expect(inlayMetaMap.has('retry')).toBe(true)
+            expect(nodeStorageMap.has('inlay/remove')).toBe(false)
+            await expect(removeInlayAssets(['retry'])).resolves.toEqual(['retry'])
+            expect(await listInlayAssets()).toEqual([])
+        } finally {
+            remove.mockRestore()
+        }
     })
 })
 

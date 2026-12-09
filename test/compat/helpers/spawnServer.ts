@@ -46,6 +46,7 @@ async function getFreePort(): Promise<number> {
 export interface SpawnServerOptions {
   /** Extra env vars to pass to the spawned server process. */
   env?: Record<string, string>
+  startupTimeoutMs?: number
   /**
    * Seed files into the temp `save/` directory BEFORE the server boots — e.g.
    * to plant an old hex-named save folder and exercise migrateFromSaveDir.
@@ -88,32 +89,12 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
   let stderrBuf = ''
   child.stderr?.on('data', (chunk: Buffer) => { stderrBuf += chunk.toString() })
 
-  // Wait for the server to print its "running" message
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Server did not start within 10 s.\nstderr: ${stderrBuf}`))
-    }, 10_000)
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (chunk.toString().includes('[Server]') && chunk.toString().includes('server is running')) {
-        clearTimeout(timeout)
-        resolve()
-      }
-    })
-
-    child.on('error', (err) => { clearTimeout(timeout); reject(err) })
-    child.on('exit', (code) => {
-      clearTimeout(timeout)
-      reject(new Error(`Server exited early with code ${code}.\nstderr: ${stderrBuf}`))
-    })
-  })
-
   // Track exit state via event listener (set up once, before any cleanup call)
   let exited = child.exitCode !== null
   child.on('exit', () => { exited = true })
 
   const cleanup = async () => {
-    if (!exited) {
+    if (child.pid && !exited) {
       child.kill('SIGTERM')
       await new Promise<void>(resolve => {
         const timeout = setTimeout(() => {
@@ -124,6 +105,32 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Server
       })
     }
     await rm(tempDir, { recursive: true, force: true })
+  }
+
+  try {
+    // Wait for the server to print its "running" message
+    const startupTimeoutMs = opts.startupTimeoutMs ?? 10_000
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error(`Server did not start within ${startupTimeoutMs / 1000} s.\nstderr: ${stderrBuf}`))
+      }, startupTimeoutMs)
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (chunk.toString().includes('[Server]') && chunk.toString().includes('server is running')) {
+          clearTimeout(timeout)
+          resolve()
+        }
+      })
+
+      child.on('error', (err) => { clearTimeout(timeout); reject(err) })
+      child.on('exit', (code) => {
+        clearTimeout(timeout)
+        reject(new Error(`Server exited early with code ${code}.\nstderr: ${stderrBuf}`))
+      })
+    })
+  } catch (error) {
+    await cleanup()
+    throw error
   }
 
   return { port, password: TEST_PASSWORD, cwd: tempDir, child, cleanup }

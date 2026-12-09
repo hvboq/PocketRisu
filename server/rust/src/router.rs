@@ -41,8 +41,8 @@ use crate::manifest_routes::{
 };
 use crate::model_jobs::{
     delete_model_job, delete_pending_send, get_model_job_by_id, get_model_job_stream,
-    get_model_jobs, get_pending_sends, post_claim_pending_send, post_model_job_claim,
-    post_model_jobs, post_pending_sends,
+    get_model_jobs, get_pending_sends, post_claim_pending_send, post_model_job_cancel,
+    post_model_job_cancel_by_generation, post_model_job_claim, post_model_jobs, post_pending_sends,
 };
 use crate::ops_routes::{
     get_public_stats, get_supporters, get_tunnel_status, get_update_check, post_self_update,
@@ -75,7 +75,8 @@ use crate::stats_routes::{
 };
 use crate::storage_routes::{
     get_asset_by_hex_key, get_list, get_plugin_storage_all, get_plugin_storage_index, get_read,
-    get_remove, post_db_flush, post_inlays_compress, post_patch, post_write,
+    get_remove, post_db_flush, post_inlays_compress, post_patch, post_remove_inlays_with_draft_check,
+    post_create_inlay, post_write,
 };
 
 const HEALTHZ_BODY: &str = "{\"status\":\"ok\"}\n";
@@ -158,6 +159,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Core storage & plugin storage routes
         .route("/api/read", get(get_read))
         .route("/api/write", post(post_write))
+        .route("/api/inlays/create", post(post_create_inlay))
         .route("/api/remove", get(get_remove))
         .route("/api/list", get(get_list))
         .route("/api/patch", post(post_patch))
@@ -188,6 +190,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/characters/{chaId}/activate", post(post_character_activate))
         .route("/api/db/archive/purge-orphans", post(post_archive_purge_orphans))
         .route("/api/inlays/references", get(get_inlays_references))
+        .route("/api/inlays/remove-with-draft-check", post(post_remove_inlays_with_draft_check))
         // Backups (13 routes)
         .route(
             "/api/backup/export/settings-estimate",
@@ -227,14 +230,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/db/assets/auto-sweep", post(post_assets_auto_sweep))
         .route("/api/db/optimize", post(post_db_optimize))
         .route("/api/db/wal-checkpoint", post(post_db_wal_checkpoint))
-        // Model jobs & pending sends (10 routes)
+        // Model jobs & pending sends (11 routes)
         .route("/api/model-jobs", post(post_model_jobs).get(get_model_jobs))
+        .route(
+            "/api/model-jobs/cancel",
+            post(post_model_job_cancel_by_generation),
+        )
         .route(
             "/api/model-jobs/{id}",
             get(get_model_job_by_id).delete(delete_model_job),
         )
         .route("/api/model-jobs/{id}/stream", get(get_model_job_stream))
         .route("/api/model-jobs/{id}/claim", post(post_model_job_claim))
+        .route("/api/model-jobs/{id}/cancel", post(post_model_job_cancel))
         .route(
             "/api/pending-sends",
             post(post_pending_sends).get(get_pending_sends),

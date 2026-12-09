@@ -170,7 +170,11 @@ pub fn restore_cold_storage_chat(db: &KvDb, chat: &mut Value) -> bool {
 
     if cold_data.is_array() {
         chat_obj.insert("message".to_string(), cold_data);
-    } else if let Some(msg) = cold_data.get("message") {
+    } else if let Some(msg) = cold_data
+        .as_object()
+        .and_then(|o| o.get("message"))
+        .filter(|v| v.is_array())
+    {
         chat_obj.insert("message".to_string(), msg.clone());
         if let Some(hypa) = cold_data.get("hypaV3Data").filter(|v| !v.is_null()) {
             chat_obj.insert("hypaV3Data".to_string(), hypa.clone());
@@ -181,6 +185,9 @@ pub fn restore_cold_storage_chat(db: &KvDb, chat: &mut Value) -> bool {
         if let Some(ll) = cold_data.get("localLore").filter(|v| !v.is_null()) {
             chat_obj.insert("localLore".to_string(), ll.clone());
         }
+    } else {
+        eprintln!("[ColdStorage] malformed cold chat payload for key {key}");
+        return false;
     }
     chat_obj.insert("lastDate".to_string(), Value::Number(now_ms().into()));
     true
@@ -275,11 +282,7 @@ pub fn promote_failed_cold_storage_stub(character: &mut Value) {
 
     if let Some(def_map) = defaults.as_object() {
         for (k, v) in def_map {
-            let missing = match char_obj.get(k) {
-                None | Some(Value::Null) => true,
-                _ => false,
-            };
-            if missing {
+            if matches!(char_obj.get(k), None | Some(Value::Null)) {
                 char_obj.insert(k.clone(), v.clone());
             }
         }

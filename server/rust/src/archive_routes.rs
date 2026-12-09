@@ -13,19 +13,22 @@ use crate::archive_guards::{
     build_archived_character_stub, build_uncleanable_set, decode_archive_payload_with_len,
     inline_archived_characters, is_archivable_cha_id, is_valid_archived_at,
     list_archive_metas, list_archive_payload_keys_for, purge_orphan_archive_rows,
-    restore_unmerged_archived_chats, ARCHIVE_FORMAT_VERSION, ARCHIVE_META_PREFIX,
+    restore_unmerged_archived_chats, ARCHIVE_FORMAT_VERSION, ARCHIVE_META_PREFIX, ARCHIVE_PREFIX,
     INLAY_REFS_VERSION,
 };
 use crate::auth::{check_active_session, check_auth};
+use crate::chat_fingerprint::StoredChat;
 use crate::chat_store::{
-    assign_missing_chat_ids, db_hex_key, ensure_chat_store, flush_pending_db,
-    hydrate_database_for_disk, load_db_cache_if_missing, strip_database_for_client,
+    compute_chat_content_hash, db_hex_key, ensure_chat_store, ensure_obligations_loaded,
+    flush_pending_db, hydrate_database_for_disk, load_db_cache_if_missing,
+    strip_database_for_client, sync_unlisted_chat_posts_with_db, unlisted_chat_body_key,
 };
 use crate::chunk_store::now_ms;
+use crate::cold_storage::{is_cold_storage_chat, restore_cold_storage_chat};
 use crate::hash::calculate_hash_hex;
 use crate::http_utils::{read_body_bytes, JSON_TEXT_LIMIT_BYTES};
 use crate::risu_save::{encode_risu_save_legacy, normalize_json};
-use crate::state::AppState;
+use crate::state::{AppState, FullChatStore, UnlistedChatPost};
 
 fn is_bodiless_chat(chat: &Value) -> bool {
     chat.is_object()
@@ -106,16 +109,20 @@ fn write_archive_row(
         });
     }
 
-    let store_clone = state
-        .cache
-        .lock()
-        .expect("cache lock")
-        .full_chat_store
-        .clone();
+    let single_store: Option<FullChatStore> = {
+        let cache = state.cache.lock().expect("cache lock");
+        cache.full_chat_store.as_ref().map(|s| {
+            let mut m = HashMap::new();
+            if let Some(chats) = s.get(cha_id) {
+                m.insert(cha_id.to_string(), chats.clone());
+            }
+            m
+        })
+    };
     let hydrated_single = match hydrate_database_for_disk(
         state,
         &json!({ "characters": [character.clone()] }),
-        store_clone.as_ref(),
+        single_store.as_ref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -325,7 +332,7 @@ fn write_archive_row(
         "chatBytes": chat_bytes,
         "assetRefs": asset_refs,
         "inlayRefs": Value::Object(inlay_refs),
-        "inlayRefsVersion": INLAY_REFS_VERSION,
+        "inlayRefsVersion": (!full_chats.iter().any(is_cold_storage_chat)).then_some(INLAY_REFS_VERSION),
     });
     if let Err(e) = db.kv_set(
         &archive_meta_key(cha_id, archived_at),
@@ -356,6 +363,13 @@ pub async fn post_character_archive(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     if !is_archivable_cha_id(&cha_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -373,7 +387,21 @@ pub async fn post_character_archive(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "archive").await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        if let Err(e) = ensure_obligations_loaded(&state_task) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e })),
@@ -446,6 +474,13 @@ pub async fn post_character_archive_batch(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let body_json = match read_optional_json(&headers, body).await {
         Ok(v) => v,
         Err((code, err)) => return (code, err).into_response(),
@@ -501,7 +536,21 @@ pub async fn post_character_archive_batch(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "archive-batch").await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+        if let Err(e) = ensure_obligations_loaded(&state_task) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e })),
@@ -565,6 +614,60 @@ pub async fn post_character_archive_batch(
     }
 }
 
+fn deterministic_archive_collision_chat_id_for_attempt(
+    cha_id: &str,
+    archived_at: i64,
+    slot_index: usize,
+    orig_chat_id: &str,
+    attempt: usize,
+) -> String {
+    let suffix = if attempt == 0 {
+        String::new()
+    } else {
+        format!("\0{attempt}")
+    };
+    let seed = format!(
+        "pocketrisu-archive-rename-v1\0{cha_id}\0{archived_at}\0{slot_index}\0{orig_chat_id}{suffix}"
+    );
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(seed.as_bytes());
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&digest[..16]);
+    buf[6] = (buf[6] & 0x0f) | 0x50;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    let hex_str = hex::encode(buf);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex_str[0..8],
+        &hex_str[8..12],
+        &hex_str[12..16],
+        &hex_str[16..20],
+        &hex_str[20..32]
+    )
+}
+
+fn deterministic_archive_collision_chat_id(
+    cha_id: &str,
+    archived_at: i64,
+    slot_index: usize,
+    orig_chat_id: &str,
+    live_ids: &HashSet<String>,
+    own_ids: &HashSet<String>,
+) -> String {
+    for attempt in 0..1024usize {
+        let candidate = deterministic_archive_collision_chat_id_for_attempt(
+            cha_id,
+            archived_at,
+            slot_index,
+            orig_chat_id,
+            attempt,
+        );
+        if !live_ids.contains(&candidate) && !own_ids.contains(&candidate) {
+            return candidate;
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
 pub async fn post_character_activate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -578,6 +681,13 @@ pub async fn post_character_activate(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     if !is_archivable_cha_id(&cha_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -595,6 +705,13 @@ pub async fn post_character_activate(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "activate").await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -691,9 +808,37 @@ pub async fn post_character_activate(
             }
         };
 
-        let mut single_db = json!({ "characters": [payload.get("character").cloned().unwrap_or(Value::Null)] });
-        assign_missing_chat_ids(&mut single_db);
-        let mut full = single_db["characters"][0].clone();
+        let mut full = payload.get("character").cloned().unwrap_or(Value::Null);
+        if let Some(obj) = full.as_object_mut() {
+            if !obj.get("chats").is_some_and(|v| v.is_array()) {
+                obj.insert("chats".to_string(), Value::Array(Vec::new()));
+            }
+        }
+
+        if let Err(e) = ensure_obligations_loaded(&state_task) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to load pending chat post state: {e}") })),
+            )
+                .into_response();
+        }
+        if let Err(e) = ensure_chat_store(&state_task) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+
+        let unlisted_for_cha: HashSet<String> = {
+            let cache = state_task.cache.lock().expect("cache lock");
+            cache
+                .unlisted_chat_posts
+                .values()
+                .filter(|p| p.cha_id == cha_id)
+                .map(|p| p.chat_id.clone())
+                .collect()
+        };
 
         let mut live_ids: HashSet<String> = HashSet::new();
         if let Some(chars) = db_obj.get("characters").and_then(|v| v.as_array()) {
@@ -713,46 +858,310 @@ pub async fn post_character_activate(
         let mut own_ids: HashSet<String> = HashSet::new();
         own_ids.insert(cha_id.clone());
 
-        let mut char_chats: HashMap<String, Value> = HashMap::new();
+        let mut char_chats: HashMap<String, Arc<StoredChat>> = HashMap::new();
+        let mut renamed_by_orig_id: HashMap<String, usize> = HashMap::new();
+        let mut slot_final_ids: Vec<Option<String>> = Vec::new();
+        let mut slot_orig_ids: Vec<String> = Vec::new();
+        let mut slot_count: usize = 0;
         if let Some(chats) = full.get_mut("chats").and_then(|v| v.as_array_mut()) {
-            for chat in chats.iter_mut() {
+            slot_count = chats.len();
+            for (slot_index, chat) in chats.iter_mut().enumerate() {
                 let Some(chat_obj) = chat.as_object_mut() else {
+                    slot_final_ids.push(None);
+                    slot_orig_ids.push(String::new());
                     continue;
                 };
-                let cur_id = chat_obj
+                let orig_id = chat_obj
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let final_id = if cur_id.is_empty() || live_ids.contains(&cur_id) || own_ids.contains(&cur_id) {
-                    let next = uuid::Uuid::new_v4().to_string();
-                    eprintln!("[Archive] activate {cha_id}: chat id {cur_id} is taken; renamed to {next}");
+                let final_id = if orig_id.is_empty() || live_ids.contains(&orig_id) || own_ids.contains(&orig_id) {
+                    let next = deterministic_archive_collision_chat_id(
+                        &cha_id,
+                        archived_at,
+                        slot_index,
+                        &orig_id,
+                        &live_ids,
+                        &own_ids,
+                    );
+                    eprintln!("[Archive] activate {cha_id}: chat id {orig_id} is taken; renamed to {next}");
                     chat_obj.insert("id".to_string(), Value::String(next.clone()));
+                    if !orig_id.is_empty() {
+                        renamed_by_orig_id.entry(orig_id.clone()).or_insert(slot_index);
+                    }
                     next
+                } else if !unlisted_for_cha.contains(&orig_id) {
+                    let prior_renamed = deterministic_archive_collision_chat_id(
+                        &cha_id,
+                        archived_at,
+                        slot_index,
+                        &orig_id,
+                        &live_ids,
+                        &own_ids,
+                    );
+                    if unlisted_for_cha.contains(&prior_renamed)
+                        && !live_ids.contains(&prior_renamed)
+                        && !own_ids.contains(&prior_renamed)
+                    {
+                        chat_obj.insert("id".to_string(), Value::String(prior_renamed.clone()));
+                        renamed_by_orig_id.entry(orig_id.clone()).or_insert(slot_index);
+                        prior_renamed
+                    } else {
+                        orig_id.clone()
+                    }
                 } else {
-                    cur_id
+                    orig_id.clone()
                 };
                 own_ids.insert(final_id.clone());
+                slot_final_ids.push(Some(final_id.clone()));
+                slot_orig_ids.push(orig_id);
                 let is_stub = chat_obj.get("_stub").and_then(|v| v.as_bool()) == Some(true);
                 let has_msg = chat_obj.get("message").map(|v| v.is_array()).unwrap_or(false);
                 if !is_stub && has_msg {
-                    char_chats.insert(final_id, Value::Object(chat_obj.clone()));
+                    char_chats.insert(final_id, StoredChat::new(Value::Object(chat_obj.clone())));
                 }
             }
         }
 
-        if let Err(e) = ensure_chat_store(&state_task) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-                .into_response();
+        let loaded_snapshots: Result<Vec<(UnlistedChatPost, Value)>, String> = (|| -> Result<Vec<(UnlistedChatPost, Value)>, String> {
+            let mut posts: Vec<UnlistedChatPost> = {
+                let cache = state_task.cache.lock().expect("cache lock");
+                cache
+                    .unlisted_chat_posts
+                    .values()
+                    .filter(|p| p.cha_id == cha_id)
+                    .cloned()
+                    .collect()
+            };
+            posts.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.chat_id.cmp(&b.chat_id)));
+            let db = state_task.db.lock().expect("db lock");
+            let mut out = Vec::new();
+            for p in posts {
+                let Some(raw) = db.kv_get(&unlisted_chat_body_key(&cha_id, &p.chat_id))? else {
+                    continue;
+                };
+                let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+                    format!("Failed to load pending chat body for {cha_id}/{}: {e}", p.chat_id)
+                })?;
+                if !crate::chat_store::validate_unlisted_chat_snapshot(&val, &p) {
+                    return Err(format!(
+                        "Failed to load pending chat body for {cha_id}/{}: invalid chat snapshot",
+                        p.chat_id
+                    ));
+                }
+                out.push((p, val));
+            }
+            Ok(out)
+        })();
+        let loaded_snapshots = match loaded_snapshots {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response();
+            }
+        };
+
+        let mut snapshots: Vec<(String, Value)> = Vec::new();
+        let mut migrated_bodies: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut obsolete_body_keys: Vec<String> = Vec::new();
+        let mut remapped_posts: Vec<(String, String, UnlistedChatPost, bool)> = Vec::new();
+        let mut extra_collision_idx: usize = 0;
+
+        let find_prior_slot_for_post = |post_chat_id: &str| -> Option<usize> {
+            for (slot_index, orig_id) in slot_orig_ids.iter().enumerate() {
+                if slot_final_ids
+                    .get(slot_index)
+                    .and_then(|v| v.as_ref())
+                    .is_none()
+                {
+                    continue;
+                }
+                for attempt in 0..1024usize {
+                    if deterministic_archive_collision_chat_id_for_attempt(
+                        &cha_id,
+                        archived_at,
+                        slot_index,
+                        orig_id,
+                        attempt,
+                    ) == post_chat_id
+                    {
+                        return Some(slot_index);
+                    }
+                }
+            }
+            None
+        };
+
+        for (post, mut val) in loaded_snapshots {
+            let matched_slot_index: Option<usize> = if post.archived_at == Some(archived_at)
+                && post
+                    .archive_slot_index
+                    .and_then(|idx| slot_final_ids.get(idx).and_then(|v| v.as_ref()))
+                    .is_some()
+            {
+                post.archive_slot_index
+            } else if let Some(&slot_idx) = renamed_by_orig_id.get(&post.chat_id) {
+                Some(slot_idx)
+            } else if let Some(direct_idx) = slot_final_ids
+                .iter()
+                .position(|opt| opt.as_deref() == Some(post.chat_id.as_str()))
+            {
+                Some(direct_idx)
+            } else {
+                find_prior_slot_for_post(&post.chat_id)
+            };
+
+            let target_chat_id = if let Some(slot_idx) = matched_slot_index {
+                slot_final_ids[slot_idx].clone().unwrap_or_else(|| post.chat_id.clone())
+            } else if live_ids.contains(&post.chat_id) {
+                let next = deterministic_archive_collision_chat_id(
+                    &cha_id,
+                    archived_at,
+                    slot_count + extra_collision_idx,
+                    &post.chat_id,
+                    &live_ids,
+                    &own_ids,
+                );
+                extra_collision_idx += 1;
+                own_ids.insert(next.clone());
+                next
+            } else {
+                post.chat_id.clone()
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.shift_remove("_stub");
+                obj.insert("id".to_string(), Value::String(target_chat_id.clone()));
+            }
+            let needs_metadata_attach = matched_slot_index.is_some()
+                && (post.archived_at != Some(archived_at) || post.archive_slot_index != matched_slot_index);
+            if target_chat_id != post.chat_id || needs_metadata_attach {
+                let id_changed = target_chat_id != post.chat_id;
+                let old_map_key = format!("{cha_id}\0{}", post.chat_id);
+                let new_map_key = format!("{cha_id}\0{target_chat_id}");
+                let new_post = UnlistedChatPost {
+                    cha_id: cha_id.clone(),
+                    chat_id: target_chat_id.clone(),
+                    at: post.at,
+                    hash: Some(compute_chat_content_hash(&val)),
+                    archived_at: matched_slot_index.map(|_| archived_at),
+                    archive_slot_index: matched_slot_index,
+                };
+                if id_changed {
+                    obsolete_body_keys.push(unlisted_chat_body_key(&cha_id, &post.chat_id));
+                    let encoded_snap = match serde_json::to_vec(&val) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": format!("Failed to serialize migrated snapshot: {e}") })),
+                            )
+                                .into_response();
+                        }
+                    };
+                    migrated_bodies.push((
+                        unlisted_chat_body_key(&cha_id, &target_chat_id),
+                        encoded_snap,
+                    ));
+                }
+                remapped_posts.push((old_map_key, new_map_key, new_post, id_changed));
+            }
+            snapshots.push((target_chat_id, val));
         }
+
+        let mut migrated_unlisted: Option<HashMap<String, UnlistedChatPost>> = None;
+        if !remapped_posts.is_empty() {
+            let mut next_unlisted = {
+                let cache = state_task.cache.lock().expect("cache lock");
+                cache.unlisted_chat_posts.clone()
+            };
+            let mut body_iter = migrated_bodies.into_iter();
+            let mut filtered_bodies: Vec<(String, Vec<u8>)> = Vec::new();
+            for (old_key, new_key, new_post, id_changed) in remapped_posts {
+                let body_opt = if id_changed { body_iter.next() } else { None };
+                if id_changed {
+                    next_unlisted.remove(&old_key);
+                }
+                let keep_new = if !id_changed {
+                    true
+                } else {
+                    next_unlisted
+                        .get(&new_key)
+                        .map(|existing| existing.at <= new_post.at)
+                        .unwrap_or(true)
+                };
+                if keep_new {
+                    next_unlisted.insert(new_key, new_post);
+                    if let Some(body_entry) = body_opt {
+                        filtered_bodies.push(body_entry);
+                    }
+                }
+            }
+            let tx_res: Result<(), String> = {
+                let mut db = state_task.db.lock().expect("db lock");
+                db.with_transaction(|tx_db| {
+                    sync_unlisted_chat_posts_with_db(tx_db, &next_unlisted)?;
+                    for (k, v) in &filtered_bodies {
+                        tx_db.kv_set(k, v)?;
+                    }
+                    for old_k in &obsolete_body_keys {
+                        tx_db.kv_del(old_k)?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(e) = tx_res {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Failed to migrate pending chat snapshots: {e}") })),
+                )
+                    .into_response();
+            }
+            migrated_unlisted = Some(next_unlisted);
+        }
+
+        if !snapshots.is_empty() {
+            if let Some(full_obj) = full.as_object_mut() {
+                let chats_val = full_obj
+                    .entry("chats".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !chats_val.is_array() {
+                    *chats_val = Value::Array(Vec::new());
+                }
+                if let Some(chats) = chats_val.as_array_mut() {
+                    for (snap_id, snapshot) in snapshots {
+                        if let Some(slot) = chats
+                            .iter_mut()
+                            .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(snap_id.as_str()))
+                        {
+                            *slot = snapshot.clone();
+                        } else {
+                            chats.push(snapshot.clone());
+                            own_ids.insert(snap_id.clone());
+                        }
+                        char_chats.insert(snap_id, StoredChat::new(snapshot));
+                    }
+                }
+            }
+        }
+
         {
             let mut cache = state_task.cache.lock().expect("cache lock");
+            if let Some(next_unlisted) = migrated_unlisted {
+                cache.unlisted_chat_posts = next_unlisted;
+            }
             let store = cache.full_chat_store.get_or_insert_with(HashMap::new);
             store.insert(cha_id.clone(), char_chats);
             cache.pending_activations.insert(cha_id.clone(), archived_at);
+            let slot_map: HashMap<String, (i64, usize)> = slot_final_ids
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, opt)| opt.map(|id| (id, (archived_at, idx))))
+                .collect();
+            cache.pending_activation_slots.insert(cha_id.clone(), slot_map);
         }
 
         let stripped = match strip_database_for_client(
@@ -888,10 +1297,24 @@ pub async fn post_archive_purge_orphans(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "archive-purge").await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -973,6 +1396,13 @@ pub async fn delete_character_archive(
         Ok(g) => g,
         Err((code, err)) => return (code, err).into_response(),
     };
+    if state.cache.lock().expect("cache lock").import_in_progress {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Another import is already in progress" })),
+        )
+            .into_response();
+    }
     if !is_archivable_cha_id(&cha_id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -984,6 +1414,13 @@ pub async fn delete_character_archive(
     let handle = tokio::spawn(async move {
         let _guard = write_guard;
         let _q = state_task.storage_queue.lock().await;
+        if state_task.cache.lock().expect("cache lock").import_in_progress {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Another import is already in progress" })),
+            )
+                .into_response();
+        }
         if let Err(e) = flush_pending_db(&state_task, "archive-delete").await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1097,6 +1534,103 @@ pub async fn delete_character_archive(
     }
 }
 
+pub(crate) struct ChatInlayReferences {
+    pub(crate) counts: Map<String, Value>,
+    total_messages: usize,
+    chats: usize,
+    archived: usize,
+}
+
+// The caller holds the storage queue so the reference set can also guard a deletion.
+pub(crate) fn scan_chat_inlay_references(
+    state: &AppState,
+    require_complete: bool,
+) -> Result<ChatInlayReferences, String> {
+    ensure_chat_store(state)?;
+    let mut counts = Map::new();
+    let mut total_messages = 0;
+    let mut chats = 0;
+    let store = state.cache.lock().expect("cache lock").full_chat_store.clone();
+    let db = state.db.lock().expect("db lock");
+    if let Some(store) = store {
+        for (cha_id, char_chats) in &store {
+            chats += char_chats.len();
+            for (chat_id, chat) in char_chats {
+                if require_complete && is_cold_storage_chat(&chat.value) {
+                    let mut restored = chat.value.clone();
+                    if !restore_cold_storage_chat(&db, &mut restored) {
+                        return Err(format!("Could not read cold chat {cha_id}/{chat_id}"));
+                    }
+                    total_messages += add_inlay_ref_counts(&mut counts, std::slice::from_ref(&restored));
+                } else {
+                    total_messages += add_inlay_ref_counts(&mut counts, std::slice::from_ref(&chat.value));
+                }
+            }
+        }
+    }
+    let metas = list_archive_metas(&db)?;
+    let archived = metas.len();
+    let mut indexed_archives = HashSet::new();
+    for meta in metas {
+        let cha_id = meta.get("chaId").and_then(Value::as_str).unwrap_or("");
+        let archived_at = meta.get("archivedAt").and_then(Value::as_i64).unwrap_or(0);
+        let row_id = archive_row_id(cha_id, archived_at);
+        if require_complete {
+            indexed_archives.insert(archive_key(cha_id, archived_at));
+        }
+        let Some(refs) = meta.get("inlayRefs").and_then(Value::as_object) else {
+            return Err(format!("archive index lacks inlay references: {row_id}"));
+        };
+        let mut active_refs = refs.clone();
+        if meta.get("inlayRefsVersion").and_then(Value::as_i64) != Some(INLAY_REFS_VERSION) {
+            match decode_archive_payload_with_len(&db, cha_id, archived_at) {
+                Ok(Some((decoded_payload, _))) => {
+                    let mut rebuilt = Map::new();
+                    let mut decoded_chats = decoded_payload
+                        .get("character")
+                        .and_then(|c| c.get("chats"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if decoded_chats.iter_mut().all(|chat| restore_cold_storage_chat(&db, chat)) {
+                        add_inlay_ref_counts(&mut rebuilt, &decoded_chats);
+                        let mut next_meta = meta.as_object().cloned().unwrap_or_default();
+                        next_meta.insert("inlayRefs".to_string(), Value::Object(rebuilt.clone()));
+                        next_meta.insert("inlayRefsVersion".to_string(), Value::Number(INLAY_REFS_VERSION.into()));
+                        let _ = db.kv_set(
+                            &archive_meta_key(cha_id, archived_at),
+                            serde_json::to_string(&Value::Object(next_meta)).unwrap_or_default().as_bytes(),
+                        );
+                        active_refs = rebuilt;
+                    } else if require_complete {
+                        return Err(format!("Could not read cold chat in archive {row_id}"));
+                    }
+                }
+                _ if require_complete => return Err(format!("Could not rebuild inlay references for archive {row_id}")),
+                _ => {}
+            }
+        }
+        for (id, value) in active_refs {
+            match value.as_u64() {
+                Some(count) if count > 0 => {
+                    let current = counts.get(&id).and_then(Value::as_u64).unwrap_or(0);
+                    counts.insert(id, Value::Number(current.saturating_add(count).into()));
+                }
+                None if require_complete => return Err(format!("Invalid inlay reference count in archive {row_id}")),
+                _ => {}
+            }
+        }
+    }
+    if require_complete {
+        for key in db.kv_list(Some(ARCHIVE_PREFIX))? {
+            if !indexed_archives.contains(&key) {
+                return Err(format!("Archive lacks an inlay reference index: {key}"));
+            }
+        }
+    }
+    Ok(ChatInlayReferences { counts, total_messages, chats, archived })
+}
+
 pub async fn get_inlays_references(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1104,105 +1638,20 @@ pub async fn get_inlays_references(
     if let Err((code, err)) = check_auth(&state, &headers) {
         return (code, err).into_response();
     }
-    let state_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
-        let _q = state_task.storage_queue.lock().await;
-        if let Err(e) = ensure_chat_store(&state_task) {
-            return (
+        let _q = state.storage_queue.lock().await;
+        match scan_chat_inlay_references(&state, false) {
+            Ok(scan) => Json(json!({
+                "scannedAt": now_ms(),
+                "totalMessages": scan.total_messages,
+                "refCounts": scan.counts,
+                "sources": { "chats": scan.chats, "archived": scan.archived }
+            })).into_response(),
+            Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Inlay reference scan failed: {e}") })),
-            )
-                .into_response();
+            ).into_response(),
         }
-        let mut ref_counts = Map::new();
-        let mut total_messages = 0usize;
-        let mut chats_count = 0usize;
-        {
-            let cache = state_task.cache.lock().expect("cache lock");
-            if let Some(ref store) = cache.full_chat_store {
-                for char_chats in store.values() {
-                    let list: Vec<Value> = char_chats.values().cloned().collect();
-                    chats_count += list.len();
-                    total_messages += add_inlay_ref_counts(&mut ref_counts, &list);
-                }
-            }
-        }
-
-        let db = state_task.db.lock().expect("db lock");
-        let metas = match list_archive_metas(&db) {
-            Ok(m) => m,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Inlay reference scan failed: {e}") })),
-                )
-                    .into_response();
-            }
-        };
-        let mut archived = 0usize;
-        for meta in metas {
-            archived += 1;
-            let cha_id = meta.get("chaId").and_then(|v| v.as_str()).unwrap_or("");
-            let archived_at = meta.get("archivedAt").and_then(|v| v.as_i64()).unwrap_or(0);
-            let Some(refs_obj) = meta.get("inlayRefs").and_then(|v| v.as_object()) else {
-                let row_id = archive_row_id(cha_id, archived_at);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "error": format!("Inlay reference scan failed: archive index lacks inlay references: {row_id}")
-                    })),
-                )
-                    .into_response();
-            };
-            let mut active_refs = refs_obj.clone();
-            if meta.get("inlayRefsVersion").and_then(|v| v.as_i64()) != Some(INLAY_REFS_VERSION) {
-                if let Ok(Some((decoded_payload, _))) =
-                    decode_archive_payload_with_len(&db, cha_id, archived_at)
-                {
-                    let mut rebuilt = Map::new();
-                    let decoded_chats = decoded_payload
-                        .get("character")
-                        .and_then(|c| c.get("chats"))
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    add_inlay_ref_counts(&mut rebuilt, &decoded_chats);
-                    let mut next_meta = meta.as_object().cloned().unwrap_or_default();
-                    next_meta.insert("inlayRefs".to_string(), Value::Object(rebuilt.clone()));
-                    next_meta.insert(
-                        "inlayRefsVersion".to_string(),
-                        Value::Number(INLAY_REFS_VERSION.into()),
-                    );
-                    let _ = db.kv_set(
-                        &archive_meta_key(cha_id, archived_at),
-                        serde_json::to_string(&Value::Object(next_meta))
-                            .unwrap_or_default()
-                            .as_bytes(),
-                    );
-                    active_refs = rebuilt;
-                }
-            }
-            for (id, count_val) in active_refs {
-                if let Some(count) = count_val.as_u64().filter(|&c| c > 0) {
-                    let cur = ref_counts.get(&id).and_then(|v| v.as_u64()).unwrap_or(0);
-                    ref_counts.insert(id, Value::Number((cur + count).into()));
-                }
-            }
-        }
-
-        (
-            StatusCode::OK,
-            Json(json!({
-                "scannedAt": now_ms(),
-                "totalMessages": total_messages,
-                "refCounts": Value::Object(ref_counts),
-                "sources": {
-                    "chats": chats_count,
-                    "archived": archived,
-                }
-            })),
-        )
-            .into_response()
     });
 
     match handle.await {

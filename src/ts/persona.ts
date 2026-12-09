@@ -51,6 +51,7 @@ interface PersonaCard {
     name: string
     personaPrompt: string
     note?: string
+    largePortrait?: boolean
 }
 
 export async function exportUserPersona(personaIndex?: number) {
@@ -61,10 +62,11 @@ export async function exportUserPersona(personaIndex?: number) {
             personaPrompt: db.personaPrompt,
             note: db.userNote,
             icon: db.userIcon,
+            largePortrait: db.personas[db.selectedPersona]?.largePortrait,
         }
         : db.personas[personaIndex]
-    if (!persona || !persona.name || !persona.personaPrompt) {
-        notifyError("username or persona prompt is empty")
+    if (!persona?.name) {
+        notifyError(language.personaNameRequired)
         return
     }
 
@@ -83,10 +85,11 @@ export async function exportUserPersona(personaIndex?: number) {
         img = await readImage(persona.icon)
     }
 
-    let card: PersonaCard = safeStructuredClone({
+    const card: PersonaCard = safeStructuredClone({
         name: persona.name,
-        personaPrompt: persona.personaPrompt,
+        personaPrompt: persona.personaPrompt ?? "",
         note: persona.note,
+        largePortrait: persona.largePortrait === true,
     })
 
     alertStore.set({
@@ -132,13 +135,14 @@ export async function importUserPersona() {
             return
         }
         const data: PersonaCard = JSON.parse(Buffer.from(decoded, 'base64').toString('utf-8'))
-        if (data.name && data.personaPrompt) {
+        if (typeof data?.name === 'string' && data.name && typeof data.personaPrompt === 'string') {
             let db = getDatabase()
             db.personas.push({
                 name: data.name,
                 icon: await saveImage(await reencodeImage(v.data)),
                 personaPrompt: data.personaPrompt,
                 note: data.note,
+                largePortrait: data.largePortrait === true,
                 id: v4()
             })
             notifySuccess(language.successImport)

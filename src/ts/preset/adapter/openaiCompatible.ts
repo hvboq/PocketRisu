@@ -6,7 +6,7 @@ import {
     normalizeHttpStatus,
 } from './error'
 import { prepareAdapterRequest } from './resolveCredential'
-import { parseSseStream } from './sse'
+import { drainResponseBody, MODEL_JOB_ID_HEADER, parseSseStream } from './sse'
 import type {
     AdapterChatMessage,
     AdapterChatOptions,
@@ -110,7 +110,7 @@ export async function* streamChatRequest(
 
     try {
         for await (const event of parseSseStream(response.body)) {
-            if (event.data === '[DONE]') return
+            if (event.data === '[DONE]') break
             if (event.data.length === 0) continue
             let raw: unknown
             try {
@@ -125,6 +125,7 @@ export async function* streamChatRequest(
             const delta = parseChatStreamDelta(raw)
             if (delta) yield delta
         }
+        if (response.headers.has(MODEL_JOB_ID_HEADER)) await drainResponseBody(response.body)
     } catch (err) {
         // Intentional domain errors (parse, etc.) pass through;
         // fetch/abort/network failures during stream body read get normalized.

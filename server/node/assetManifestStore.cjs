@@ -319,6 +319,90 @@ function createAssetManifestStore(db, options = {}) {
         };
     });
 
+    function prepareManifest(kind, ownerId, items, { activate = true } = {}) {
+        assertOwner(kind, ownerId);
+        const encoded = encodeItems(items);
+        const manifestId = manifestIdFor(kind, ownerId, encoded.hash);
+        const descriptor = {
+            id: manifestId,
+            version: MANIFEST_FORMAT_VERSION,
+            count: items.length,
+            sha256: encoded.hash,
+        };
+        let shouldActivate = Boolean(activate);
+        if (activate === 'reconcile') {
+            const live = getLiveDescriptor(kind, ownerId);
+            if (live?.id === manifestId) {
+                const stored = stmtManifestGet.get(manifestId);
+                try {
+                    decodeAndValidateRow(stored);
+                    if (stored.owner_kind === kind && stored.owner_id === ownerId && stored.content_hash === encoded.hash) {
+                        return { descriptor: live, pendingOp: null };
+                    }
+                } catch {
+                    // Stored row failed validation — re-stage activation to repair.
+                }
+            }
+            shouldActivate = true;
+        }
+        return {
+            descriptor,
+            pendingOp: {
+                kind,
+                ownerId,
+                itemsLen: items.length,
+                encoded,
+                manifestId,
+                activate: shouldActivate,
+            },
+        };
+    }
+
+    // Caller must hold an active SQLite transaction. Cache eviction/population is
+    // returned separately and applied via commitStagedManifestCache after commit.
+    function applyStagedManifestOpsInTx(pendingOps) {
+        if (!Array.isArray(pendingOps) || pendingOps.length === 0) return [];
+        const now = Date.now();
+        const cacheUpdates = [];
+        for (const op of pendingOps) {
+            stmtManifestInsert.run(
+                op.manifestId, op.kind, op.ownerId, MANIFEST_FORMAT_VERSION, op.itemsLen,
+                op.encoded.hash, op.encoded.raw.length, op.encoded.payload, now,
+            );
+            const stored = stmtManifestGet.get(op.manifestId);
+            const decoded = decodeAndValidateRow(stored);
+            if (stored.owner_kind !== op.kind || stored.owner_id !== op.ownerId || stored.content_hash !== op.encoded.hash) {
+                throw new Error(`Asset manifest owner mismatch: ${op.manifestId}`);
+            }
+            const staleIds = [];
+            if (op.activate) {
+                stmtLiveSet.run(op.kind, op.ownerId, op.manifestId, now);
+                for (const stale of stmtOwnerStaleList.all(op.kind, op.ownerId, op.manifestId)) {
+                    staleIds.push(stale.manifest_id);
+                }
+                stmtOwnerStaleDelete.run(op.kind, op.ownerId, op.manifestId);
+            }
+            stmtMigrationSet.run(op.kind, op.ownerId, op.manifestId, op.encoded.hash, op.itemsLen, 'verified', null, now);
+            cacheUpdates.push({
+                manifestId: op.manifestId,
+                items: decoded.items,
+                rawBytes: decoded.rawBytes,
+                staleIds,
+            });
+        }
+        return cacheUpdates;
+    }
+
+    function commitStagedManifestCache(cacheUpdates) {
+        if (!Array.isArray(cacheUpdates) || cacheUpdates.length === 0) return;
+        for (const update of cacheUpdates) {
+            for (const staleId of update.staleIds) {
+                cacheEvict(staleId);
+            }
+            cachePut(update.manifestId, update.items, update.rawBytes);
+        }
+    }
+
     function putManifest(kind, ownerId, items, { activate = true } = {}) {
         return putTx(kind, ownerId, items, activate);
     }
@@ -530,6 +614,9 @@ function createAssetManifestStore(db, options = {}) {
 
     return {
         putManifest,
+        prepareManifest,
+        applyStagedManifestOpsInTx,
+        commitStagedManifestCache,
         getLiveDescriptor,
         getItemsByOwner,
         loadItems,

@@ -7,6 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::asset_manifests::AssetManifestStore;
 use crate::auth::{load_or_init_instance_id, load_or_init_jwt_secret, load_or_init_password};
+use crate::chat_fingerprint::StoredChat;
 use crate::chat_store;
 use crate::db::KvDb;
 use crate::hash::PatchHashCache;
@@ -28,21 +29,46 @@ pub struct PersistFailure {
     pub source: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnlistedChatPost {
     pub cha_id: String,
     pub chat_id: String,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_slot_index: Option<usize>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ObligationLoadState {
+    #[default]
+    Unloaded,
+    Loaded,
+    ReadError(String),
+}
+
+pub type FullChatStore = HashMap<String, HashMap<String, Arc<StoredChat>>>;
 
 #[derive(Default)]
 pub struct DbRuntimeCache {
     pub db_cache: HashMap<String, serde_json::Value>,
     pub db_etag: Option<String>,
-    pub full_chat_store: Option<HashMap<String, HashMap<String, serde_json::Value>>>,
+    pub full_chat_store: Option<FullChatStore>,
+    pub committed_chat_ids: HashSet<String>,
+    pub committed_chats_loaded: bool,
     pub pending_activations: HashMap<String, i64>,
+    pub pending_activation_slots: HashMap<String, HashMap<String, (i64, usize)>>,
     pub unlisted_chat_posts: HashMap<String, UnlistedChatPost>,
+    pub deleted_chat_ids: HashMap<String, i64>,
+    pub unlisted_posts_state: ObligationLoadState,
+    pub deleted_chats_state: ObligationLoadState,
     pub patch_hash_cache: PatchHashCache,
     pub last_persist_failure: Option<PersistFailure>,
+    pub root_persist_failure: Option<PersistFailure>,
     pub last_db_persist_ms: Option<u64>,
     pub save_timer_gens: HashMap<String, u64>,
     pub next_timer_gen: u64,
@@ -122,11 +148,9 @@ impl AppState {
 
         let kv_db = KvDb::open_in(&save_dir)?;
         let mut backups_dir = read_backups_dir_config(&kv_db, &default_backups_dir);
-        if !backups_dir.exists() {
-            if std::fs::create_dir_all(&backups_dir).is_err() {
-                backups_dir = default_backups_dir.clone();
-                let _ = std::fs::create_dir_all(&backups_dir);
-            }
+        if !backups_dir.exists() && std::fs::create_dir_all(&backups_dir).is_err() {
+            backups_dir = default_backups_dir.clone();
+            let _ = std::fs::create_dir_all(&backups_dir);
         }
         write_backup_path_marker(&save_dir, &backups_dir);
         sweep_stale_backup_tmp(&backups_dir);
@@ -203,6 +227,7 @@ impl AppState {
             inlays::migrate_inlays_to_filesystem(&db, &inlay_dir)?;
         }
         chat_store::migrate_remote_blocks_if_needed(&state)?;
+        chat_store::load_obligations(&state);
 
         Ok(state)
     }

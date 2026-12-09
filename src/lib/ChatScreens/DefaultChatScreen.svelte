@@ -2,7 +2,7 @@
     import { getActiveHypaV3Preset } from "src/ts/process/memory/memoryPresets";
 
     import Suggestion from './Suggestion.svelte';
-    import { CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
+    import { AlertTriangle, CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
     import ShDropdownMenu from 'src/lib/UI/GUI/ShDropdownMenu.svelte';
     import ShDropdownMenuTrigger from 'src/lib/UI/GUI/ShDropdownMenuTrigger.svelte';
     import ShDropdownMenuContent from 'src/lib/UI/GUI/ShDropdownMenuContent.svelte';
@@ -11,33 +11,42 @@
     import { tick, untrack } from 'svelte';
     import Chat from "./Chat.svelte";
     import { getAdditionalChatLoadPages, getInitialChatLoadPages } from 'src/ts/chatLoadPages';
-    import { type Chat as ChatData, type Message, loadTogglesFromChat } from "../../ts/storage/database.svelte";
+    import { type Chat as ChatData, type Message, loadTogglesFromChat, snapshotToggleValues } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
     import { getCharImage } from "../../ts/characters";
-    import { chatProcessStage, doingChat, sendChat } from "../../ts/process/index.svelte";
-    import { chatGenKey, endGeneration, generationStates, registerAbort, stopGeneration } from "../../ts/process/generationState";
-    import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
-    import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
+    import { sendChat } from "../../ts/process/index.svelte";
+    import { getPreparingSend, type PreparingSend, generationStates, getCharacterGeneration, getGenerationStage, type GenState } from "../../ts/process/generationState";
+    import { rememberReplyBeforeEdit, syncSelectedSwipe } from "../../ts/process/continueMessage";
+    import { shouldDeferForEditor } from "src/ts/process/request/jobRecovery"
+    import { claimPendingSend, hasResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
+    import { chatLoadFailures, ensureCurrentChatReady, fetchChatFromServer, suspendChatAutosave } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
     import { language } from "../../lang";
     import { isExpTranslator, translate } from "../../ts/translator/translator";
-    import { alertConfirm, alertError, alertWait, notifySuccess, notifyError, notifyInfo, notifyWarning } from "../../ts/alert";
+    import { alertConfirm, alertError, alertWait, notifySuccess, notifyError, notifyInfo } from "../../ts/alert";
     import { playNotificationSound } from '../../ts/notificationSound'
-import { isMobile } from 'src/ts/platform'
+    import { isMobile, isNodeServer } from 'src/ts/platform'
     import { processScript } from "src/ts/process/scripts";
     import CreatorQuote from "./CreatorQuote.svelte";
     import { stopTTS } from "src/ts/process/tts";
     import MainMenu from '../UI/MainMenu.svelte';
     import AssetInput from './AssetInput.svelte';
     import { scrollWithinContainer } from './scrollWithin';
-    import { aiLawApplies, chatFoldedState, chatFoldedStateMessageIndex, downloadFile, requestImmediateSave, trackChatForSave } from 'src/ts/globalApi.svelte';
+    import { aiLawApplies, chatFoldedState, chatFoldedStateMessageIndex, downloadFile, flushSaves, trackChatForSave } from 'src/ts/globalApi.svelte';
     import { runTrigger } from 'src/ts/process/triggers';
     import { v4 } from 'uuid';
     import { processMultiCommand } from 'src/ts/process/command';
     import { postChatFile } from 'src/ts/process/files/multisend';
-    import { getInlayAsset } from 'src/ts/process/files/inlays';
+    import { getInlayAsset, postInlayAsset } from 'src/ts/process/files/inlays';
     import { quickMenu } from 'src/ts/hotkey';
-    import { loadChatDraft, scheduleSaveChatDraft, flushChatDraft, removeChatDraft } from 'src/ts/storage/chatDraft';
+    import { getComposerDraft, type ComposerDraft } from './composerDraft.svelte'
+    import { captureSendTarget, resolveChatTarget, saveSendTargetIfHidden, type ChatTarget } from 'src/ts/process/sendTarget'
+    import { activityLabels, showConversation, stopConversation, mutationBlocked, reservePreparation, finishPreparation, preparationChanges } from '../UI/GUI/conversationActivity'
+    import { unreadReplies, getUnreadReply, markReplyViewed, recordReplyReady } from 'src/ts/status/replyActivity'
+    import { chatSyncConflicts, getChatSyncConflict } from 'src/ts/status/chatSyncConflict'
+    import { exportConflictedChatBackup, repairChatSyncConflictInPlace, retryChatSyncConflict, saveConflictCopyAndResync } from '../UI/GUI/chatConflictRecovery'
+    import { activityPanelOpen, settingsOpen, openCharacterManager, DynamicGUI, sideBarStore, MobileSideBar, chatEditorOverlay, openPresetList, openModelPresetList, openModelProfileBrowser, openPersonaList, openMemoryPresetList, openThemePresetList, bookmarkListOpen, popUpEditorStore, popupStore } from 'src/ts/stores.svelte'
+    import { onMount } from 'svelte'
 
     import Chats from './Chats.svelte';
     import Button from '../UI/GUI/Button.svelte';
@@ -65,20 +74,17 @@ import { isMobile } from 'src/ts/platform'
         customStyle?: string;
     }
 
-    let messageInput:string = $state('')
-    let messageInputTranslate:string = $state('')
     let openMenu = $state(false)
     let loadPages = $state(getInitialChatLoadPages(DBState.db))
-    let doingChatInputTranslate = false
     let lastBlockedSendToastAt = 0
     const BLOCKED_SEND_STOP_OFFER_MS = 180_000
     let toggleStickers:boolean = $state(false)
-    let fileInput:string[] = $state([])
     let showNewMessageButton = $state(false)
     let showScrollNav = $state(false)
     let scrollNavTimer: ReturnType<typeof setTimeout> | null = null
     let chatsInstance: any = $state()
     let isScrollingToMessage = $state(false)
+    let scrollSerial = 0
     let { openModuleList = $bindable(false), openChatList = $bindable(false), customStyle = '' }: Props = $props();
     let currentCharacter = $derived(DBState.db.characters[$selectedCharID])
     let currentChatSlot = $derived(currentCharacter?.chats[currentCharacter.chatPage])
@@ -92,54 +98,78 @@ import { isMobile } from 'src/ts/platform'
     // composing a long message). Keyed by character + chat id.
     let draftChaId = $derived(currentCharacter?.chaId ?? '')
     let draftChatId = $derived(currentChatSlot?.id ?? '')
-    let draftLoading = $state(false)
+    const draft = $derived.by(() => {
+        const target = { chaId: draftChaId, chatId: draftChatId }
+        return getComposerDraft(target.chaId, target.chatId, async () => {
+            const location = resolveChatTarget(target)
+            if (!location) return new Set()
+            const chat = await fetchChatFromServer(target.chaId, location.chatIdx, target.chatId)
+            const ids = new Set<string>()
+            for (const message of chat?.message ?? []) {
+                if (message.role === 'user' && message.chatId) ids.add(message.chatId)
+            }
+            return ids
+        })
+    })
+    $effect(() => draft.retain())
+    const persistDraftNow = () => draft.flush()
 
-    function persistDraftNow() {
-        flushChatDraft(draftChaId, draftChatId, { m: messageInput, t: messageInputTranslate })
+    const syncConflict = $derived(
+        draftChaId && draftChatId
+            ? getChatSyncConflict($chatSyncConflicts, { chaId: draftChaId, chatId: draftChatId })
+            : undefined
+    )
+    let conflictActionBusy = $state(false)
+    async function runConflictAction(fn: (target: ChatTarget) => Promise<boolean>) {
+        if (conflictActionBusy || !draftChaId || !draftChatId) return
+        conflictActionBusy = true
+        try {
+            await fn({ chaId: draftChaId, chatId: draftChatId })
+        } finally {
+            conflictActionBusy = false
+        }
     }
 
-    // Load on chat enter (keyed by id, so no wait for hydration); flush the
-    // latest text for the chat being left on switch / unmount.
-    $effect(() => {
-        const chaId = draftChaId
-        const chatId = draftChatId
-        if (!chaId || !chatId) return
-        untrack(() => { messageInput = ''; messageInputTranslate = ''; draftLoading = true })
-        let active = true
-        ;(async () => {
-            const draft = await loadChatDraft(chaId, chatId)
-            if (!active) return
-            untrack(() => {
-                // Don't clobber text the user began typing during the load.
-                if (draft && messageInput === '' && messageInputTranslate === '') {
-                    messageInput = draft.m
-                    messageInputTranslate = draft.t
-                }
-                draftLoading = false
-            })
-            // Resize the textarea to fit the cleared/loaded text (height is
-            // updated imperatively, not reactively to messageInput).
-            await tick()
-            if (active) updateInputSizeAll()
-        })()
+    let composerFullscreen = $state(false)
+    let heading: HTMLElement = $state()
+    let tabVisible = $state(document.visibilityState === 'visible')
+    onMount(() => {
+        const visibility = () => { tabVisible = document.visibilityState === 'visible' }
+        const reveal = () => { composerFullscreen = false; openMenu = false }
+        document.addEventListener('visibilitychange', visibility)
+        window.addEventListener('reveal-conversation', reveal)
         return () => {
-            active = false
-            flushChatDraft(chaId, chatId, {
-                m: untrack(() => messageInput),
-                t: untrack(() => messageInputTranslate),
-            })
+            document.removeEventListener('visibilitychange', visibility)
+            window.removeEventListener('reveal-conversation', reveal)
         }
     })
-
-    // Debounced save while typing (each write is a network round-trip, so it is
-    // coalesced). Suppressed during the initial load to avoid racing it.
+    const canView = $derived(currentChatReady && !$chatDeselected && tabVisible && !$settingsOpen && !$openCharacterManager &&
+        !$activityPanelOpen && !openChatList && !openModuleList && !composerFullscreen && !chatEditorOverlay.count &&
+        !$MobileSideBar && !($DynamicGUI && $sideBarStore) && $alertStore.type === 'none' && !$openPresetList && !$openModelPresetList &&
+        !$openModelProfileBrowser && !$openPersonaList && !$openMemoryPresetList && !$openThemePresetList && !$bookmarkListOpen &&
+        !$hypaV3ModalOpen && !popUpEditorStore.open && !popupStore.children)
     $effect(() => {
-        const chaId = draftChaId
-        const chatId = draftChatId
-        const m = messageInput
-        const t = messageInputTranslate
-        if (!chaId || !chatId || draftLoading) return
-        scheduleSaveChatDraft(chaId, chatId, { m, t })
+        const receipt = getUnreadReply($unreadReplies, { chaId: draftChaId, chatId: draftChatId })
+        if (!canView || !receipt || receipt.chaId !== draftChaId) return
+        const rendered = heading
+        if (!rendered) return
+        let active = true
+        let observer: MutationObserver
+        const acknowledge = () => {
+            if (!active || !rendered.isConnected || !canView || document.visibilityState !== 'visible' ||
+                draftChaId !== receipt.chaId || draftChatId !== receipt.chatId) return
+            if (document.querySelector('dialog[open], [role="dialog"][data-state="open"], [aria-modal="true"]:not([data-state="closed"])')) {
+                if (!observer) {
+                    observer = new MutationObserver(acknowledge)
+                    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'data-state', 'aria-modal'] })
+                }
+                return
+            }
+            observer?.disconnect()
+            markReplyViewed(receipt, receipt.runId)
+        }
+        void tick().then(acknowledge)
+        return () => { active = false; observer?.disconnect() }
     })
 
     // Best-effort persist on tab hide / unload (refresh, app switch): the
@@ -156,13 +186,12 @@ import { isMobile } from 'src/ts/platform'
     })
 
     /** Await hydration of active chat. Returns full Chat or null on failure. */
-    async function ensureActiveChatReady(selectedChar = $selectedCharID): Promise<ChatData | null> {
-        const char = DBState.db.characters[selectedChar]
-        if (!char) return null
-        const chat = char.chats[char.chatPage]
-        if (!chat) return null
-        if (!chat._placeholder) return chat
-        return await ensureCurrentChatReady(char.chats, char.chatPage, char.chaId)
+    async function ensureActiveChatReady(target = captureSendTarget()): Promise<ChatData | null> {
+        const loc = resolveChatTarget(target)
+        if (!loc) return null
+        if (loc.chat._placeholder) await ensureCurrentChatReady(loc.char.chats, loc.chatIdx, loc.char.chaId)
+        const live = resolveChatTarget(target)?.chat
+        return live && !live._placeholder ? live : null
     }
 
     // The load that failed never applied this chat's saved toggles (the
@@ -269,6 +298,9 @@ import { isMobile } from 'src/ts/platform'
     })
 
     async function scrollToMessage(index: number){
+        const serial = ++scrollSerial
+        const origin = draft
+        const stillHere = () => serial === scrollSerial && draft === origin && heading?.isConnected
         // Forces the loading of past messages not rendered on the screen
         isScrollingToMessage = true
         try {
@@ -283,12 +315,14 @@ import { isMobile } from 'src/ts/platform'
             let element: Element | null = null;
             // Poll for element existence (max 5 seconds)
             for(let i = 0; i < 50; i++){
+                if (!stillHere()) return
                 element = document.querySelector(`[data-chat-index="${index}"]`)
                 if(element) break;
                 await sleep(100)
             }
 
             const chatContainer = document.querySelector('.default-chat-screen') as HTMLElement | null;
+            if (!stillHere()) return
             const preIndex = Math.max(0, index - 3)
             const preElement = document.querySelector(`[data-chat-index="${preIndex}"]`)
             // Scroll within the chat container only — raw scrollIntoView climbs to
@@ -300,7 +334,7 @@ import { isMobile } from 'src/ts/platform'
             }
             await sleep(50)
 
-            if(element){
+            if(element && stillHere()){
                 // Wait for images to load to prevent layout shift
                 if(chatContainer) {
                     const images = Array.from(chatContainer.querySelectorAll('img'));
@@ -318,10 +352,12 @@ import { isMobile } from 'src/ts/platform'
                     ]);
                 }
 
+                if (!stillHere()) return
                 if(chatContainer){
                     scrollWithinContainer(element as HTMLElement, chatContainer, { block: 'start', behavior: 'instant' })
                     // Small delay and scroll again to ensure position is correct after any final layout adjustments
                     await sleep(50)
+                    if (!stillHere()) return
                     scrollWithinContainer(element as HTMLElement, chatContainer, { block: 'start', behavior: 'instant' })
                 }
 
@@ -331,7 +367,7 @@ import { isMobile } from 'src/ts/platform'
                 }, 2000)
             }
         } finally {
-            isScrollingToMessage = false
+            if (serial === scrollSerial) isScrollingToMessage = false
         }
     }
 
@@ -342,111 +378,100 @@ import { isMobile } from 'src/ts/platform'
         return sendMain(true)
     }
 
-    async function sendMain(continueResponse:boolean) {
-        let selectedChar = $selectedCharID
-        // Global guard on purpose: sendChat reads getCurrentChat() at request
-        // time (triggers, model binding), so a second live send from another
-        // chat would cross-contaminate the first. A blocked send must say so
-        // though — a silent return reads as a dead Send button and hides a
-        // stuck entry in some other chat.
-        if($doingChat){
-            // Throttled (Enter auto-repeat re-enters here every keydown) and
-            // skipped while a modal is up: notifyInfo clears transitional
-            // alerts, which would dismiss an unrelated alertWait.
-            const now = Date.now()
-            if($alertStore.type !== 'none' || now - lastBlockedSendToastAt <= 1000){
-                return
-            }
-            lastBlockedSendToastAt = now
-            if($generationStates.has(currentChatGenKey())){
-                notifyInfo(language.errors.chatStillGenerating)
-                return
-            }
-            // The lock is held by another chat, whose Stop button is not on
-            // screen. Once it has run for a while it may be stuck (#85):
-            // offer to stop it from here instead of forcing a reload.
-            const holder = [...$generationStates.entries()].find(([, entry]) => entry.kind === 'live')
-            if(holder && now - holder[1].startedAt > BLOCKED_SEND_STOP_OFFER_MS){
-                if(await alertConfirm(language.errors.otherChatGenerationStopConfirm)){
-                    stopGeneration(holder[0], { onForceReleased: onGenerationForceReleased })
-                }
-                return
-            }
-            notifyInfo(language.errors.otherChatGenerating)
+    const labels = $derived(activityLabels())
+    async function sendMain(continueResponse: boolean, suggestion?: string) {
+        const fromDraft = !continueResponse && suggestion === undefined
+        if (fromDraft && inputTranslationBlocked) return
+        const { chaId: targetChaId, chatId: targetChatId } = captureSendTarget()
+        if (!targetChaId || !targetChatId) return
+        const target = { chaId: targetChaId, chatId: targetChatId }
+        const origin = draft
+        const sentInput = fromDraft ? origin.text : suggestion ?? ''
+        const sentTranslation = fromDraft ? origin.translation : ''
+        const sentFiles = fromDraft ? [...origin.files] : []
+        const draftRev = origin.editRevision
+        const toggleSnapshot = snapshotToggleValues(DBState.db)
+        const hydrating = !currentChatReady
+        if (currentCharGenEntry) {
+            const [chatKey, owner] = currentCharGenEntry
+            if ($alertStore.type !== 'none' || Date.now() - lastBlockedSendToastAt <= 1000) return
+            lastBlockedSendToastAt = Date.now()
+            if (chatKey !== targetChatId && Date.now() - owner.startedAt > BLOCKED_SEND_STOP_OFFER_MS) {
+                if (await alertConfirm(language.errors.otherChatGenerationStopConfirm)) stopConversation(chatKey, owner)
+            } else notifyInfo(chatKey === targetChatId ? language.errors.chatStillGenerating : language.errors.otherChatGenerating)
             return
         }
-
-        const activeChat = await ensureActiveChatReady(selectedChar)
-        if(!activeChat) return
-
-        let cha = activeChat.message
-
-        if(messageInput.startsWith('/')){
-            const commandProcessed = await processMultiCommand(messageInput)
-            if(commandProcessed !== false){
-                messageInput = ''
-                messageInputTranslate = ''
-                removeChatDraft(draftChaId, draftChatId)
+        const token = reservePreparation(target)
+        if (!token) return
+        const releaseDraft = continueResponse ? undefined : origin.retain()
+        const owns = () => getPreparingSend(targetChaId) === token && !token.controller.signal.aborted
+        function commitText(messageId?: string) {
+            const unchanged = fromDraft && origin.editRevision === draftRev && origin.text === sentInput
+            if (isNodeServer && messageId) {
+                trackChatForSave(targetChaId, targetChatId)
+                const superseded = unchanged ? undefined : { m: sentInput, t: sentTranslation }
+                void origin.clearAfterSubmission(messageId, flushSaves({ persistOnDisk: true }), superseded, sentFiles)
+            } else {
+                if (messageId) origin.clearFiles(file => sentFiles.includes(file))
+                if (unchanged) {
+                    origin.setText('')
+                    origin.setText('', true)
+                }
+            }
+            origin.flush()
+        }
+        try {
+            const ready = await ensureActiveChatReady(target)
+            if (!ready || !owns()) return
+            if (hydrating && !DBState.db.disableToggleBinding && ready.savedToggleValues) {
+                for (const key of ready.savedToggleUnsetKeys ?? []) delete toggleSnapshot[key]
+                Object.assign(toggleSnapshot, ready.savedToggleValues)
+            }
+            if (continueResponse) {
+                if (ready.message.at(-1)?.role === 'char') await sendChatMain(true, token, false, toggleSnapshot)
                 return
             }
-        }
-
-        if(fileInput.length > 0){
-            for(const file of fileInput){
-                messageInput += `{{inlayed::${file}}}`
+            if (sentInput.startsWith('/')) {
+                // Multisend admits each line through its own send lifecycle.
+                const multi = /(?:^|\|)\s*\/multisend\b/i.test(sentInput)
+                if (multi) finishPreparation(token)
+                const handled = await processMultiCommand(sentInput, target, token.controller.signal)
+                if (handled !== false) { commitText(); return }
+                if (multi || !owns()) return
             }
-            fileInput = []
-        }
-
-        if(messageInput === ''){
-            if(cha.length === 0 || cha[cha.length - 1].role !== 'user'){
-                if(DBState.db.useSayNothing){
-                    cha.push({
-                        role: 'user',
-                        data: '*says nothing*',
-                        name: null
-                    })
-                }
+            const loc = resolveChatTarget(target)
+            if (!loc || loc.chat._placeholder || !owns()) return
+            const input = sentInput + sentFiles.map(f => '{{inlayed::' + f.id + '}}').join('')
+            const history = JSON.stringify(loc.chat.message)
+            let triggered: Message[] | undefined
+            let data = input
+            if (input && loc.char.type === 'character') {
+                const result = await runTrigger(loc.char, 'input', { chat: loc.chat, signal: token.controller.signal, toggleSnapshot })
+                if (!owns()) return
+                triggered = result?.chat.message
+                const live = resolveChatTarget(target)
+                if (!live || live.chat._placeholder) return
+                data = await processScript(live.char, input, 'editinput', undefined, { chat: live.chat, signal: token.controller.signal, toggleSnapshot })
             }
-        }
-        else{
-            const char = DBState.db.characters[selectedChar]
-            if(char.type === 'character'){
-                let triggerResult = await runTrigger(char,'input', {chat: activeChat})
-                if(triggerResult){
-                    cha = triggerResult.chat.message
-                }
-
-                cha.push({
-                    role: 'user',
-                    data: await processScript(char,messageInput,'editinput'),
-                    time: Date.now(),
-                    name: null
-                })
+            const live = resolveChatTarget(target)
+            if (!owns() || !live || live.chat._placeholder || JSON.stringify(live.chat.message) !== history) return
+            if (triggered) live.chat.message = triggered
+            let messageId: string | undefined
+            if (input || (DBState.db.useSayNothing && live.chat.message.at(-1)?.role !== 'user')) {
+                messageId = v4()
+                live.chat.message.push({ role: 'user', data: input ? data : '*says nothing*', time: Date.now(), chatId: messageId })
             }
-            else{
-                cha.push({
-                    role: 'user',
-                    data: messageInput,
-                    time: Date.now(),
-                    name: null
-                })
-            }
+            commitText(messageId)
+            saveSendTargetIfHidden(target)
+            await sendChatMain(false, token, false, toggleSnapshot)
+        } finally {
+            finishPreparation(token)
+            releaseDraft?.()
         }
-        messageInput = ''
-        messageInputTranslate = ''
-        removeChatDraft(draftChaId, draftChatId)
-        DBState.db.characters[selectedChar].chats[DBState.db.characters[selectedChar].chatPage].message = cha
-
-        await sleep(10)
-        updateInputSizeAll()
-        await sendChatMain(continueResponse)
-
     }
 
     // Fullscreen compose mode: the same messageInput, just shown in a full-screen
     // editor. Enter inserts a newline (no send); sending is via the Send button.
-    let composerFullscreen = $state(false)
     let fullscreenEle:HTMLTextAreaElement = $state()
     // Lift the chat layer above the docked sidebar while the editor is open (see ChatScreen).
     $effect(() => {
@@ -466,18 +491,19 @@ import { isMobile } from 'src/ts/platform'
         persistDraftNow()   // checkpoint the draft on return from the expanded composer
         await tick()   // let the inline composer re-measure with the latest text
         updateInputSizeAll()
-        updateInputTransateMessage(false)
+        if (!inputTranslationBlocked) updateInputTranslation(false)
     }
     function sendFullscreen(){
+        if (currentCharGenerating || !!preparation || !!sibling || inputTranslationBlocked) return
         composerFullscreen = false
-        send()
+        void send()
     }
 
     // With an empty input (and no attachments) and the last message being the
     // user's, pressing send doesn't add a new message — it regenerates a reply
     // to that last message. Surface that as a reroll affordance.
     const willResend = $derived.by(() => {
-        if (messageInput !== '' || fileInput.length > 0) return false
+        if (draft.text !== '' || draft.files.length > 0) return false
         const cha = DBState.db.characters[$selectedCharID]
         if (!cha) return false
         const msgs = cha.chats?.[cha.chatPage]?.message
@@ -494,122 +520,121 @@ import { isMobile } from 'src/ts/platform'
     }
 
     async function reroll() {
-        if($doingChat) return
-        const lastMsg = getLastCharMsg()
-        if (!lastMsg) return
-
-        // Save existing swipes before clone replaces the array
-        const savedSwipes = lastMsg.swipes ? [...lastMsg.swipes] : [lastMsg.data]
-
-        // The user can switch chats or characters while it generates: write
-        // back by id to the chat this reroll started in, not the one on screen.
-        const startChar = DBState.db.characters[$selectedCharID]
-        const startChat = startChar.chats[startChar.chatPage]
-        if (!startChat) return
-        // A chat made this session can lack an id until boot fills it in. Its
-        // messages too: sendChat stamps them later, and the check after it must
-        // tell the new reply from these.
-        startChat.id ??= v4()
-        for (const message of startChat.message) message.chatId ??= v4()
-        const charId = startChar.chaId
-        const chatId = startChat.id
-
-        // Generate new response
-        // Preserve trailing comment/disabled messages (e.g. branch comments)
-        let cha = safeStructuredClone(DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message)
-        const originalMessages = safeStructuredClone(cha)
-        if(cha.length === 0) return
-        openMenu = false
-
-        const trailingComments = []
-        while(cha.length > 0 && (cha[cha.length - 1].isComment || cha[cha.length - 1].disabled)) {
-            trailingComments.unshift(cha.pop())
+        const { chaId, chatId } = captureSendTarget()
+        if (!chaId || !chatId) return
+        const target = { chaId, chatId }
+        const initial = resolveChatTarget(target)
+        if (!initial || initial.chat._placeholder) return
+        const token = reservePreparation(target)
+        if (!token) return
+        const autosave = suspendChatAutosave(chaId, chatId)
+        const resumeAutosave = () => {
+            if (autosave.resume()) trackChatForSave(chaId, chatId)
         }
-
-        if(cha.length === 0) return
-        const saying = cha[cha.length - 1].saying
-        let sayingQu = 2
-        while(cha[cha.length - 1].role !== 'user'){
-            if(cha[cha.length - 1].saying === saying){
-                sayingQu -= 1
-                if(sayingQu === 0) break
+        let superseded = false
+        let rollback: (() => void) | undefined
+        const unsubscribe = generationStates.subscribe(map => {
+            const owner = map.get(chatId)
+            if (owner && owner.runId !== token.runId) superseded = true
+            if (!owner && token.controller.signal.aborted && !superseded) rollback?.()
+        })
+        try {
+            // A queued save must finish reading the original reply before reroll changes the chat.
+            await autosave.idle
+            const loc = resolveChatTarget(target)
+            if (!loc || loc.chat._placeholder || token.controller.signal.aborted || getPreparingSend(chaId) !== token) return
+            const messages = loc.chat.message
+            const previous = getLastCharMsg(messages)
+            if (!previous) return
+            for (const message of messages) message.chatId ??= v4()
+            const cha = [...messages]
+            const trailing: Message[] = []
+            while (cha.length && (cha.at(-1).isComment || cha.at(-1).disabled)) trailing.unshift(cha.pop())
+            if (!cha.length || cha.at(-1) !== previous) return
+            syncSelectedSwipe(previous)
+            const savedSwipes = [...(previous.swipes ?? [previous.data])]
+            const saying = previous.saying
+            let remaining = 2
+            while (cha.length > 0 && cha.at(-1).role !== 'user') {
+                if (cha.at(-1).saying === saying && --remaining === 0) break
+                cha.pop()
             }
-            let msg = cha.pop()
-            if(!msg) return
-        }
-        DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message = cha
-        const generated = await sendChatMain()
-
-        const target = DBState.db.characters.find((c) => c.chaId === charId)?.chats.find((c) => c.id === chatId)
-        // Gone, or reloaded as an unloaded placeholder: nothing safe to write.
-        if (!target || target._placeholder) return
-        // Only the chat on screen is saved on its own: queue this one if the
-        // user moved away, or the writes below are lost on reload. The save
-        // waits a tick, so it sees them (nothing below awaits).
-        const shown = DBState.db.characters[$selectedCharID]
-        if (shown?.chaId !== charId || shown.chats[shown.chatPage]?.id !== chatId) {
-            trackChatForSave(charId, chatId)
-            void requestImmediateSave()
-        }
-        const currentMsgs = target.message
-
-        // If generation failed, restore original messages
-        if (!generated) {
-            target.message = originalMessages
-            return
-        }
-
-        // The reply this reroll made. sendChat writes by index, so if the chat
-        // list shifted meanwhile it landed elsewhere: put the original back.
-        const originalIds = new Set(originalMessages.map((m) => m.chatId).filter(Boolean))
-        const newLastMsg = getLastCharMsg(currentMsgs)
-        if (!newLastMsg?.chatId || originalIds.has(newLastMsg.chatId)) {
-            target.message = originalMessages
-            return
-        }
-
-        // Restore trailing comments after the new message
-        if (trailingComments.length > 0) {
-            currentMsgs.push(...trailingComments)
-            target.message = currentMsgs
-        }
-
-        // Save new response to swipes
-        if (!newLastMsg.swipes) {
-            newLastMsg.swipes = [...savedSwipes, newLastMsg.data]
-            newLastMsg.swipeId = newLastMsg.swipes.length - 1
+            const length = cha.length
+            const removed = messages.slice(length)
+            const prefixIds = cha.map(message => message.chatId)
+            const belongs = (m: Message) => (m.generationInfo as { runId?: string })?.runId === token.runId || m.chatId === token.runId
+            let restored = false
+            rollback = () => {
+                const live = resolveChatTarget(target)?.chat
+                if (!live || live._placeholder || restored || superseded) return
+                const current = live.message
+                // Prompt preparation can change the text of a retained message.
+                if (!prefixIds.every((id, index) => current[index]?.chatId === id) || !current.slice(length).every(belongs)) return
+                current.splice(length, current.length - length, ...removed)
+                restored = true
+                resumeAutosave()
+                saveSendTargetIfHidden(target)
+            }
+            loc.chat.message = cha
+            openMenu = false
+            let finalized = false
+            let finalizedReplyId: string | undefined
+            let replySaveFailed = false
+            const generated = await sendChatMain(false, token, true, undefined, ({ chat }) => {
+                if (chat._placeholder || restored || superseded || token.controller.signal.aborted) return false
+                const added = chat.message.slice(length)
+                const reply = added.findLast(m => m.role === 'char' && belongs(m) && m.data && m.chatId)
+                if (!reply || !added.every(m => belongs(m) || m.isComment)) return false
+                chat.message.push(...trailing)
+                reply.swipes = [...savedSwipes, reply.data]
+                reply.swipeId = reply.swipes.length - 1
+                finalized = true
+                finalizedReplyId = reply.chatId
+                resumeAutosave()
+                return true
+            }, () => { replySaveFailed = true })
+            const live = resolveChatTarget(target)?.chat
+            const preparing = getPreparingSend(chaId)
+            if (generated && finalized && finalizedReplyId && live && !live._placeholder && !restored && !superseded && (!preparing || preparing === token) && !$generationStates.has(chatId) && !token.controller.signal.aborted) {
+                saveSendTargetIfHidden(target)
+                if (!replySaveFailed) {
+                    recordReplyReady({ ...target, runId: token.runId, messageId: finalizedReplyId, completedAt: Date.now() })
+                }
+            } else rollback()
+        } finally {
+            resumeAutosave()
+            unsubscribe()
+            finishPreparation(token)
         }
     }
 
-    async function unReroll() {
-        if($doingChat) return
+    function moveSwipe(step: -1 | 1) {
+        if (mutationBlocked({ chaId: draftChaId, chatId: draftChatId })) return
         const lastMsg = getLastCharMsg()
-        if (!lastMsg || !lastMsg.swipes || lastMsg.swipeId === undefined) return
+        if (!lastMsg?.swipes || lastMsg.swipes.length < 2) return
+        const selected = syncSelectedSwipe(lastMsg)
+        if (selected === undefined) return
 
-        lastMsg.swipeId = lastMsg.swipeId <= 0 ? lastMsg.swipes.length - 1 : lastMsg.swipeId - 1
-        lastMsg.data = lastMsg.swipes[lastMsg.swipeId]
-        DBState.db.characters[$selectedCharID].reloadKeys += 1
-    }
-
-    function nextSwipe() {
-        const lastMsg = getLastCharMsg()
-        if (!lastMsg || !lastMsg.swipes || lastMsg.swipeId === undefined) return
-
-        lastMsg.swipeId = lastMsg.swipeId >= lastMsg.swipes.length - 1 ? 0 : lastMsg.swipeId + 1
+        const count = lastMsg.swipes.length
+        rememberReplyBeforeEdit(lastMsg)
+        lastMsg.swipeId = (selected + step + count) % count
         lastMsg.data = lastMsg.swipes[lastMsg.swipeId]
         DBState.db.characters[$selectedCharID].reloadKeys += 1
     }
 
     function deleteSwipe() {
+        if (mutationBlocked({ chaId: draftChaId, chatId: draftChatId })) return
         const lastMsg = getLastCharMsg()
         if (!lastMsg || !lastMsg.swipes || lastMsg.swipes.length <= 1) return
 
         const idx = lastMsg.swipeId ?? 0
+        rememberReplyBeforeEdit(lastMsg)
         lastMsg.swipes.splice(idx, 1)
 
         if (idx >= lastMsg.swipes.length) {
             lastMsg.swipeId = lastMsg.swipes.length - 1
         }
+        lastMsg.swipeId ??= 0
         lastMsg.data = lastMsg.swipes[lastMsg.swipeId]
 
         if (lastMsg.swipes.length === 1) {
@@ -619,118 +644,91 @@ import { isMobile } from 'src/ts/platform'
         DBState.db.characters[$selectedCharID].reloadKeys += 1
     }
 
-    // The abort controller lives in the per-chat generation-state registry so
-    // the Stop button aborts the generation of the chat it is shown for (not
-    // whatever this screen instance last started). See generationState.ts.
-    function currentChatGenKey(){
-        const char = DBState.db.characters[$selectedCharID]
-        return chatGenKey(char?.chats?.[char.chatPage]?.id)
-    }
+    // Stop affordance & spinner stage are per-chat; send blocking is per-character
+    // so multiple characters can generate in parallel while each character keeps
+    // at most one active request.
+    let currentChatOwner = $derived($generationStates.get(draftChatId))
+    let currentChatGenerating = $derived(!!currentChatOwner)
+    let currentChatStage = $derived(getGenerationStage(draftChatId, $generationStates))
+    let currentCharGenEntry = $derived(
+        getCharacterGeneration(
+            currentCharacter?.chaId,
+            $generationStates,
+            currentCharacter?.chats?.map(c => c.id),
+        ),
+    )
+    let currentCharGenerating = $derived(!!currentCharGenEntry)
 
-    // Stop affordance is per-chat: shown when the CURRENTLY SELECTED chat has
-    // a generation entry (live or background), so the button always targets
-    // the chat it is rendered for — generate in A, switch to B, and B shows
-    // Send while A (revisited) still shows a working Stop. Recomputes on chat
-    // switch because currentChatGenKey reads the selected char/chatPage.
-    let currentChatGenerating = $derived($generationStates.has(currentChatGenKey()))
-
-    async function sendChatMain(continued:boolean = false) {
-
-        messageInput = ''
-        const genKey = currentChatGenKey()
-        // Mirror sendChat's per-chat guard BEFORE any side effects: a blocked
-        // send must not run the unconditional conclude below, which would tear
-        // down the RUNNING generation's guard entry and tombstone (e.g. Enter
-        // pressed while an auto-resume is streaming).
-        if ($generationStates.has(genKey)) {
-            return false
+    const preparation = $derived.by(() => {
+        void $preparationChanges
+        void $generationStates
+        return getPreparingSend(draftChaId)
+    })
+    const sibling = $derived.by(() => {
+        for (const [chatId, owner] of $generationStates) {
+            if (chatId !== draftChatId && (owner.charId === draftChaId || (!owner.charId && currentCharacter?.chats.some(c => c.id === chatId))))
+                return { chatId, owner }
         }
-        const abortController = new AbortController()
-        registerAbort(genKey, abortController)
-        let generated = false
+        if (preparation && preparation.chatId !== draftChatId)
+            return { chatId: preparation.chatId, owner: { runId: preparation.runId, generationId: preparation.runId, charId: draftChaId } }
+        return null
+    })
+
+    async function sendChatMain(
+        continued: boolean,
+        token: PreparingSend,
+        deferReplyReady = false,
+        toggleSnapshot?: Record<string, string>,
+        beforeClaim?: (ctx: { chat: ChatData, runId: string, messageId?: string }) => boolean | void,
+        onReplySaveFailed?: () => void,
+    ) {
         try {
-            generated = await sendChat(-1, {
-                signal:abortController.signal,
-                continue:continued
+            let replySaveFailed = false
+            const generated = await sendChat(-1, { continue: continued, targetChaId: token.chaId, targetChatId: token.chatId,
+                preparingToken: token, signal: token.controller.signal, deferReplyReady, toggleSnapshot, beforeClaim,
+                onReplySaveFailed: () => {
+                    replySaveFailed = true
+                    onReplySaveFailed?.()
+                },
             })
+            if (generated && !replySaveFailed && !token.controller.signal.aborted && DBState.db.playMessage) {
+                playNotificationSound(DBState.db.messageSound, DBState.db.messageSoundVolume)
+            }
+            return generated
         } catch (error) {
             console.error(error)
             alertError(error)
+            return false
         }
-        // Owner-scoped: after a forced release (stopGeneration) this send may
-        // conclude long after a newer send took the chat; leave that one alone.
-        if(!endGeneration(genKey, { controller: abortController })){
-            return generated
-        }
-        // Send concluded on THIS client (success, failure or abort alike) —
-        // drop the resumable-send tombstone so no later boot re-runs it.
-        clearPendingSend(genKey)
-        if(DBState.db.playMessage){
-            playNotificationSound(DBState.db.messageSound, DBState.db.messageSoundVolume)
-        }
-        return generated
     }
 
-    // Auto-resume of an interrupted send (pendingSends.ts): discovery flags a
-    // chat whose send died mid-pipeline with no recoverable response; opening
-    // that chat re-runs the send once, as if the user pressed send again on
-    // the same conversation tail. Unlike sendChatMain this must NOT touch
-    // messageInput (a typed draft survives) and adds no new user message —
-    // the original one is already the chat's last message.
-    //
-    // Everything is revalidated at execution time (a macrotask after the
-    // effect): the selection must still point at the flagged chat, nothing may
-    // be generating, the chat must still end on the user's turn, and the
-    // server-side CLAIM must succeed — the atomic claim is what makes the
-    // re-run at-most-once across devices, tabs and reloads.
-    async function resumeInterruptedSend(chatId: string) {
-        if (currentChatGenKey() !== chatId || $generationStates.has(chatId)) {
-            // Not runnable right now (selection moved / something generating)
-            // but not concluded either — restore the flag so returning to the
-            // chat can retry without waiting for another discovery pass (and
-            // without a duplicate notice).
-            markResumable(chatId)
-            return
-        }
-        const char = DBState.db.characters[$selectedCharID]
-        const chat = char?.chats?.[char.chatPage]
-        const last = chat?.message?.[chat.message.length - 1]
-        if (!last || last.role !== 'user') return        // tail changed — concluded
-        if (!await claimPendingSend(chatId)) return      // another client won (or server unreachable)
-        if (currentChatGenKey() !== chatId || $generationStates.has(chatId)) return
-        const abortController = new AbortController()
-        registerAbort(chatId, abortController)
+    async function resumeInterruptedSend(target: ChatTarget) {
+        if (shouldDeferForEditor(target.chaId, target.chatId)) return
+        const loc = resolveChatTarget(target)
+        if (!loc || loc.chat._placeholder) return
+        const token = reservePreparation(target)
+        if (!token) return
         try {
-            await sendChat(-1, { signal: abortController.signal })
-        } catch (error) {
-            console.error(error)
-        }
-        if(endGeneration(chatId, { controller: abortController })){
-            clearPendingSend(chatId)
-        }
+            const rec = takeResumable(target.chatId, target.chaId)
+            const last = loc.chat.message.at(-1)
+            if (!rec || rec.ownerCharId !== target.chaId || !rec.userMessageId || last?.role !== 'user' || last.chatId !== rec.userMessageId) return
+            const messageId = last.chatId
+            if (!await claimPendingSend(target.chatId, rec.generationId ?? '', target.chaId, rec.userMessageId, rec.createdAt)) return
+            const tail = resolveChatTarget(target)?.chat.message?.at(-1)
+            if (getPreparingSend(target.chaId) === token && tail?.chatId === messageId && tail.role === 'user') await sendChatMain(false, token)
+        } finally { finishPreparation(token) }
     }
 
-    // One-shot via takeResumable; the timeout escapes the effect before the
-    // send mutates tracked state.
     $effect(() => {
-        const char = DBState.db.characters[$selectedCharID]
-        const chatId = char?.chats?.[char.chatPage]?.id
-        if (!chatId || !$resumableSends.has(chatId)) return
-        if ($generationStates.has(chatGenKey(chatId))) return
-        if (!takeResumable(chatId)) return
-        setTimeout(() => { void resumeInterruptedSend(chatId) }, 0)
+        const target = { chaId: draftChaId, chatId: draftChatId }
+        if (!currentChatReady || !hasResumable($resumableSends, target.chatId, target.chaId) || currentCharGenerating || preparation) return
+        const timer = setTimeout(() => { void resumeInterruptedSend(target) }, 0)
+        return () => clearTimeout(timer)
     })
 
-    function abortChat(){
-        stopGeneration(currentChatGenKey(), { onForceReleased: onGenerationForceReleased })
-    }
-
-    // Stop was pressed but the generation never wound down (#85): its entry
-    // was dropped so sending works again. The stuck send is over for the
-    // user, so its resumable tombstone goes too.
-    function onGenerationForceReleased(chatKey: string){
-        clearPendingSend(chatKey)
-        notifyWarning(language.errors.generationForceReleased)
+    function abortChat() {
+        const owner = $generationStates.get(draftChatId) ?? (preparation?.chatId === draftChatId ? { runId: preparation.runId, generationId: preparation.runId, charId: draftChaId } : null)
+        if (owner) stopConversation(draftChatId, owner)
     }
 
     let { userIconPortrait, currentUsername, userIcon } = $derived.by(() => {
@@ -832,7 +830,7 @@ import { isMobile } from 'src/ts/platform'
             // effect read and then changed makes it run (and measure) again.
             let isMultiline = multiline
             let inlineHeight: number | undefined
-            if(messageInput === ''){
+            if(draft.text === ''){
                 isMultiline = false
             } else if(!isMultiline){
                 inlineHeight = measureHeightAt(ref)
@@ -862,56 +860,74 @@ import { isMobile } from 'src/ts/platform'
     // The translate box is measured after its DOM value updates, which covers
     // both typing in it and a translation written into it.
     $effect(() => {
-        messageInputTranslate
+        draft.translation
         if(inputTranslateEle) untrack(() => updateInputTranslateSize())
     });
 
-    async function updateInputTransateMessage(reverse: boolean) {
-        // The menu toggle is hidden while Translator Language is Disabled (''),
-        // so a stale useAutoTranslateInput must not keep translating.
-        if(!DBState.db.useAutoTranslateInput || DBState.db.translator === ''){
+    let inputTranslation = $state.raw<{ controller: AbortController; reverse: boolean }>()
+    const inputTranslationEnabled = $derived(DBState.db.useAutoTranslateInput && !!DBState.db.translator)
+    const waitingForInputTranslation = $derived(inputTranslationEnabled && !!inputTranslation?.reverse)
+    const inputTranslationBlocked = $derived(draft.needsInputTranslation === true)
+    function cancelInputTranslation() {
+        inputTranslation?.controller.abort()
+        inputTranslation = undefined
+    }
+    function editMainInput(value: string) {
+        if (inputTranslation?.reverse) cancelInputTranslation()
+        draft.setMainInput(value)
+    }
+    $effect(() => {
+        void draft
+        void DBState.db.useAutoTranslateInput
+        void DBState.db.translator
+        void DBState.db.translatorType
+        void DBState.db.translatorInputLanguage
+        return cancelInputTranslation
+    })
+    async function updateInputTranslation(reverse: boolean) {
+        cancelInputTranslation()
+        const origin = draft
+        const revision = () => reverse ? origin.textReplacementRevision : origin.editRevision
+        const editRevision = revision()
+        const text = reverse ? origin.translation : origin.text
+        if (!DBState.db.useAutoTranslateInput || !DBState.db.translator) return
+        const expensive = isExpTranslator()
+        if (!text.trim() || (expensive && !reverse)) {
+            if (reverse) origin.applyInputTranslation('')
+            else origin.setText('', true)
             return
         }
-        if(isExpTranslator()){
-            if(!reverse){
-                messageInputTranslate = ''
-                return
+        const request = { controller: new AbortController(), reverse }
+        inputTranslation = request
+        const { signal } = request.controller
+        const context = { char: currentCharacter, chat: currentChatSlot, signal, throwOnFailure: reverse }
+        // Restoring the saved opposite field can finish during a translation.
+        const valid = () => !signal.aborted && draft === origin && revision() === editRevision && DBState.db.useAutoTranslateInput
+        try {
+            if (expensive) await sleep(1500)
+            if (!valid()) return
+            const translated = await translate(text, reverse, context)
+            if (valid() && translated) {
+                if (reverse) origin.applyInputTranslation(translated)
+                else origin.setText(translated, true)
             }
-            if(messageInputTranslate === '') {
-                messageInput = ''
-                return
-            }
-            const lastMessageInputTranslate = messageInputTranslate
-            await sleep(1500)
-            if(lastMessageInputTranslate === messageInputTranslate){
-                translate(reverse ? messageInputTranslate : messageInput, reverse).then((translatedMessage) => {
-                    if(translatedMessage){
-                        if(reverse)
-                            messageInput = translatedMessage
-                        else
-                            messageInputTranslate = translatedMessage
-                    }
-                })
-            }
-            return
+        } catch (error) {
+            if (valid()) console.error(error)
+        } finally {
+            if (inputTranslation === request) inputTranslation = undefined
+        }
+    }
 
-        }
-        if(reverse && messageInputTranslate === '') {
-            messageInput = ''
-            return
-        }
-        if(!reverse && messageInput === '') {
-            messageInputTranslate = ''
-            return
-        }
-        translate(reverse ? messageInputTranslate : messageInput, reverse).then((translatedMessage) => {
-            if(translatedMessage){
-                if(reverse)
-                    messageInput = translatedMessage
-                else
-                    messageInputTranslate = translatedMessage
+    async function attachFile(origin: ComposerDraft, file: Parameters<typeof postChatFile>[0]) {
+        const done = origin.retain()
+        try {
+            const results = await postChatFile(file)
+            if (!resolveChatTarget(origin)) return
+            for (const result of results || []) {
+                if (result?.type === 'asset') origin.addFile(result.data)
+                if (result?.type === 'text') origin.appendMainInput('{{file::' + result.name + '::' + result.data + '}}')
             }
-        })
+        } finally { done() }
     }
 
     async function screenShot(){
@@ -973,7 +989,63 @@ import { isMobile } from 'src/ts/platform'
     
 </script>
 
+{#snippet inputTranslationStatus(id: string)}
+    {#if inputTranslationBlocked}
+        <div class="flex flex-wrap items-baseline gap-x-2 text-xs text-textcolor2">
+            <span {id} role="status">{waitingForInputTranslation ? language.translating : language.inputTranslationIncomplete}</span>
+            {#if !waitingForInputTranslation && inputTranslationEnabled}
+                <button type="button" class="underline" onclick={() => updateInputTranslation(true)}>{language.retryInputTranslation}</button>
+            {/if}
+        </div>
+    {/if}
+{/snippet}
 
+
+{#snippet conflictBanner()}
+    {#if syncConflict && currentChatReady}
+        {@const conflictDesc = syncConflict.kind === 'unresolved-ref'
+            ? labels.conflictUnresolvedRef
+            : syncConflict.kind === 'conflicting-append'
+                ? labels.conflictAppend
+                : labels.conflictRetryExhausted}
+        <div role="alert" class="mb-2 flex flex-col gap-2 rounded-md border border-draculared/60 bg-darkbg p-3 text-sm text-textcolor">
+            <div class="flex items-start gap-2">
+                <AlertTriangle size={18} class="mt-0.5 shrink-0 text-draculared" aria-hidden="true" />
+                <div class="min-w-0 flex-1">
+                    <div class="font-semibold">{labels.conflictTitle.replace('{chat}', currentChatSlot?.name || language.Chat)}</div>
+                    <p class="mt-0.5 text-xs text-textcolor2">{conflictDesc}</p>
+                </div>
+            </div>
+            <div class="flex flex-wrap gap-2">
+                {#if syncConflict.kind !== 'retry-exhausted'}
+                    <button type="button" disabled={conflictActionBusy} class="min-h-11 rounded-md bg-primary px-3 text-xs font-medium text-white hover:bg-primary/90 disabled:opacity-50"
+                            onclick={() => void runConflictAction(repairChatSyncConflictInPlace)}>{labels.conflictAutoRepair}</button>
+                {:else}
+                    <button type="button" disabled={conflictActionBusy} class="min-h-11 rounded-md bg-primary px-3 text-xs font-medium text-white hover:bg-primary/90 disabled:opacity-50"
+                            onclick={() => void runConflictAction(retryChatSyncConflict)}>{labels.conflictRetry}</button>
+                {/if}
+                <button type="button" disabled={conflictActionBusy} class="min-h-11 rounded-md border border-darkborderc px-3 text-xs font-medium text-textcolor hover:bg-selected disabled:opacity-50"
+                        onclick={() => void runConflictAction(saveConflictCopyAndResync)}>{labels.conflictSaveCopy}</button>
+                <button type="button" disabled={conflictActionBusy} class="min-h-11 rounded-md border border-darkborderc px-3 text-xs font-medium text-textcolor hover:bg-selected disabled:opacity-50"
+                        onclick={() => void runConflictAction(exportConflictedChatBackup)}>{labels.conflictExportJson}</button>
+            </div>
+        </div>
+    {/if}
+{/snippet}
+
+{#snippet siblingBanner(id: string)}
+    {#if sibling}
+        {@const { chatId, owner } = sibling}
+        {@const target = { chaId: draftChaId, chatId }}
+        {@const stopFailed = !!(owner as GenState).stopFailedAt}
+        {@const stopping = !!(owner as GenState).stopRequestedAt && !stopFailed}
+        <div id={id} class="mb-2 flex flex-wrap items-center gap-x-3 rounded-md border border-darkborderc bg-darkbg px-3 text-sm text-textcolor">
+            <span class="min-w-0 flex-1">{labels.otherChatRunning.replace('{chat}', resolveChatTarget(target)?.chat.name || language.Chat)}</span>
+            <button type="button" class="min-h-11 text-primary" onclick={() => showConversation(target)}>{labels.openChat}</button>
+            <button type="button" class="min-h-11" disabled={stopping} onclick={() => { stopConversation(chatId, owner) }}>{stopFailed ? labels.retryStop : stopping ? labels.stopping : labels.stop}</button>
+        </div>
+    {/if}
+{/snippet}
 
 <div class="w-full h-full relative" style={customStyle}>
     
@@ -985,6 +1057,8 @@ import { isMobile } from 'src/ts/platform'
         >
             {#if DBState.db.nodeOnlyScrollButtonType === 'four'}
                 <button
+                    type="button"
+                    aria-label={language.a11yScrollTop}
                     class="w-9 h-9 text-textcolor2 hover:text-textcolor hover:bg-darkbg/50 flex items-center justify-center transition-colors"
                     onclick={() => { bumpScrollNav(); scrollToLoadedTop() }}
                 >
@@ -993,6 +1067,8 @@ import { isMobile } from 'src/ts/platform'
                 <div class="border-t border-darkborderc border-opacity-30"></div>
             {/if}
             <button
+                type="button"
+                aria-label={language.a11yPrevMessage}
                 class="w-9 h-9 text-textcolor2 hover:text-textcolor hover:bg-darkbg/50 flex items-center justify-center transition-colors"
                 onclick={() => { bumpScrollNav(); navigateMessage('prev') }}
             >
@@ -1000,6 +1076,8 @@ import { isMobile } from 'src/ts/platform'
             </button>
             <div class="border-t border-darkborderc border-opacity-30"></div>
             <button
+                type="button"
+                aria-label={language.a11yNextMessage}
                 class="w-9 h-9 text-textcolor2 hover:text-textcolor hover:bg-darkbg/50 flex items-center justify-center transition-colors"
                 onclick={() => { bumpScrollNav(); navigateMessage('next') }}
             >
@@ -1008,6 +1086,8 @@ import { isMobile } from 'src/ts/platform'
             {#if DBState.db.nodeOnlyScrollButtonType === 'four'}
                 <div class="border-t border-darkborderc border-opacity-30"></div>
                 <button
+                    type="button"
+                    aria-label={language.a11yScrollBottom}
                     class="w-9 h-9 text-textcolor2 hover:text-textcolor hover:bg-darkbg/50 flex items-center justify-center transition-colors"
                     onclick={() => { bumpScrollNav(); scrollToLoadedBottom() }}
                 >
@@ -1040,7 +1120,7 @@ import { isMobile } from 'src/ts/platform'
         {/if}
 
         {#if DBState.db.newMessageButtonStyle === 'floating-circle'}
-            <button class="absolute bottom-36 right-4 bg-primary text-white w-12 h-12 rounded-full shadow-lg z-50 flex items-center justify-center hover:bg-primary/90 transition-colors" onclick={scrollToBottom} title="4. 원형 (우하단)">
+            <button type="button" class="absolute bottom-36 right-4 bg-primary text-white w-12 h-12 rounded-full shadow-lg z-50 flex items-center justify-center hover:bg-primary/90 transition-colors" onclick={scrollToBottom} title={language.newMessage} aria-label={language.newMessage}>
                 <ArrowDown size={20} />
             </button>
         {/if}
@@ -1077,12 +1157,57 @@ import { isMobile } from 'src/ts/platform'
             <span>{language.selectChatToView}</span>
         </div>
     {:else}
+        <h1 bind:this={heading} class="sr-only" tabindex="-1" data-conversation-heading={draftChatId}>{currentCharacter.name} · {currentChatSlot?.name}</h1>
+        {#snippet attachmentPreview(id: string, remove?: () => void)}
+            <div class="relative">
+                {#await getInlayAsset(id) then asset}
+                    {#if asset?.type === 'image'}
+                        <img src={asset.data} alt="Inlay" class="max-w-48 max-h-48 border border-darkborderc">
+                    {:else if asset?.type === 'video'}
+                        <video controls class="max-w-48 max-h-48 border border-darkborderc">
+                            <source src={asset.data} type="video/mp4" />
+                            <track kind="captions" />
+                        </video>
+                    {:else if asset?.type === 'audio'}
+                        <audio controls class="max-w-48 max-h-24 border border-darkborderc">
+                            <source src={asset.data} type="audio/mpeg" />
+                        </audio>
+                    {:else}
+                        <div class="max-w-48 break-all">{asset?.name || id}</div>
+                    {/if}
+                {:catch}
+                    <div class="max-w-48 break-all">{id}</div>
+                {/await}
+                {#if remove}
+                    <button type="button" aria-label={language.a11yRemoveAttachment} class="absolute -right-1 -top-1 p-1 bg-darkbg text-textcolor rounded-md transition-colors hover:text-draculared focus:text-draculared" onclick={remove}>
+                        <XIcon size={18} />
+                    </button>
+                {/if}
+            </div>
+        {/snippet}
         {#snippet composerCluster()}
             <div
                     class="{DBState.db.fixedChatTextarea ? 'sticky pt-2 pb-2 right-0 bottom-0 bg-bgcolor' : 'mt-2 mb-2'} w-full"
                     style="{DBState.db.fixedChatTextarea ? 'z-index:29;' : ''}"
             >
               <div class="mx-auto w-full {composerWidthClass} px-2">
+                {#if !composerFullscreen}{@render conflictBanner()}{@render siblingBanner("sibling-generation")}{/if}
+                {#if !composerFullscreen}
+                    {#each draft.recovered as recovered (recovered.messageId)}
+                        <details class="mb-2 rounded border border-borderc p-2 text-sm">
+                            <summary class="cursor-pointer">{language.requestStatus.unsentDraft}</summary>
+                            {#if recovered.m}<p class="mt-2 whitespace-pre-wrap break-words select-text">{recovered.m}</p>{/if}
+                            {#if recovered.t}<p class="mt-2 whitespace-pre-wrap break-words select-text">{recovered.t}</p>{/if}
+                            {#each recovered.files ?? [] as id (id)}{@render attachmentPreview(id)}{/each}
+                            <div class="mt-2 flex gap-3">
+                                <button type="button" class="underline disabled:opacity-50" disabled={draft.restoring} onclick={async () => {
+                                    if (!await draft.restoreRecovered(recovered.messageId)) notifyError(language.errors.persistFailureTitle)
+                                }}>{language.restore}</button>
+                                <button type="button" class="underline disabled:opacity-50" disabled={draft.restoring} onclick={() => draft.dismissRecovered(recovered.messageId)}>{language.remove}</button>
+                            </div>
+                        </details>
+                    {/each}
+                {/if}
                 <!-- "plugin-compat-items-stretch" is a compat hook (not a Tailwind class):
                      plugins that locate the composer via div[class*="items-stretch"] (e.g. gemini-cache-keeper)
                      relied on the pre-redesign container class. Keep it so they can still find/anchor their UI,
@@ -1093,7 +1218,8 @@ import { isMobile } from 'src/ts/platform'
                         <ShDropdownMenuTrigger>
                             {#snippet child({ props })}
                                 <button {...props}
-                                        aria-label="menu"
+                                        type="button"
+                                        aria-label={language.menu}
                                         class="shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors">
                                     <MenuIcon size={20} />
                                 </button>
@@ -1106,8 +1232,7 @@ import { isMobile } from 'src/ts/platform'
                                 </ShDropdownMenuItem>
                             {/if}
                             <ShDropdownMenuItem
-                                disabled={(DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message.length < 2) || (DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message[DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message.length - 1].role !== 'char')}
-                                onSelect={() => sendContinue()}>
+                                disabled={currentCharGenerating || !!preparation || currentChat.length < 2 || currentChat.at(-1)?.role !== 'char'} aria-describedby={sibling ? "sibling-generation" : undefined} onSelect={() => sendContinue()}>
                                 <StepForwardIcon /><span>{language.continueResponse}</span>
                             </ShDropdownMenuItem>
                             {#if DBState.db.showMenuChatList}
@@ -1134,17 +1259,7 @@ import { isMobile } from 'src/ts/platform'
                                 <CameraIcon /><span>{language.screenshot}</span>
                             </ShDropdownMenuItem>
                             <ShDropdownMenuItem onSelect={async () => {
-                                const results = await postChatFile(messageInput)
-                                if(!results) return
-                                for(const res of results){
-                                    if(res?.type === 'asset'){
-                                        fileInput.push(res.data)
-                                    }
-                                    if(res?.type === 'text'){
-                                        messageInput += `{{file::${res.name}::${res.data}}}`
-                                    }
-                                }
-                                updateInputSizeAll()
+                                await attachFile(draft, draft.text)
                             }}>
                                 <ImagePlusIcon /><span>{language.postFile}</span>
                             </ShDropdownMenuItem>
@@ -1158,7 +1273,7 @@ import { isMobile } from 'src/ts/platform'
                                 <PackageIcon /><span>{language.modules}</span>
                             </ShDropdownMenuItem>
                             {#if DBState.db.sideMenuRerollButton}
-                                <ShDropdownMenuItem onSelect={() => { reroll() }}>
+                                <ShDropdownMenuItem disabled={currentCharGenerating || !!preparation} aria-describedby={sibling ? "sibling-generation" : undefined} onSelect={() => { reroll() }}>
                                     <RefreshCcwIcon /><span>{language.reroll}</span>
                                 </ShDropdownMenuItem>
                             {/if}
@@ -1171,6 +1286,7 @@ import { isMobile } from 'src/ts/platform'
                     <button type="button"
                          aria-label={language.add}
                          onclick={(e) => {
+                        if (mutationBlocked({ chaId: draftChaId, chatId: draftChatId })) return
                         DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message.push({
                             role: 'char',
                             data: ''
@@ -1185,7 +1301,7 @@ import { isMobile } from 'src/ts/platform'
 
                 {#if DBState.db.useChatSticker}
                     <button type="button"
-                         aria-label="Stickers"
+                         aria-label={language.a11yStickers}
                          onclick={()=>{toggleStickers = !toggleStickers}}
                          class={"shrink-0 flex justify-center items-center w-9 h-9 rounded-full bg-transparent border-0 p-0 hover:bg-primary/20 transition-colors cursor-pointer "+(toggleStickers ? 'text-green-500':'text-textcolor')}>
                         <Laugh size={20}/>
@@ -1199,7 +1315,7 @@ import { isMobile } from 'src/ts/platform'
                           class:overflow-y-auto={inputOverflow}
                           class:overflow-y-hidden={!inputOverflow}
                           placeholder={willResend ? language.resendLastMessage : language.enterMessageToPersona(activePersonaName)}
-                          bind:value={messageInput}
+                          bind:value={() => draft.text, editMainInput}
                           bind:this={inputEle}
                           onkeydown={(e) => {
                         if(e.key.toLocaleLowerCase() === "enter" && !e.isComposing){
@@ -1228,36 +1344,22 @@ import { isMobile } from 'src/ts/platform'
                                 }
                                 const file = item.getAsFile()
                                 if(file){
-                                    const reader = new FileReader()
-                                    reader.onload = async (e) => {
-                                        const buf = e.target?.result as ArrayBuffer
-                                        const uint8 = new Uint8Array(buf)
-                                        const results = await postChatFile({
-                                            name: file.name,
-                                            data: uint8
-                                        })
-                                        if(!results) return
-                                        for(const res of results){
-                                            if(res?.type === 'asset'){
-                                                fileInput.push(res.data)
-                                            }
-                                            if(res?.type === 'text'){
-                                                messageInput += `{{file::${res.name}::${res.data}}}`
-                                            }
-                                        }
-                                        updateInputSizeAll()
-                                    }
-                                    reader.readAsArrayBuffer(file)
+                                    const origin = draft
+                                    const done = origin.retain()
+                                    void file.arrayBuffer().then(data => postInlayAsset({ name: file.name, data: new Uint8Array(data) }, origin))
+                                        .then(id => { if (id && resolveChatTarget(origin)) origin.addFile(id) })
+                                        .catch(alertError).finally(done)
                                 }
                             }
                         }
                     }}
-                          oninput={()=>{updateInputTransateMessage(false)}}
+                          oninput={() => queueMicrotask(() => updateInputTranslation(false))}
                           onblur={persistDraftNow}
                           style:height={inputHeight}
                 ></textarea>
 
                 <button
+                        type="button"
                         onclick={() => composerFullscreen = true}
                         aria-label={language.chatInputExpandTitle}
                         class="composer-expand-btn order-1 shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors"
@@ -1266,15 +1368,26 @@ import { isMobile } from 'src/ts/platform'
                     <Maximize2 size={18} />
                 </button>
 
-                {#if currentChatGenerating || doingChatInputTranslate}
+                {#if currentChatGenerating || preparation?.chatId === draftChatId}
+                    {@const currentStopFailed = !!currentChatOwner?.stopFailedAt}
+                    {@const currentStopping = !!currentChatOwner?.stopRequestedAt && !currentStopFailed}
                     <button
-                            aria-labelledby="cancel"
-                            class="order-2 shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors" onclick={abortChat}
+                            type="button"
+                            disabled={currentStopping}
+                            aria-label={currentStopFailed ? labels.retryStop : currentStopping ? labels.stopping : labels.stop}
+                            title={currentStopFailed ? labels.retryStop : currentStopping ? labels.stopping : labels.stop}
+                            class="order-2 shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors"
+                            class:opacity-50={currentStopping}
+                            onclick={abortChat}
                     >
-                        <div class="loadmove chat-process-stage-{$chatProcessStage}"></div>
+                        <div class="loadmove chat-process-stage-{currentChatStage}"></div>
                     </button>
                 {:else}
                     <button
+                            type="button"
+                            disabled={!!sibling || inputTranslationBlocked}
+                            class:opacity-50={!!sibling || inputTranslationBlocked}
+                            aria-describedby={inputTranslationBlocked ? "input-translation-status" : sibling ? "sibling-generation" : undefined}
                             onclick={send}
                             aria-label={willResend ? language.reroll : language.send}
                             class="order-2 shrink-0 flex justify-center items-center w-9 h-9 rounded-full bg-primary text-white hover:bg-primary/80 transition-colors button-icon-send"
@@ -1295,7 +1408,7 @@ import { isMobile } from 'src/ts/platform'
                         <LanguagesIcon />
                     </label>
                     <textarea id = 'messageInputTranslate' class="text-textcolor rounded-md p-2 min-w-0 bg-transparent input-text text-xl grow ml-4 mr-2 border-darkbutton resize-none focus:bg-selected overflow-y-hidden overflow-x-hidden max-w-full"
-                              bind:value={messageInputTranslate}
+                              bind:value={() => draft.translation, v => draft.setTranslationInput(v)}
                               bind:this={inputTranslateEle}
                               onkeydown={(e) => {
                             if(e.key.toLocaleLowerCase() === "enter" && !e.isComposing){
@@ -1309,42 +1422,23 @@ import { isMobile } from 'src/ts/platform'
                                 e.preventDefault()
                             }
                         }}
-                              oninput={()=>{updateInputTransateMessage(true)}}
-                              placeholder={language.enterMessageForTranslateToEnglish}
+                              oninput={() => queueMicrotask(() => updateInputTranslation(true))}
+                              placeholder={language.enterMessageToTranslate}
                               style:height={inputTranslateHeight}
                     ></textarea>
                 </div>
             {/if}
+            {#if inputTranslationBlocked}
+                <div class="mx-4">{@render inputTranslationStatus("input-translation-status")}</div>
+            {/if}
 
-            {#if fileInput.length > 0}
+            {#if draft.files.length > 0}
                 <div class="flex items-center ml-4 flex-wrap p-2 m-2 border-darkborderc border rounded-md">
-                    {#each fileInput as file, i}
-                        {#await getInlayAsset(file) then inlayAsset}
-                            <div class="relative">
-                                {#if inlayAsset.type === 'image'}
-                                    <img src={inlayAsset.data} alt="Inlay" class="max-w-48 max-h-48 border border-darkborderc">
-                                {:else if inlayAsset.type === 'video'}
-                                    <video controls class="max-w-48 max-h-48 border border-darkborderc">
-                                        <source src={inlayAsset.data} type="video/mp4" />
-                                        <track kind="captions" />
-                                        Your browser does not support the video tag.
-                                    </video>
-                                {:else if inlayAsset.type === 'audio'}
-                                    <audio controls class="max-w-48 max-h-24 border border-darkborderc">
-                                        <source src={inlayAsset.data} type="audio/mpeg" />
-                                        Your browser does not support the audio tag.
-                                    </audio>
-                                {:else}
-                                    <div class="max-w-24 max-h-24">{file}</div>
-                                {/if}
-                                <button class="absolute -right-1 -top-1 p-1 bg-darkbg text-textcolor rounded-md transition-colors hover:text-draculared focus:text-draculared" onclick={() => {
-                                    fileInput.splice(i, 1)
-                                    updateInputSizeAll()
-                                }}>
-                                    <XIcon size={18} />
-                                </button>
-                            </div>
-                        {/await}
+                    {#each draft.files as attachment, i (attachment.id)}
+                        {@render attachmentPreview(attachment.id, () => {
+                            draft.removeFileAt(i)
+                            updateInputSizeAll()
+                        })}
                     {/each}
                 </div>
 
@@ -1361,18 +1455,17 @@ import { isMobile } from 'src/ts/platform'
                             else if(fileExtension === 'mp3' || fileExtension === 'wav')
                                 fileType = 'audio'
                         }
-                        messageInput += `<span class='notranslate' translate='no'>{{${fileType}::${additionalAsset[0]}}}</span> *${additionalAsset[0]} added*`
+                        draft.appendMainInput(`<span class='notranslate' translate='no'>{{${fileType}::${additionalAsset[0]}}}</span> *${additionalAsset[0]} added*`)
                         updateInputSizeAll()
                     }}/>
                 </div>
             {/if}
 
             {#if DBState.db.useAutoSuggestions}
-                <Suggestion messageInput={(msg)=>messageInput=(
-                    (DBState.db.subModel === "textgen_webui" || DBState.db.subModel === "mancer" || DBState.db.subModel.startsWith('local_')) && DBState.db.autoSuggestClean
-                    ? msg.replace(/ +\(.+?\) *$| - [^"'*]*?$/, '')
-                    : msg
-                )} {send}/>
+                <Suggestion
+                    send={(msg) => sendMain(false, msg)}
+                    insert={(msg) => draft.appendMainInput(msg, '\n\n')}
+                />
             {/if}
         {/snippet}
 
@@ -1440,14 +1533,15 @@ import { isMobile } from 'src/ts/platform'
                 </button>
             {/if}
             
+            {#key JSON.stringify([draftChaId, draftChatId])}
             <Chats
                 bind:this={chatsInstance}
                 messages={currentChat}
                 loadPages={loadPages}
                 onReroll={reroll}
-                onNextSwipe={nextSwipe}
+                onNextSwipe={() => moveSwipe(1)}
                 onDeleteSwipe={deleteSwipe}
-                unReroll={unReroll}
+                unReroll={() => moveSwipe(-1)}
                 currentCharacter={currentCharacter}
                 currentUsername={currentUsername}
                 userIcon={userIcon}
@@ -1455,7 +1549,9 @@ import { isMobile } from 'src/ts/platform'
                 bind:hasNewUnreadMessage={showNewMessageButton}
             />
 
+            {/key}
             {#if currentChat.length <= loadPages}
+                {#key JSON.stringify([draftChaId, draftChatId, currentChatFmIndex])}
                 <Chat
                     character={createSimpleCharacter(DBState.db.characters[$selectedCharID])}
                     name={DBState.db.characters[$selectedCharID].name}
@@ -1463,6 +1559,7 @@ import { isMobile } from 'src/ts/platform'
                         DBState.db.characters[$selectedCharID].alternateGreetings[currentChatFmIndex]}
                     role='char'
                     img={getCharImage(DBState.db.characters[$selectedCharID].image, 'css')}
+                    room={{ chaId: draftChaId, chatId: draftChatId }}
                     idx={-1}
                     totalLength={currentChat.length}
                     altGreeting={DBState.db.characters[$selectedCharID].alternateGreetings.length > 0}
@@ -1490,6 +1587,7 @@ import { isMobile } from 'src/ts/platform'
                     totalPages={DBState.db.characters[$selectedCharID].alternateGreetings.length + 1}
 
                 />
+                {/key}
                 {#if (aiLawApplies() && DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message.length === 0)}
                     <div class="ml-auto mr-auto mt-4 text-textcolor2 italic max-w-2/3 wrap-break-word text-center">
                         {language.aiGenerationWarning}
@@ -1524,28 +1622,67 @@ import { isMobile } from 'src/ts/platform'
 {/if}
 
 {#if composerFullscreen}
-    <div class="fixed inset-0 z-50 bg-bgcolor flex flex-col p-4">
+    <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={language.chatInputExpandTitle}
+        tabindex="-1"
+        onkeydown={(e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                void exitFullscreen()
+            }
+        }}
+        class="fixed inset-0 z-50 bg-bgcolor flex flex-col p-4"
+    >
         <div class="mx-auto w-full max-w-3xl flex flex-col flex-1 min-h-0">
             <div class="flex items-center justify-between mb-2">
                 <span class="text-textcolor text-sm">{language.chatInputExpandTitle}</span>
-                <button onclick={exitFullscreen} aria-label="minimize"
+                <button type="button" onclick={exitFullscreen} aria-label={language.a11yMinimizeComposer}
                         class="shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors">
                     <Minimize2 size={18} />
                 </button>
             </div>
             <textarea
-                    bind:value={messageInput}
+                    bind:value={() => draft.text, editMainInput}
                     bind:this={fullscreenEle}
                     onblur={persistDraftNow}
                     placeholder={language.enterMessageToPersona(activePersonaName)}
                     class="flex-1 min-h-0 w-full resize-none rounded-md border border-darkborderc bg-transparent p-3 text-textcolor text-base outline-hidden overflow-y-auto focus:border-textcolor transition-colors"
             ></textarea>
+            {@render conflictBanner()}
+            {@render siblingBanner("fullscreen-sibling-generation")}
+            {@render inputTranslationStatus("fullscreen-input-translation-status")}
             <div class="flex justify-end mt-3">
-                <button onclick={sendFullscreen} aria-label="send"
-                        class="flex items-center gap-1 px-4 h-10 rounded-full bg-primary text-white hover:bg-primary/80 transition-colors">
-                    <Send size={18} />
-                    <span>{language.send}</span>
-                </button>
+                {#if currentChatGenerating || preparation?.chatId === draftChatId}
+                    {@const fsStopFailed = !!currentChatOwner?.stopFailedAt}
+                    {@const fsStopping = !!currentChatOwner?.stopRequestedAt && !fsStopFailed}
+                    <button
+                        type="button"
+                        disabled={fsStopping}
+                        class:opacity-50={fsStopping}
+                        onclick={abortChat}
+                        aria-label={fsStopFailed ? labels.retryStop : fsStopping ? labels.stopping : labels.stop}
+                        class="flex items-center gap-2 px-4 h-10 rounded-full border border-darkborderc bg-darkbg text-textcolor hover:bg-selected transition-colors"
+                    >
+                        <div class="loadmove chat-process-stage-{currentChatStage}"></div>
+                        <span>{fsStopFailed ? labels.retryStop : fsStopping ? labels.stopping : labels.stop}</span>
+                    </button>
+                {:else}
+                    <button type="button" disabled={!!sibling || inputTranslationBlocked}
+                            class:opacity-50={!!sibling || inputTranslationBlocked}
+                            aria-describedby={inputTranslationBlocked ? "fullscreen-input-translation-status" : sibling ? "fullscreen-sibling-generation" : undefined}
+                            onclick={sendFullscreen} aria-label={willResend ? language.reroll : language.send}
+                            class="flex items-center gap-1 px-4 h-10 rounded-full bg-primary text-white hover:bg-primary/80 transition-colors">
+                        {#if willResend}
+                            <RefreshCcwIcon size={18} />
+                        {:else}
+                            <Send size={18} />
+                        {/if}
+                        <span>{language.send}</span>
+                    </button>
+                {/if}
             </div>
         </div>
     </div>

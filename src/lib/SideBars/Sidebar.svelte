@@ -1,6 +1,5 @@
 <script lang="ts">
     import {
-    CharEmotion,
     DynamicGUI,
     botMakerMode,
     selectedCharID,
@@ -49,6 +48,9 @@
     import CharConfig from "./CharConfig.svelte";
     import { language } from "../../lang";
     import isEqual from "lodash/isEqual";
+    import ConversationActivityButton from "../UI/GUI/ConversationActivityButton.svelte";
+    import { activityByCharacter } from "src/ts/status/replyActivity";
+    import { showConversation } from "../UI/GUI/conversationActivity";
     import SidebarAvatar from "./SidebarAvatar.svelte";
     import BaseRoundedButton from "../UI/BaseRoundedButton.svelte";
     import { getCharacterIndexObject, makeAgoText } from "src/ts/util";
@@ -76,10 +78,30 @@
     sideBarMode = 0;
     editMode = false;
     settingsOpen.set(false);
-    CharEmotion.set({});
   }
 
-  type sortTypeNormal = { type:'normal',img: string, index: number, name:string }
+  function counts(ids: string[]) {
+    const running = new Set<string>(), unread = new Set<string>()
+    for (const id of ids) {
+      const activity = $activityByCharacter.get(id)
+      activity?.running.forEach(c => running.add(c.chatId))
+      activity?.unread.forEach(c => unread.add(c.chatId))
+    }
+    return { running: running.size, unread: unread.size }
+  }
+
+  async function openCharacter(chaId: string) {
+    const newest = $activityByCharacter.get(chaId)?.unread.reduce((a, b) => !a || b.completedAt > a.completedAt ? b : a, undefined)
+    if (newest) {
+      const res = await showConversation(newest)
+      if (res === 'shown' || res === 'loadFailed') reseter()
+      return res
+    }
+    const index = DBState.db.characters.findIndex(c => c.chaId === chaId)
+    if (index >= 0) return changeChar(index, {reseter})
+  }
+
+  type sortTypeNormal = { type:'normal', chaId: string, img: string, index: number, name:string }
   // Deactivated character: rendered in place (dimmed); not in DBState.db.characters.
   type sortTypeArchived = { type:'archived',img: string, chaId: string, name:string }
   type sortTypeEntry = sortTypeNormal|sortTypeArchived
@@ -90,7 +112,7 @@
   // sort is cheap; the $derived is only read while on the home screen.
   let recentChars = $derived(
     DBState.db.characters
-      .map((c, index) => ({ index, name: c.name, image: c.image, lastInteraction: c.lastInteraction ?? 0, trashTime: c.trashTime }))
+      .map((c, index) => ({ index, chaId: c.chaId, name: c.name, image: c.image, lastInteraction: c.lastInteraction ?? 0, trashTime: c.trashTime }))
       .filter((c) => c.lastInteraction > 0 && !c.trashTime)
       .sort((a, b) => b.lastInteraction - a.lastInteraction)
   );
@@ -139,9 +161,10 @@
         const index = idObject[id] ?? -1
         if(index !== -1){
           const cha = DBState.db.characters[index]
+          if (cha.trashTime) continue
           newCharImages.push({
             img:cha.image ?? "",
-            index:index,
+            index:index, chaId: cha.chaId,
             type: "normal",
             name: cha.name
           });
@@ -163,9 +186,10 @@
           const index = idObject[id] ?? -1
           if(index !== -1){
             const cha = DBState.db.characters[index]
+            if (cha.trashTime) continue
             folderCharImages.push({
               img:cha.image ?? "",
-              index:index,
+              index:index, chaId: cha.chaId,
               type: "normal",
               name: cha.name
             });
@@ -692,6 +716,9 @@
   <ShellIcon />
   <span class="text-xs">{language.playground.playground}</span>
 </button>
+<div class="mt-auto mb-3">
+  <ConversationActivityButton />
+</div>
 </div>
 {:else}
 <div
@@ -705,6 +732,9 @@
 >
   {#if !DBState.db.hamburgerButtonBottom}
   <button
+    type="button"
+    aria-label={language.menu}
+    aria-expanded={menuMode === 1}
     class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer text-white mt-2 items-center justify-center rounded-md bg-textcolor2 transition-colors hover:bg-primary"
     class:max-xs:hidden={$leftBarCollapsed}
     onclick={() => {
@@ -713,8 +743,9 @@
   </button>
   {#if !DBState.db.hideLeftBarCollapseButton}
   <button
+    type="button"
     class="hidden max-xs:flex h-8 min-h-8 w-14 min-w-14 cursor-pointer mt-2 items-center justify-center rounded-md border border-borderc text-textcolor transition-colors hover:border-primary hover:text-primary"
-    aria-label="Collapse sidebar"
+    aria-label={language.a11yCollapseSidebar}
     onclick={() => leftBarCollapsed.set(true)}
   >
     <ChevronsLeft size={20} />
@@ -724,6 +755,7 @@
     {#if menuMode === 1}
       <div class="absolute w-20 min-w-20 flex border-b-selected border-b bg-bgcolor flex-col items-center pt-2 rounded-b-md z-20 pb-2 max-h-[calc(100dvh-4rem)] overflow-x-hidden overflow-y-auto hamburger-menu">
         <BarIcon
+        label={language.settings}
         onClick={() => {
           if ($settingsOpen) {
             reseter();
@@ -736,6 +768,7 @@
       >
       <div class="mt-2"></div>
       <BarIcon
+        label={language.home}
         onClick={() => {
           reseter();
           deselectCharacter()
@@ -744,6 +777,7 @@
         }}><HomeIcon /></BarIcon>
       <div class="mt-2"></div>
       <BarIcon
+        label={language.playground.playground}
         onClick={() => {
           reseter()
           if($selectedCharID === -1 && $PlaygroundStore !== 0){
@@ -759,6 +793,7 @@
         {#each additionalHamburgerMenu as menu}
           <div class="mt-2"></div>
           <BarIcon
+            label={menu.name}
             onClick={() => {
               reseter();
               menu.callback();
@@ -772,6 +807,7 @@
     {/if}
   </div>
   {/if}
+  <ConversationActivityButton />
   <!-- Character manager entry: the only management route from the rail. -->
   <button
     class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer mt-2 items-center justify-center rounded-md border border-borderc text-textcolor transition-colors hover:border-primary hover:text-primary"
@@ -821,34 +857,23 @@
         <SidebarIndicator
           isActive={char.type === 'normal' && $selectedCharID === char.index && sideBarMode !== 1}
         />
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <div
-            role="button" tabindex="0"
-            onclick={() => {
-              if(suppressNextClick) return
-              if(char.type === "normal"){
-                changeChar(char.index, {reseter});
-              } else if(char.type === "archived"){
-                void promptActivateCharacter(char.chaId, {reseter});
-              }
-            }}
-            onkeydown={(e) => {
-              if (e.key === "Enter") {
-                if(char.type === "normal"){
-                  changeChar(char.index, {reseter});
-                } else if(char.type === "archived"){
-                  void promptActivateCharacter(char.chaId, {reseter});
-                }
-              }
-            }}
-          >
+        <button type="button" oncontextmenu={e => {
+            if (char.type === 'folder') { e.preventDefault(); folderSettingsTarget.set(char.id) }
+          }} title={char.name} aria-expanded={char.type === 'folder' ? openFolders.includes(char.id) : undefined}
+          onclick={() => {
+            if (suppressNextClick) return
+            if (char.type === 'normal') void openCharacter(char.chaId)
+            else if (char.type === 'archived') void promptActivateCharacter(char.chaId, {reseter})
+            else openFolders = openFolders.includes(char.id) ? openFolders.filter(id => id !== char.id) : [...openFolders, char.id]
+          }}>
+          <span class="sr-only">{char.name}</span>
           {#if char.type === 'normal'}
             <SidebarAvatar 
               src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} 
               size="56" 
               rounded={IconRounded} 
               name={char.name}
-              chaId={DBState.db.characters[char.index]?.chaId}
+              chaId={char.chaId} {...counts([char.chaId])}
             />
           {:else if char.type === 'archived'}
             <div class="relative">
@@ -866,25 +891,7 @@
           {:else if char.type === "folder"}
             {#key char.color}
             {#key char.name}
-              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.display === 'image' && char.img ? getCharImage(char.img, "plain") : ""}
-              oncontextmenu={(e) => {
-                e.preventDefault()
-                // Folder settings dialog (name / color / image), shared with the character manager.
-                if(char.type === 'folder') folderSettingsTarget.set(char.id)
-              }}
-              onClick={() => {
-                if(suppressNextClick) return
-                if(char.type !== 'folder'){
-                  return
-                }
-                if(openFolders.includes(char.id)){
-                  openFolders.splice(openFolders.indexOf(char.id), 1)
-                }
-                else{
-                  openFolders.push(char.id)
-                }
-                openFolders = openFolders
-              }}>
+              <SidebarAvatar {...counts(openFolders.includes(char.id) ? [] : char.folder.filter(c => c.type === "normal").map(c => c.chaId))} src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.display === 'image' && char.img ? getCharImage(char.img, "plain") : ""}>
                 {@const CustomIcon = folderIconComponent(char.icon)}
                 {#if char.display === 'name'}
                   <div class="h-full w-full flex justify-center items-center">
@@ -901,7 +908,7 @@
             {/key}
             {/key}
           {/if}
-        </div>
+        </button>
       </div>
       {#if char.type === 'folder' && openFolders.includes(char.id)}
         {#key char.color}
@@ -954,27 +961,12 @@
               <SidebarIndicator
                 isActive={char2.type === 'normal' && $selectedCharID === char2.index && sideBarMode !== 1}
               />
-              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-              <div
-                  role="button" tabindex="0"
-                  onclick={() => {
-                    if(suppressNextClick) return
-                    if(char2.type === "normal"){
-                      changeChar(char2.index, {reseter});
-                    } else if(char2.type === "archived"){
-                      void promptActivateCharacter(char2.chaId, {reseter});
-                    }
-                  }}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter") {
-                      if(char2.type === "normal"){
-                        changeChar(char2.index, {reseter});
-                      } else if(char2.type === "archived"){
-                        void promptActivateCharacter(char2.chaId, {reseter});
-                      }
-                    }
-                  }}
-                >
+              <button type="button" title={char2.name} onclick={() => {
+                if (suppressNextClick) return
+                if (char2.type === 'normal') void openCharacter(char2.chaId)
+                else void promptActivateCharacter(char2.chaId, {reseter})
+              }}>
+                <span class="sr-only">{char2.name}</span>
                 {#if char2.type === 'archived'}
                   <div class="relative">
                     <SidebarAvatar 
@@ -994,10 +986,10 @@
                     size="56" 
                     rounded={IconRounded} 
                     name={char2.name}
-                    chaId={DBState.db.characters[char2.index]?.chaId}
+                    chaId={char2.chaId} {...counts([char2.chaId])}
                   />
                 {/if}
-              </div>
+              </button>
             </div>
             <div class="h-4 min-h-4 w-14 relative z-20" role="listitem" data-spacer-index={ind+1} data-spacer-folder={char.type === 'folder' ? char.id : undefined} ondragover={(e) => {
               if(!getCurrentSidebarDrag(e)){ return }
@@ -1048,6 +1040,7 @@
     {/each}
     <div class="flex flex-col items-center gap-2 px-2">
       <BaseRoundedButton
+        label={language.addCharacter}
         onClick={async () => {
           addCharacter({reseter}) 
         }}
@@ -1069,6 +1062,7 @@
     {#if menuMode === 1}
       <div class="absolute bottom-full w-20 min-w-20 flex border-t-selected border-t bg-bgcolor flex-col items-center pt-2 rounded-t-md z-20 pb-2 max-h-[calc(100dvh-4rem)] overflow-x-hidden overflow-y-auto hamburger-menu">
         <BarIcon
+        label={language.settings}
         onClick={() => {
           if ($settingsOpen) {
             reseter();
@@ -1081,6 +1075,7 @@
       >
       <div class="mt-2"></div>
       <BarIcon
+        label={language.home}
         onClick={() => {
           reseter();
           deselectCharacter()
@@ -1089,6 +1084,7 @@
         }}><HomeIcon /></BarIcon>
       <div class="mt-2"></div>
       <BarIcon
+        label={language.playground.playground}
         onClick={() => {
           reseter()
           if($selectedCharID === -1 && $PlaygroundStore !== 0){
@@ -1104,6 +1100,7 @@
         {#each additionalHamburgerMenu as menu}
           <div class="mt-2"></div>
           <BarIcon
+            label={menu.name}
             onClick={() => {
               reseter();
               menu.callback();
@@ -1118,14 +1115,18 @@
   </div>
   {#if !DBState.db.hideLeftBarCollapseButton}
   <button
+    type="button"
     class="hidden max-xs:flex h-8 min-h-8 w-14 min-w-14 cursor-pointer mt-2 items-center justify-center rounded-md border border-borderc text-textcolor transition-colors hover:border-primary hover:text-primary"
-    aria-label="Collapse sidebar"
+    aria-label={language.a11yCollapseSidebar}
     onclick={() => leftBarCollapsed.set(true)}
   >
     <ChevronsLeft size={20} />
   </button>
   {/if}
   <button
+    type="button"
+    aria-label={language.menu}
+    aria-expanded={menuMode === 1}
     class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer text-white mb-2 mt-2 items-center justify-center rounded-md bg-textcolor2 transition-colors hover:bg-primary"
     class:max-xs:hidden={$leftBarCollapsed}
     onclick={() => {
@@ -1172,8 +1173,9 @@
   </button>
   {#if $leftBarCollapsed}
     <button
+      type="button"
       class="hidden max-xs:flex absolute top-3 left-0 h-12 w-12 border-r border-b border-t border-borderc rounded-r-md bg-darkbg hover:border-neutral-200 transition-colors items-center justify-center text-textcolor opacity-50 hover:opacity-90 z-20"
-      aria-label="Expand sidebar"
+      aria-label={language.a11yExpandSidebar}
       onclick={() => leftBarCollapsed.set(false)}
     >
       <ArrowRight />
@@ -1205,7 +1207,7 @@
             <button
               type="button"
               class="group flex items-center gap-2.5 rounded-md border border-borderc/10 bg-darkbg p-2 text-left transition-colors hover:border-borderc/30 hover:bg-selected/50"
-              onclick={() => changeChar(rc.index, {reseter})}
+              onclick={() => openCharacter(rc.chaId)}
             >
               <div class="shrink-0">
                 <SidebarAvatar
@@ -1213,7 +1215,7 @@
                   size="36"
                   rounded={IconRounded}
                   name={rc.name}
-                  chaId={DBState.db.characters[rc.index]?.chaId}
+                  chaId={rc.chaId} {...counts([rc.chaId])}
                 />
               </div>
               <div class="flex-1 min-w-0">

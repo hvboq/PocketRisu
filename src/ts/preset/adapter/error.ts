@@ -1,4 +1,5 @@
 import type { AdapterError, AdapterErrorKind } from './types'
+import { isNoRetryJobError } from '../../process/request/jobFetch'
 
 export interface AdapterErrorOptions {
     status?: number
@@ -75,6 +76,7 @@ export function normalizeFetchError(err: unknown): ModelPresetAdapterError {
             })
         }
         return new ModelPresetAdapterError('network', err.message || 'Network error', {
+            retryable: isNoRetryJobError(err) ? false : undefined,
             cause: err,
         })
     }

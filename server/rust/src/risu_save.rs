@@ -3,6 +3,7 @@ use std::io::{Cursor, Read};
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use rmpv::ValueRef;
 use serde_json::{Map, Number, Value};
 use uuid::Uuid;
 
@@ -10,6 +11,8 @@ pub const MAGIC_HEADER: &[u8; 11] = &[0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 7];
 pub const MAGIC_COMPRESSED_HEADER: &[u8; 11] = &[0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 8];
 pub const MAGIC_STREAM_COMPRESSED_HEADER: &[u8; 11] = &[0, 82, 73, 83, 85, 83, 65, 86, 69, 0, 9];
 pub const MAGIC_RISU_SAVE_HEADER: &[u8; 9] = b"RISUSAVE\0";
+
+const JS_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,18 +326,14 @@ pub fn list_remote_blocks(data: &[u8]) -> Vec<(String, u8)> {
 
 pub fn decode_risu_save_with_hooks<F, E>(
     data: &[u8],
-    mut resolve_remote: Option<&mut F>,
-    mut on_block_error: Option<&mut E>,
+    resolve_remote: Option<&mut F>,
+    on_block_error: Option<&mut E>,
 ) -> Result<Value, String>
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
     E: FnMut(&str, u8),
 {
-    let mut val = decode_risu_save_internal(
-        data,
-        resolve_remote.as_deref_mut(),
-        on_block_error.as_deref_mut(),
-    )?;
+    let mut val = decode_risu_save_internal(data, resolve_remote, on_block_error)?;
     ensure_bot_preset_ids(&mut val);
     Ok(val)
 }
@@ -346,20 +345,17 @@ pub fn decode_risu_save_with_remote<F>(
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
 {
-    let mut noop_err: Option<&mut fn(&str, u8)> = None;
-    decode_risu_save_with_hooks(data, resolve_remote, noop_err.as_deref_mut())
+    decode_risu_save_with_hooks::<F, fn(&str, u8)>(data, resolve_remote, None)
 }
 
 pub fn decode_risu_save(data: &[u8]) -> Result<Value, String> {
-    let mut noop: Option<&mut fn(&str, u8) -> Option<Vec<u8>>> = None;
-    let mut noop_err: Option<&mut fn(&str, u8)> = None;
-    decode_risu_save_with_hooks(data, noop.as_deref_mut(), noop_err.as_deref_mut())
+    decode_risu_save_with_remote::<fn(&str, u8) -> Option<Vec<u8>>>(data, None)
 }
 
 fn decode_risu_save_internal<F, E>(
     data: &[u8],
-    mut resolve_remote: Option<&mut F>,
-    mut on_block_error: Option<&mut E>,
+    resolve_remote: Option<&mut F>,
+    on_block_error: Option<&mut E>,
 ) -> Result<Value, String>
 where
     F: FnMut(&str, u8) -> Option<Vec<u8>>,
@@ -369,32 +365,32 @@ where
         let primary = match header {
             HeaderKind::Compressed => {
                 let sliced = &data[MAGIC_COMPRESSED_HEADER.len()..];
-                fflate_decompress(sliced).and_then(|dec| decode_msgpack(&dec))
+                fflate_decompress(sliced).and_then(|dec| decode_msgpack_document(&dec))
             }
             HeaderKind::Raw => {
                 let sliced = &data[MAGIC_HEADER.len()..];
-                decode_msgpack(sliced)
+                decode_msgpack_document(sliced)
             }
             HeaderKind::Stream => {
                 let sliced = &data[MAGIC_STREAM_COMPRESSED_HEADER.len()..];
-                gunzip_bytes(sliced).and_then(|dec| decode_msgpack(&dec))
+                gunzip_bytes(sliced).and_then(|dec| decode_msgpack_document(&dec))
             }
             HeaderKind::RisuSave => {
-                decode_block_format(data, resolve_remote.as_deref_mut(), on_block_error.as_deref_mut())
+                decode_block_format(data, resolve_remote, on_block_error)
             }
-            HeaderKind::None => decode_msgpack(data),
+            HeaderKind::None => decode_msgpack_document(data),
         };
         if let Ok(v) = primary {
             return Ok(v);
         }
-    } else if let Ok(v) = decode_msgpack(data) {
+    } else if let Ok(v) = decode_msgpack_document(data) {
         return Ok(v);
     }
 
     // Fallback paths mirroring _decodeRisuSaveInternal
     let alt_magic = b"\x00\x00RISU";
-    if data.len() > alt_magic.len() {
-        if let Ok(v) = decode_msgpack(&data[alt_magic.len()..]) {
+    if data.len() > alt_magic.len() && data.starts_with(alt_magic) {
+        if let Ok(v) = decode_msgpack_document(&data[alt_magic.len()..]) {
             return Ok(v);
         }
     }
@@ -405,7 +401,7 @@ where
             return Ok(v);
         }
     }
-    decode_msgpack(&decompressed)
+    decode_msgpack_document(&decompressed)
 }
 
 fn decode_block_format<F, E>(
@@ -478,6 +474,7 @@ where
     }
 
     let mut db = Map::new();
+    let mut has_root = false;
     let mut resolved_remotes = std::collections::HashSet::<String>::new();
     const MAX_RESOLVED_REMOTES: usize = 10_000;
 
@@ -503,6 +500,7 @@ where
                     }
                 };
                 if let Some(root_map) = root_val.as_object() {
+                    has_root = true;
                     for (k, v) in root_map {
                         if k.starts_with("__") {
                             continue;
@@ -651,6 +649,11 @@ where
         }
     }
 
+    if !has_root {
+        if let Some(cb) = on_block_error {
+            cb("root", RisuSaveType::Root as u8);
+        }
+    }
     if !db.get("characters").map(|v| v.is_array()).unwrap_or(false) {
         db.insert("characters".to_string(), Value::Array(Vec::new()));
     }
@@ -674,8 +677,8 @@ where
 }
 
 pub fn encode_risu_save_legacy(data: &Value, compressed: bool) -> Result<Vec<u8>, String> {
-    let encoded = encode_msgpack(data)?;
     if compressed {
+        let encoded = encode_msgpack(data)?;
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         std::io::Write::write_all(&mut encoder, &encoded)
             .map_err(|e| format!("zlib write: {e}"))?;
@@ -685,26 +688,257 @@ pub fn encode_risu_save_legacy(data: &Value, compressed: bool) -> Result<Vec<u8>
         out.extend_from_slice(&compressed_bytes);
         Ok(out)
     } else {
-        let mut out = Vec::with_capacity(MAGIC_HEADER.len() + encoded.len());
-        out.extend_from_slice(MAGIC_HEADER);
-        out.extend_from_slice(&encoded);
+        let mut out = MAGIC_HEADER.to_vec();
+        write_msgpack(data, &mut out)?;
         Ok(out)
     }
 }
 
+fn validate_msgpack_single_value(data: &[u8]) -> Result<(), String> {
+    let mut pos: usize = 0;
+    let mut remaining: u64 = 1;
+
+    while remaining > 0 {
+        if pos >= data.len() {
+            return Err("msgpack decode failed: unexpected EOF".to_string());
+        }
+        let marker = data[pos];
+        pos += 1;
+        remaining -= 1;
+
+        match marker {
+            // positive fixint, nil, false, true, negative fixint
+            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
+            // reserved (never used in MessagePack)
+            0xc1 => {
+                return Err("msgpack decode failed: reserved marker 0xc1".to_string());
+            }
+            // fixmap
+            0x80..=0x8f => {
+                let count = (marker & 0x0f) as u64;
+                let items = count.checked_mul(2).ok_or_else(|| "msgpack decode failed: map overflow".to_string())?;
+                remaining = remaining.checked_add(items).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in map".to_string());
+                }
+            }
+            // fixarray
+            0x90..=0x9f => {
+                let count = (marker & 0x0f) as u64;
+                remaining = remaining.checked_add(count).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in array".to_string());
+                }
+            }
+            // fixstr
+            0xa0..=0xbf => {
+                let len = (marker & 0x1f) as usize;
+                pos = pos.checked_add(len).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixstr".to_string())?;
+            }
+            // bin 8, str 8
+            0xc4 | 0xd9 => {
+                if pos >= data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading len8".to_string());
+                }
+                let len = data[pos] as usize;
+                pos += 1;
+                pos = pos.checked_add(len).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in bin8/str8".to_string())?;
+            }
+            // bin 16, str 16
+            0xc5 | 0xda => {
+                if pos + 2 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading len16".to_string());
+                }
+                let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                pos += 2;
+                pos = pos.checked_add(len).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in bin16/str16".to_string())?;
+            }
+            // bin 32, str 32
+            0xc6 | 0xdb => {
+                if pos + 4 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading len32".to_string());
+                }
+                let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+                pos += 4;
+                pos = pos.checked_add(len).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in bin32/str32".to_string())?;
+            }
+            // ext 8
+            0xc7 => {
+                if pos >= data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading ext8".to_string());
+                }
+                let len = data[pos] as usize;
+                pos += 1;
+                pos = pos.checked_add(1).and_then(|p| p.checked_add(len)).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in ext8".to_string())?;
+            }
+            // ext 16
+            0xc8 => {
+                if pos + 2 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading ext16".to_string());
+                }
+                let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                pos += 2;
+                pos = pos.checked_add(1).and_then(|p| p.checked_add(len)).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in ext16".to_string())?;
+            }
+            // ext 32
+            0xc9 => {
+                if pos + 4 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading ext32".to_string());
+                }
+                let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+                pos += 4;
+                pos = pos.checked_add(1).and_then(|p| p.checked_add(len)).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in ext32".to_string())?;
+            }
+            // float 32, uint 32, int 32
+            0xca | 0xce | 0xd2 => {
+                pos = pos.checked_add(4).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in 4-byte scalar".to_string())?;
+            }
+            // float 64, uint 64, int 64
+            0xcb | 0xcf | 0xd3 => {
+                pos = pos.checked_add(8).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in 8-byte scalar".to_string())?;
+            }
+            // uint 8, int 8
+            0xcc | 0xd0 => {
+                pos = pos.checked_add(1).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in 1-byte scalar".to_string())?;
+            }
+            // uint 16, int 16
+            0xcd | 0xd1 => {
+                pos = pos.checked_add(2).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in 2-byte scalar".to_string())?;
+            }
+            // fixext 1, 2, 4, 8, 16 (1 byte type + N bytes data)
+            0xd4 => {
+                pos = pos.checked_add(2).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixext1".to_string())?;
+            }
+            0xd5 => {
+                pos = pos.checked_add(3).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixext2".to_string())?;
+            }
+            0xd6 => {
+                pos = pos.checked_add(5).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixext4".to_string())?;
+            }
+            0xd7 => {
+                pos = pos.checked_add(9).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixext8".to_string())?;
+            }
+            0xd8 => {
+                pos = pos.checked_add(17).filter(|&p| p <= data.len())
+                    .ok_or_else(|| "msgpack decode failed: unexpected EOF in fixext16".to_string())?;
+            }
+            // array 16
+            0xdc => {
+                if pos + 2 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading array16".to_string());
+                }
+                let count = u16::from_be_bytes([data[pos], data[pos + 1]]) as u64;
+                pos += 2;
+                remaining = remaining.checked_add(count).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in array16".to_string());
+                }
+            }
+            // array 32
+            0xdd => {
+                if pos + 4 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading array32".to_string());
+                }
+                let count = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
+                pos += 4;
+                remaining = remaining.checked_add(count).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in array32".to_string());
+                }
+            }
+            // map 16
+            0xde => {
+                if pos + 2 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading map16".to_string());
+                }
+                let count = u16::from_be_bytes([data[pos], data[pos + 1]]) as u64;
+                pos += 2;
+                let items = count.checked_mul(2).ok_or_else(|| "msgpack decode failed: map overflow".to_string())?;
+                remaining = remaining.checked_add(items).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in map16".to_string());
+                }
+            }
+            // map 32
+            0xdf => {
+                if pos + 4 > data.len() {
+                    return Err("msgpack decode failed: unexpected EOF reading map32".to_string());
+                }
+                let count = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
+                pos += 4;
+                let items = count.checked_mul(2).ok_or_else(|| "msgpack decode failed: map overflow".to_string())?;
+                remaining = remaining.checked_add(items).ok_or_else(|| "msgpack decode failed: item overflow".to_string())?;
+                if remaining > (data.len() - pos) as u64 {
+                    return Err("msgpack decode failed: unexpected EOF in map32".to_string());
+                }
+            }
+        }
+    }
+
+    if pos != data.len() {
+        return Err(format!(
+            "msgpack decode failed: {} trailing bytes",
+            data.len() - pos
+        ));
+    }
+    Ok(())
+}
+
 pub fn decode_msgpack(data: &[u8]) -> Result<Value, String> {
+    validate_msgpack_single_value(data)?;
     let mut cursor = Cursor::new(data);
     let val = rmpv::decode::read_value(&mut cursor)
         .map_err(|e| format!("msgpack decode failed: {e}"))?;
+    if cursor.position() as usize != data.len() {
+        return Err(format!(
+            "msgpack decode failed: {} trailing bytes",
+            data.len().saturating_sub(cursor.position() as usize)
+        ));
+    }
+    Ok(rmpv_to_json(val))
+}
+
+fn decode_msgpack_document(data: &[u8]) -> Result<Value, String> {
+    validate_msgpack_single_value(data)?;
+    let mut cursor = Cursor::new(data);
+    let val = rmpv::decode::read_value(&mut cursor)
+        .map_err(|e| format!("msgpack decode failed: {e}"))?;
+    if cursor.position() as usize != data.len() {
+        return Err(format!(
+            "msgpack decode failed: {} trailing bytes",
+            data.len().saturating_sub(cursor.position() as usize)
+        ));
+    }
+    if matches!(val, rmpv::Value::Binary(_) | rmpv::Value::Ext(_, _)) {
+        return Err("msgpack decode failed: root cannot be binary or ext".to_string());
+    }
     Ok(rmpv_to_json(val))
 }
 
 pub fn encode_msgpack(data: &Value) -> Result<Vec<u8>, String> {
-    let val = json_to_rmpv(data);
     let mut buf = Vec::new();
-    rmpv::encode::write_value(&mut buf, &val)
-        .map_err(|e| format!("msgpack encode failed: {e}"))?;
+    write_msgpack(data, &mut buf)?;
     Ok(buf)
+}
+
+fn write_msgpack(data: &Value, out: &mut Vec<u8>) -> Result<(), String> {
+    rmpv::encode::write_value_ref(out, &json_to_rmpv_ref(data))
+        .map_err(|e| format!("msgpack encode failed: {e}"))
 }
 
 fn rmpv_to_json(val: rmpv::Value) -> Value {
@@ -759,32 +993,32 @@ fn rmpv_key_to_string(k: rmpv::Value) -> String {
     }
 }
 
-fn json_to_rmpv(val: &Value) -> rmpv::Value {
+fn json_to_rmpv_ref(val: &Value) -> ValueRef<'_> {
     match val {
-        Value::Null => rmpv::Value::Nil,
-        Value::Bool(b) => rmpv::Value::Boolean(*b),
+        Value::Null => ValueRef::Nil,
+        Value::Bool(b) => ValueRef::Boolean(*b),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                rmpv::Value::Integer(rmpv::Integer::from(i))
+                ValueRef::Integer(rmpv::Integer::from(i))
             } else if let Some(u) = n.as_u64() {
-                rmpv::Value::Integer(rmpv::Integer::from(u))
+                ValueRef::Integer(rmpv::Integer::from(u))
             } else if let Some(f) = n.as_f64() {
                 if !f.is_finite() {
-                    rmpv::Value::Nil
-                } else if f.fract() == 0.0 && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 {
-                    rmpv::Value::Integer(rmpv::Integer::from(if f == 0.0 { 0i64 } else { f as i64 }))
+                    ValueRef::Nil
+                } else if f.fract() == 0.0 && (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&f) {
+                    ValueRef::Integer(rmpv::Integer::from(if f == 0.0 { 0i64 } else { f as i64 }))
                 } else {
-                    rmpv::Value::F64(f)
+                    ValueRef::F64(f)
                 }
             } else {
-                rmpv::Value::Nil
+                ValueRef::Nil
             }
         }
-        Value::String(s) => rmpv::Value::String(rmpv::Utf8String::from(s.as_str())),
-        Value::Array(arr) => rmpv::Value::Array(arr.iter().map(json_to_rmpv).collect()),
-        Value::Object(map) => rmpv::Value::Map(
+        Value::String(s) => ValueRef::String(s.as_str().into()),
+        Value::Array(arr) => ValueRef::Array(arr.iter().map(json_to_rmpv_ref).collect()),
+        Value::Object(map) => ValueRef::Map(
             map.iter()
-                .map(|(k, v)| (rmpv::Value::String(rmpv::Utf8String::from(k.as_str())), json_to_rmpv(v)))
+                .map(|(k, v)| (ValueRef::String(k.as_str().into()), json_to_rmpv_ref(v)))
                 .collect(),
         ),
     }
@@ -797,7 +1031,7 @@ pub fn number_from_f64(f: f64) -> Value {
     if f == 0.0 {
         return Value::Number(Number::from(0));
     }
-    if f.fract() == 0.0 && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 {
+    if f.fract() == 0.0 && (-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&f) {
         return Value::Number(Number::from(f as i64));
     }
     Number::from_f64(f)
@@ -809,17 +1043,7 @@ pub fn normalize_json(value: &Value) -> Value {
     match value {
         Value::Null => Value::Null,
         Value::Bool(b) => Value::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(Number::from(i))
-            } else if let Some(u) = n.as_u64() {
-                Value::Number(Number::from(u))
-            } else if let Some(f) = n.as_f64() {
-                number_from_f64(f)
-            } else {
-                Value::Null
-            }
-        }
+        Value::Number(n) => normalize_json_number(n),
         Value::String(s) => Value::String(s.clone()),
         Value::Array(arr) => Value::Array(arr.iter().map(normalize_json).collect()),
         Value::Object(map) => {
@@ -832,6 +1056,27 @@ pub fn normalize_json(value: &Value) -> Value {
     }
 }
 
+fn normalize_json_number(n: &Number) -> Value {
+    if let Some(i) = n.as_i64() {
+        Value::Number(Number::from(i))
+    } else if let Some(u) = n.as_u64() {
+        Value::Number(Number::from(u))
+    } else if let Some(f) = n.as_f64() {
+        number_from_f64(f)
+    } else {
+        Value::Null
+    }
+}
+
+pub(crate) fn normalize_json_in_place(value: &mut Value) {
+    match value {
+        Value::Number(n) => *value = normalize_json_number(n),
+        Value::Array(items) => items.iter_mut().for_each(normalize_json_in_place),
+        Value::Object(fields) => fields.values_mut().for_each(normalize_json_in_place),
+        _ => {}
+    }
+}
+
 pub fn format_f64_js(f: f64) -> String {
     if !f.is_finite() {
         return "null".to_string();
@@ -841,4 +1086,161 @@ pub fn format_f64_js(f: f64) -> String {
     }
     let mut buf = ryu_js::Buffer::new();
     buf.format(f).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn borrowed_legacy_encoding_matches_owned_messagepack_bytes() {
+        use rmpv::Value as Owned;
+
+        let data = json!({
+            "z": [null, true, "한글 😀", i64::MIN, -33, -32, 127, 128, 255, 256, i64::MAX, u64::MAX],
+            "a": {
+                "fraction": 1.25,
+                "integral": 7.0,
+                "negativeZero": -0.0,
+                "safeFloat": 9_007_199_254_740_991.0,
+                "largeFloat": 9_007_199_254_740_992.0,
+            },
+        });
+        let owned = Owned::Map(vec![
+            (
+                "z".into(),
+                Owned::Array(vec![
+                    Owned::Nil,
+                    true.into(),
+                    "한글 😀".into(),
+                    i64::MIN.into(),
+                    (-33).into(),
+                    (-32).into(),
+                    127.into(),
+                    128.into(),
+                    255.into(),
+                    256.into(),
+                    i64::MAX.into(),
+                    u64::MAX.into(),
+                ]),
+            ),
+            (
+                "a".into(),
+                Owned::Map(vec![
+                    ("fraction".into(), Owned::F64(1.25)),
+                    ("integral".into(), 7.into()),
+                    ("negativeZero".into(), 0.into()),
+                    ("safeFloat".into(), 9_007_199_254_740_991i64.into()),
+                    ("largeFloat".into(), Owned::F64(9_007_199_254_740_992.0)),
+                ]),
+            ),
+        ]);
+        let mut expected = Vec::new();
+        rmpv::encode::write_value(&mut expected, &owned).unwrap();
+
+        assert_eq!(encode_msgpack(&data).unwrap(), expected);
+        assert_eq!(
+            encode_risu_save_legacy(&data, false).unwrap(),
+            [MAGIC_HEADER.as_slice(), expected.as_slice()].concat()
+        );
+
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        std::io::Write::write_all(&mut zlib, &expected).unwrap();
+        let compressed = zlib.finish().unwrap();
+        assert_eq!(
+            encode_risu_save_legacy(&data, true).unwrap(),
+            [MAGIC_COMPRESSED_HEADER.as_slice(), compressed.as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn in_place_normalization_matches_copy() {
+        let mut source = json!({
+            "z": [1.0, -0.0, -1.25, u64::MAX],
+            "a": {"text": "chat", "value": 9007199254740992.0},
+        });
+        let expected = normalize_json(&source);
+
+        normalize_json_in_place(&mut source);
+
+        assert_eq!(
+            serde_json::to_vec(&source).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_msgpack_rejects_reserved_marker_0xc1_at_marker_level_only() {
+        // Direct reserved marker 0xc1 must fail closed.
+        assert!(decode_msgpack(&[0xc1]).is_err());
+        // Reserved marker inside an array [1, <reserved>] must fail closed.
+        assert!(decode_msgpack(&[0x92, 0x01, 0xc1]).is_err());
+        // Reserved marker inside a map {"a": <reserved>} must fail closed.
+        assert!(decode_msgpack(&[0x81, 0xa1, b'a', 0xc1]).is_err());
+
+        // Legal payloads containing byte 0xc1 inside scalar/binary data MUST succeed:
+        // 1) uint8 193 = [0xcc, 0xc1]
+        assert_eq!(decode_msgpack(&[0xcc, 0xc1]).unwrap(), json!(193));
+        // 2) uint16 0xc1c1 = [0xcd, 0xc1, 0xc1]
+        assert_eq!(decode_msgpack(&[0xcd, 0xc1, 0xc1]).unwrap(), json!(0xc1c1));
+        // 3) binary buffer containing 0xc1 bytes: bin8 len=3 [0xc1, 0x00, 0xc1]
+        assert_eq!(
+            decode_msgpack(&[0xc4, 0x03, 0xc1, 0x00, 0xc1]).unwrap(),
+            json!({ "0": 193, "1": 0, "2": 193 })
+        );
+        // 4) float64 whose IEEE-754 big-endian bytes contain 0xc1 (e.g., -1.5 = 0xbfc0..., -6.0 = 0xc018..., -2^20 -> 0xc130...)
+        let f_val = -1_048_576.0_f64; // IEEE-754 BE starts with 0xc1, 0x30, ...
+        assert_eq!(f_val.to_be_bytes()[0], 0xc1);
+        let mut float_buf = vec![0xcb];
+        float_buf.extend_from_slice(&f_val.to_be_bytes());
+        assert_eq!(decode_msgpack(&float_buf).unwrap(), json!(-1_048_576));
+    }
+
+    #[test]
+    fn decode_msgpack_rejects_trailing_bytes() {
+        let valid = encode_msgpack(&json!({ "ok": true })).unwrap();
+        assert_eq!(decode_msgpack(&valid).unwrap(), json!({ "ok": true }));
+
+        let mut with_trailing = valid.clone();
+        with_trailing.push(0x00);
+        assert!(decode_msgpack(&with_trailing).is_err());
+
+        // Single positive fixint followed by garbage must fail.
+        assert!(decode_msgpack(&[0x41, 0x56, 0x45, 0x00]).is_err());
+    }
+
+    #[test]
+    fn decode_risu_save_fails_closed_on_truncated_headers_and_accepts_alt_magic() {
+        // Truncated raw MAGIC_HEADER payload (previously fell back to &data[6..] -> 65).
+        let mut truncated_raw = MAGIC_HEADER.to_vec();
+        truncated_raw.extend_from_slice(&[0xde, 0x00, 0x10]);
+        assert!(decode_risu_save(&truncated_raw).is_err());
+
+        // Corrupt MAGIC_RISU_SAVE_HEADER root block with invalid JSON
+        // (previously failed primary decode and fell back to &data[6..] -> 86).
+        let mut bad_block = MAGIC_RISU_SAVE_HEADER.to_vec();
+        bad_block.extend_from_slice(&[1, 0, 4, b'r', b'o', b'o', b't', 4, 0, 0, 0, b'{', b'b', b'a', b'd']);
+        assert!(decode_risu_save(&bad_block).is_err());
+
+        // Corrupt MAGIC_COMPRESSED_HEADER payload (previously fell back to &data[6..] -> 65).
+        let mut bad_compressed = MAGIC_COMPRESSED_HEADER.to_vec();
+        bad_compressed.extend_from_slice(&[0xff, 0x00, 0x01]);
+        assert!(decode_risu_save(&bad_compressed).is_err());
+
+        // Valid \x00\x00RISU alt-magic fallback must still decode cleanly.
+        let mut alt_payload = b"\x00\x00RISU".to_vec();
+        alt_payload.extend_from_slice(&encode_msgpack(&json!({ "alt": 42 })).unwrap());
+        assert_eq!(decode_risu_save(&alt_payload).unwrap(), json!({ "alt": 42 }));
+
+        // Top-level MessagePack binary (e.g. [0xc4, 0x03, ...]) must be rejected by decode_risu_save
+        // instead of coercing to {"0": ...}, while nested Binary([0xc1, 0x00, 0xc1]) inside a map succeeds.
+        assert!(decode_risu_save(&[0xc4, 0x03, 0x01, 0x02, 0x03]).is_err());
+        assert!(decode_risu_save(&[0xc4, 0x03, 0xc1, 0x00, 0xc1]).is_err());
+        let nested_bin = [0x81, 0xa3, b'b', b'i', b'n', 0xc4, 0x03, 0xc1, 0x00, 0xc1];
+        assert_eq!(
+            decode_risu_save(&nested_bin).unwrap(),
+            json!({ "bin": { "0": 193, "1": 0, "2": 193 } })
+        );
+    }
 }

@@ -14,7 +14,7 @@ use crate::risu_save::{decode_risu_save, normalize_json};
 pub const ARCHIVE_PREFIX: &str = "archive/";
 pub const ARCHIVE_META_PREFIX: &str = "archive-meta/";
 pub const ARCHIVE_FORMAT_VERSION: i64 = 1;
-pub const INLAY_REFS_VERSION: i64 = 2;
+pub const INLAY_REFS_VERSION: i64 = 3;
 
 pub fn archive_orphan_grace_ms() -> i64 {
     std::env::var("POCKETRISU_ARCHIVE_ORPHAN_GRACE_MS")
@@ -151,7 +151,7 @@ pub fn decode_archive_payload(
     Ok(Some(payload))
 }
 
-fn patch_touches_character_lists(patch: Option<&[Value]>) -> bool {
+pub fn patch_touches_character_lists(patch: Option<&[Value]>) -> bool {
     let Some(ops) = patch else {
         return true;
     };
@@ -170,7 +170,7 @@ pub fn find_archive_conflicts(
     prev: Option<&Value>,
     next: &Value,
     patch: Option<&[Value]>,
-    full_chat_store: Option<&HashMap<String, HashMap<String, Value>>>,
+    stored_cha_ids: Option<&HashSet<String>>,
 ) -> Result<Option<String>, String> {
     if !next.is_object() {
         return Ok(None);
@@ -230,7 +230,7 @@ pub fn find_archive_conflicts(
                     .any(|ch| ch.get("_stub").and_then(|v| v.as_bool()) == Some(true))
             })
             .unwrap_or(false);
-        let in_store = full_chat_store.map(|m| m.contains_key(cha_id)).unwrap_or(false);
+        let in_store = stored_cha_ids.map(|m| m.contains(cha_id)).unwrap_or(false);
         if has_stub_chat && !in_store {
             return Ok(Some(format!(
                 "character {cha_id} returned from the archive without activation"
@@ -338,7 +338,7 @@ pub fn restore_unmerged_archived_chats(
             .filter_map(|k| parse_archive_row_key(&k, ARCHIVE_PREFIX))
             .filter(|r| r.cha_id == cha_id)
             .collect();
-        rows.sort_by(|a, b| b.archived_at.cmp(&a.archived_at));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.archived_at));
         if rows.is_empty() {
             continue;
         }

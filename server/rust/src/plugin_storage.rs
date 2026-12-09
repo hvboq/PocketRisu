@@ -155,7 +155,9 @@ pub fn read_all(db: &KvDb) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
-fn read_snapshot_map(db: &KvDb, snapshot_id: &str) -> Result<Option<(Option<String>, Vec<(String, String)>)>, String> {
+type SnapshotMap = (Option<String>, Vec<(String, String)>);
+
+fn read_snapshot_map(db: &KvDb, snapshot_id: &str) -> Result<Option<SnapshotMap>, String> {
     let Some(raw) = db.kv_get(&snapshot_map_key_for(snapshot_id))? else {
         return Ok(None);
     };
@@ -399,7 +401,7 @@ pub fn migrate_from_db<F>(
     db: &mut KvDb,
     db_object: &Value,
     kv_wins_on_remigration: bool,
-    mut create_snapshot: Option<F>,
+    create_snapshot: Option<F>,
 ) -> Result<MigrateFromDbResult, String>
 where
     F: FnMut(&mut KvDb) -> Result<(), String>,
@@ -407,6 +409,18 @@ where
     let Some(storage) = db_object.get("pluginCustomStorage").and_then(|v| v.as_object()) else {
         return Ok(MigrateFromDbResult::default());
     };
+    migrate_legacy_storage(db, storage, kv_wins_on_remigration, create_snapshot)
+}
+
+pub(crate) fn migrate_legacy_storage<F>(
+    db: &mut KvDb,
+    storage: &Map<String, Value>,
+    kv_wins_on_remigration: bool,
+    mut create_snapshot: Option<F>,
+) -> Result<MigrateFromDbResult, String>
+where
+    F: FnMut(&mut KvDb) -> Result<(), String>,
+{
     if storage.is_empty() {
         return Ok(MigrateFromDbResult::default());
     }

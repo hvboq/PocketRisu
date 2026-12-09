@@ -12,11 +12,8 @@
     TagIcon,
   } from "@lucide/svelte";
   import { language } from "src/lang";
-  import {
-    hypaV3ModalOpen,
-  } from "src/ts/stores.svelte";
   import { openSettings, SettingsRoute } from "src/ts/routing";
-  import type { SearchState, BulkEditState, CategoryManagerState, FilterState, UIState } from "./types";
+  import type { SearchState, BulkEditState, CategoryManagerState } from "./types";
 
   interface Props {
     searchState: SearchState;
@@ -25,9 +22,9 @@
     filterSelected: boolean;
     bulkEditState?: BulkEditState;
     categoryManagerState?: CategoryManagerState;
-    filterState?: FilterState;
-    uiState?: UIState;
-    hypaV3Data: any;
+    chatReady: boolean;
+    isClosing: boolean;
+    onClose: () => Promise<boolean>;
     onResetData?: () => Promise<void>;
     onToggleBulkEditMode?: () => void;
     onOpenCategoryManager?: () => void;
@@ -40,9 +37,9 @@
     filterSelected = $bindable(),
     bulkEditState,
     categoryManagerState,
-    filterState,
-    uiState,
-    hypaV3Data,
+    chatReady,
+    isClosing,
+    onClose,
     onResetData,
     onToggleBulkEditMode,
     onOpenCategoryManager,
@@ -54,7 +51,6 @@
       searchState = {
         ref: null,
         query: "",
-        results: [],
         currentResultIndex: -1,
         requestedSearchFromIndex: -1,
         isNavigating: false,
@@ -63,9 +59,7 @@
       // Focus on search element after it's rendered
       await tick();
 
-      if (searchState.ref) {
-        searchState.ref.focus();
-      }
+      searchState?.ref?.focus();
     } else {
       searchState = null;
     }
@@ -75,9 +69,8 @@
     filterImportant = !filterImportant;
   }
 
-  function openGlobalSettings() {
-    $hypaV3ModalOpen = false;
-    openSettings(SettingsRoute.OtherBots);
+  async function openGlobalSettings() {
+    if (await onClose()) openSettings(SettingsRoute.OtherBots);
   }
 
   function openDropdown(e: MouseEvent) {
@@ -93,10 +86,6 @@
     if (onResetData) {
       await onResetData();
     }
-  }
-
-  function closeModal() {
-    $hypaV3ModalOpen = false;
   }
 
   function toggleBulkEditMode() {
@@ -120,6 +109,7 @@
 
   <!-- Buttons Container -->
   <div class="flex items-center gap-2">
+    {#if chatReady}
     <!-- Open Search Button -->
     <button
       class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
@@ -131,10 +121,12 @@
 
     <!-- Filter Important Summary Button -->
     <button
-      class="p-2 transition-colors {filterState?.showImportantOnly
+      class="p-2 transition-colors {filterImportant
         ? 'text-yellow-400 hover:text-yellow-300'
         : 'text-zinc-400 hover:text-zinc-200'}"
       tabindex="-1"
+      aria-label={language.hypaV3Modal.filterImportant}
+      aria-pressed={filterImportant}
       onclick={toggleFilterImportant}
     >
       <StarIcon class="w-6 h-6" />
@@ -147,6 +139,8 @@
           ? 'text-blue-400 hover:text-blue-300'
           : 'text-zinc-400 hover:text-zinc-200'}"
         tabindex="-1"
+        aria-label={language.hypaV3Modal.bulkEdit}
+        aria-pressed={bulkEditState.isEnabled}
         onclick={toggleBulkEditMode}
       >
         <SquarePenIcon class="w-6 h-6" />
@@ -158,6 +152,7 @@
       <button
         class="p-2 text-zinc-400 hover:text-zinc-200 transition-colors"
         tabindex="-1"
+        aria-label={language.hypaV3Modal.categoryManager}
         onclick={openCategoryManager}
       >
         <TagIcon class="w-6 h-6" />
@@ -168,6 +163,8 @@
     <button
       class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
       tabindex="-1"
+      aria-label={language.settings}
+      disabled={isClosing}
       onclick={openGlobalSettings}
     >
       <SettingsIcon class="w-6 h-6" />
@@ -178,6 +175,8 @@
       <button
         class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
         tabindex="-1"
+        aria-label={language.options}
+        aria-expanded={dropdownOpen}
         onclick={openDropdown}
       >
         <MoreVerticalIcon class="w-6 h-6" />
@@ -195,6 +194,8 @@
                 ? 'text-blue-400 hover:text-blue-300'
                 : 'text-zinc-400 hover:text-zinc-200'}"
               tabindex="-1"
+              aria-label={language.hypaV3Modal.filterLastUsed}
+              aria-pressed={filterSelected}
               onclick={toggleFilterSelected}
             >
               <BarChartIcon class="w-6 h-6" />
@@ -204,6 +205,7 @@
             <button
               class="p-2 transition-colors text-zinc-400 hover:text-rose-300"
               tabindex="-1"
+              aria-label={language.reset}
               onclick={async () => await resetData()}
             >
               <Trash2Icon class="w-6 h-6" />
@@ -212,12 +214,16 @@
         </div>
       {/if}
     </div>
+    {/if}
 
     <!-- Close Modal Button -->
     <button
       class="p-2 transition-colors text-zinc-400 hover:text-zinc-200"
       tabindex="-1"
-      onclick={closeModal}
+      aria-label={language.close}
+      aria-busy={isClosing}
+      disabled={isClosing}
+      onclick={onClose}
     >
       <XIcon class="w-6 h-6" />
     </button>

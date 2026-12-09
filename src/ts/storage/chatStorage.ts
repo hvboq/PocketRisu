@@ -1,8 +1,20 @@
 import { forageStorage } from "../globalApi.svelte"
-import { type Chat, type ChatStub, type ChatOrStub, isChatStub } from "./database.svelte"
+import { type Chat, type ChatStub, type ChatOrStub, getDatabase, isChatStub } from "./database.svelte"
 import { tick } from "svelte"
 import { writable } from "svelte/store"
-import { createChatDeltaSync, indexedDbChatCopies } from "./chatDeltaSync"
+import {
+    createChatDeltaSync,
+    indexedDbChatCopies,
+    isChatDeltaConflictError,
+    type ClearConflictTrackingOptions,
+} from "./chatDeltaSync"
+import { clearChatSyncConflict, recordChatSyncConflict } from "../status/chatSyncConflict"
+import {
+    captureChatStubMetadata,
+    preserveChatStubMetadata,
+    recordSyncedChatBody,
+    recordSyncedChatBodyDigest,
+} from "./chatBodyDigest"
 
 // ── Stub ↔ Placeholder conversion ───────────────────────────────────────────
 
@@ -26,9 +38,9 @@ export function stubToPlaceholder(stub: ChatStub): Chat {
         fmIndex: -1,
         _placeholder: true,
     }
-    if ('lastDate' in stub) placeholder.lastDate = stub.lastDate
-    if ('folderId' in stub) placeholder.folderId = stub.folderId
-    if ('modules' in stub) placeholder.modules = stub.modules
+    if ('lastDate' in stub) placeholder.lastDate = stub.lastDate ?? null
+    if ('folderId' in stub) placeholder.folderId = stub.folderId ?? null
+    if ('modules' in stub) placeholder.modules = stub.modules ?? null
     return placeholder
 }
 
@@ -46,9 +58,9 @@ export function chatToStub(chat: Chat | ChatStub): ChatStub {
         name: chat.name ?? '',
         _stub: true,
     }
-    if ('lastDate' in chat) stub.lastDate = chat.lastDate
-    if ('folderId' in chat) stub.folderId = chat.folderId
-    if ('modules' in chat) stub.modules = chat.modules
+    if ('lastDate' in chat) stub.lastDate = chat.lastDate ?? null
+    if ('folderId' in chat) stub.folderId = chat.folderId ?? null
+    if ('modules' in chat) stub.modules = chat.modules ?? null
     return stub
 }
 
@@ -118,10 +130,159 @@ export async function fetchChatFromServer(chaId: string, chatIndex: number, chat
 const chatDeltaSync = createChatDeltaSync({
     fetchChatContentDelta: (chaId, chatIndex, chatId, base) => forageStorage.realStorage.fetchChatContentDelta(chaId, chatIndex, chatId, base),
     saveChatContentDelta: (chaId, chatIndex, chatId, chat, base) => forageStorage.realStorage.saveChatContentDelta(chaId, chatIndex, chatId, chat, base),
-}, indexedDbChatCopies)
+}, indexedDbChatCopies, {
+    onReconcileMessages: async (chaId, chatId, apply) => {
+        const key = chatKey(chaId, chatId)
+        const added = !hydrationJustApplied.has(key)
+        hydrationJustApplied.add(key)
+        try {
+            apply()
+            await tick()
+        } finally {
+            if (added) hydrationJustApplied.delete(key)
+        }
+    },
+    onLateConflict: ({ chaId, chatId, conflictIds }) => {
+        recordChatSyncConflict({
+            chaId,
+            chatId,
+            kind: 'conflicting-append',
+            conflictIds,
+            missingRefIds: [],
+            message: 'Chat delta save conflict: conflicting message ID on concurrent append',
+            detectedAt: Date.now(),
+            proactive: true,
+        })
+    },
+})
 
-export async function saveChatToServer(chaId: string, chatIndex: number, chatId: string, chat: Chat): Promise<void> {
-    await chatDeltaSync.saveChat(chaId, chatIndex, chatId, chat)
+const suspendedChatAutosaves = new Map<string, symbol>()
+
+export function isChatAutosaveSuspended(chaId: string, chatId: string): boolean {
+    return suspendedChatAutosaves.has(chatKey(chaId, chatId))
+}
+
+export function suspendChatAutosave(chaId: string, chatId: string) {
+    const key = chatKey(chaId, chatId)
+    const suspension = Symbol()
+    suspendedChatAutosaves.set(key, suspension)
+    return {
+        idle: chatDeltaSync.waitForIdleSave(chaId, chatId),
+        resume() {
+            if (suspendedChatAutosaves.get(key) !== suspension) return false
+            return suspendedChatAutosaves.delete(key)
+        },
+    }
+}
+
+export async function saveChatToServer(
+    chaId: string,
+    chatIndex: number,
+    chatId: string,
+    chat: Chat,
+    opts?: { skipIfDigestMatches?: string },
+): Promise<void> {
+    try {
+        const persisted = await chatDeltaSync.saveChat(chaId, chatIndex, chatId, chat, {
+            ...opts,
+            skipResultChat: true,
+        })
+        recordSyncedChatBodyDigest(chaId, chatId, persisted.digest)
+        clearChatSyncConflict({ chaId, chatId })
+    } catch (err) {
+        if (isChatDeltaConflictError(err)) {
+            recordChatSyncConflict({
+                chaId,
+                chatId,
+                kind: err.kind,
+                conflictIds: err.conflictIds,
+                missingRefIds: err.missingRefIds,
+                message: err.message,
+                detectedAt: Date.now(),
+                proactive: false,
+            })
+        }
+        throw err
+    }
+}
+
+export async function updateChatFromServer(
+    chaId: string,
+    chatIndex: number,
+    chatId: string,
+    chat: Chat,
+    update: (remote: Chat, original: Chat) => boolean,
+    canApply: () => boolean,
+    savedBeforeCleanup?: Chat,
+): Promise<Chat | null> {
+    const persisted = await chatDeltaSync.updateChatFromServer(chaId, chatIndex, chatId, chat, update, canApply, savedBeforeCleanup)
+    if (!persisted) return null
+    recordSyncedChatBodyDigest(chaId, chatId, persisted.digest)
+    return persisted.chat
+}
+
+export function clearChatDeltaConflictTracking(
+    chaId: string,
+    chatId: string,
+    opts?: ClearConflictTrackingOptions,
+): void {
+    chatDeltaSync.clearConflictTracking(chaId, chatId, opts)
+}
+
+/**
+ * Reload a chat directly from the server, bypassing the `_placeholder` check
+ * and waiting for any in-flight save of the same chat to settle first.
+ * Used by conflict recovery ("Save copy & resync") to restore server truth.
+ */
+export async function forceReloadChatFromServer(chaId: string, chatId: string, canReplace?: () => boolean): Promise<boolean> {
+    if (!chaId || !chatId) return false
+    await chatDeltaSync.waitForIdleSave(chaId, chatId)
+    const db = getDatabase()
+    const char = db?.characters?.find((c) => c?.chaId === chaId)
+    if (!char || !Array.isArray(char.chats)) return false
+    const chatIndex = char.chats.findIndex((c) => c?.id === chatId)
+    if (chatIndex === -1) return false
+
+    const key = chatKey(chaId, chatId)
+    const preFetchMeta = captureChatStubMetadata(char.chats[chatIndex])
+    const reloadStillCurrent = chatDeltaSync.captureReloadGuard(chaId, chatId)
+    let superseded = false
+    const canApply = () => {
+        superseded ||= !reloadStillCurrent() || canReplace?.() === false
+        return !superseded
+    }
+    let installed = false
+    setChatLoadFailure(key, null)
+    try {
+        let full: Chat | null
+        try {
+            full = await chatDeltaSync.fetchChat(chaId, chatIndex, chatId, canApply, (serverChat) => {
+                const currentChar = getDatabase()?.characters?.find((c) => c?.chaId === chaId)
+                const currentIndex = currentChar?.chats?.findIndex((c) => c?.id === chatId) ?? -1
+                if (!currentChar || currentIndex === -1) return
+
+                serverChat.isStreaming = false
+                serverChat.activeStreamingDisplayOptimizationMode = undefined
+                hydrationJustApplied.add(key)
+                installed = true
+                preserveChatStubMetadata(preFetchMeta, currentChar.chats[currentIndex], serverChat)
+                recordSyncedChatBody(chaId, chatId, serverChat)
+                currentChar.chats[currentIndex] = serverChat
+                clearChatSyncConflict({ chaId, chatId })
+            })
+        } catch (error) {
+            setChatLoadFailure(key, 'error')
+            throw error
+        }
+        if (!full && canApply()) {
+            console.error(`[chatStorage] force reload failed: chat not found on server (${key})`)
+            setChatLoadFailure(key, 'missing')
+        }
+        if (installed) await tick()
+        return installed
+    } finally {
+        if (installed) hydrationJustApplied.delete(key)
+    }
 }
 
 // ── Hydration ───────────────────────────────────────────────────────────────
@@ -172,6 +333,8 @@ export async function ensureChatHydrated(
     if (!chatId) return null
     const key = chatKey(chaId, chatId)
 
+    const preFetchMeta = captureChatStubMetadata(slot)
+
     // Deduplicate concurrent hydration for the same chat
     const existing = hydrationPromises.get(key)
     if (existing) return existing
@@ -199,6 +362,9 @@ export async function ensureChatHydrated(
             full.isStreaming = false
             full.activeStreamingDisplayOptimizationMode = undefined
 
+            // Yield one frame so loading overlay dismissal paints before heavy DOM work
+            await new Promise<void>(r => requestAnimationFrame(() => r()))
+
             const currentIndex = chats.findIndex(chat => chat?.id === chatId)
             if (currentIndex === -1) {
                 console.warn(`[chatStorage] hydrate skipped: chat removed before apply (${key})`)
@@ -210,11 +376,10 @@ export async function ensureChatHydrated(
                 return currentSlot
             }
 
-            // Yield one frame so loading overlay dismissal paints before heavy DOM work
-            await new Promise<void>(r => requestAnimationFrame(() => r()))
-
             // Apply to memory — mark JustApplied to suppress the reactive write-back
             hydrationJustApplied.add(key)
+            preserveChatStubMetadata(preFetchMeta, currentSlot, full)
+            recordSyncedChatBody(chaId, chatId, full)
             chats[currentIndex] = full
 
             // Wait one tick so Svelte reactivity settles before allowing dirty tracking

@@ -1,11 +1,11 @@
 import DOMPurify from 'dompurify';
 import markdownit from 'markdown-it'
-import { appVer, getCurrentCharacter, getDatabase, type Database, type character, type customscript, type triggerscript } from '../storage/database.svelte';
+import { appVer, getCurrentCharacter, getDatabase, type Chat, type Database, type character, type customscript, type triggerscript } from '../storage/database.svelte';
 import { DBState, selIdState } from '../stores.svelte';
 import { aiWatermarkingLawApplies, getFileSrc, prefetchAssetManifests, resolvePrioritizedAssetManifestNames } from '../globalApi.svelte';
 import { hydrateAssetListsForCbs } from './assetListHydration';
 import { isNodeServer } from "src/ts/platform"
-import { getChatVar, setChatVar, getGlobalChatVar } from './chatVar.svelte';
+import { getChatVar, setChatVar, getGlobalChatVar, getActiveParserContext, runWithParserContext } from './chatVar.svelte';
 import { processScriptFull } from '../process/scripts';
 import { get } from 'svelte/store';
 import css, { type CssAtRuleAST } from '@adobe/css-tools'
@@ -501,21 +501,19 @@ $effect.root(() => {
 const imageCBS = ['img', 'image', 'emotion', 'asset', 'bg', 'raw', 'path']
 const videoExtensions = ['mp4', 'webm', 'avi', 'm4p', 'm4v']
 
-async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|character, mode:'normal'|'back', arg:{ch:number}){
+async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|character, mode:'normal'|'back', arg:{ch:number, chat?:Chat}){
+    const sourceChar = char.type === 'simple' ? DBState.db.characters.find(c => c?.chaId === char.chaId) : char
+    const sourceImage = sourceChar?.image
+    const sourceIcon = getUserIcon(arg.chat)
     const assetWidthString = (DBState.db.assetWidth && DBState.db.assetWidth !== -1 || DBState.db.assetWidth === 0) ? `max-width:${DBState.db.assetWidth}rem;` : ''
 
-    // Both the full-character path and the chat-render path (simple objects from
-    // createSimpleCharacter) carry chaId + asset lists, so both enforce cache
-    // ownership; group members and selection races rebuild instead of reusing
-    // the previous character's assets.
-    if ((char.type === 'character' || char.type === 'simple') && (!assetsCache || !emoAssetsCache || assetsCacheCharacterId !== char.chaId)) {
-        resetAssetsCache(char.additionalAssets ?? [], char.emotionImages ?? [], getModuleAssets(), char.chaId)
-    }
-
-    const assetPaths = assetsCache ?? {}
-    const emoPaths = emoAssetsCache ?? {}
-
-    const moduleManifests = getModules()
+    const assetPaths: AssetPaths = {}
+    const emoPaths: AssetPaths = {}
+    const target = { char, chat: arg.chat }
+    getAssetSrc(char.additionalAssets ?? [], assetPaths)
+    getAssetSrc(getModuleAssets(target), assetPaths)
+    getEmoSrc(char.emotionImages ?? [], emoPaths)
+    const moduleManifests = getModules(target)
         .map((module) => module?.assetManifest)
         .filter((manifest) => !!manifest)
     if (moduleManifests.length > 0 || char.additionalAssetManifest) {
@@ -634,14 +632,12 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     })
 
     if(needsSourceAccess){
-        const chara = getCurrentCharacter()
-        if(chara.image){}
         data = data.replace(/\uE9b4CHAR\uE9b4/g,
-            chara.image ? (await getFileSrc(chara.image)) : ''
+            sourceImage ? (await getFileSrc(sourceImage)) : ''
         )
 
         data = data.replace(/\uE9b4USER\uE9b4/g,
-            getUserIcon() ? (await getFileSrc(getUserIcon())) : ''
+            sourceIcon ? (await getFileSrc(sourceIcon)) : ''
         )
     }
     
@@ -1042,30 +1038,33 @@ export async function ParseMarkdown(
     charArg:(character|simpleCharacterArgument | string) = null,
     mode:'normal'|'back'|'pretranslate'|'notrim' = 'normal',
     chatID=-1,
-    cbsConditions:CbsConditions = {}
+    cbsConditions:CbsConditions = {},
+    targetChat?: Chat,
 ) {
     let firstParsed = ''
     const additionalAssetMode = (mode === 'back') ? 'back' : 'normal'
     let char = (typeof(charArg) === 'string') ? (findCharacterbyId(charArg)) : (charArg)
 
+    const owner = char?.type === 'simple' ? DBState.db.characters.find(c => c?.chaId === char.chaId) : char
+    const chat = targetChat ?? getActiveParserContext()?.chat ?? owner?.chats[owner.chatPage]
     if(char){
         // CBS list functions are synchronous. Only when a prompt explicitly
         // asks for a complete asset list do we hydrate the corresponding full
         // manifests into the bounded compatibility cache.
         await hydrateAssetListsForCbs(char, [data])
         data = await parseAdditionalAssets(data, char, additionalAssetMode, {
-            ch: chatID
+            chat, ch: chatID
         })
         firstParsed = data
     }
 
     if(char){
-        data = (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions)).data
+        data = (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions, { chat })).data
     }
 
     if(firstParsed !== data && char){
         data = await parseAdditionalAssets(data, char, additionalAssetMode, {
-            ch: chatID
+            chat, ch: chatID
         })
     }
 
@@ -1371,7 +1370,7 @@ function initMatcher(){
                 matcherMap.set(name, callback)
             }
         },
-        getDatabase: getDatabase,
+        getDatabase: () => getActiveParserContext()?.db ?? getDatabase(),
         getUserName: getUserName,
         getPersonaPrompt: getPersonaPrompt,
         risuChatParser: risuChatParser,
@@ -1388,6 +1387,11 @@ function initMatcher(){
         getModuleLorebooks: getModuleLorebooks,
         pickHashRand: pickHashRand,
         getSelectedCharID: () => {
+            const ctxChar = getActiveParserContext()?.char
+            if (ctxChar && typeof ctxChar === 'object' && 'chaId' in ctxChar && ctxChar.chaId) {
+                const idx = (DBState?.db?.characters ?? []).findIndex((c) => c?.chaId === ctxChar.chaId)
+                return idx
+            }
             return get(selectedCharID)
         },
         getModelInfo: getModelInfo,
@@ -1904,10 +1908,13 @@ function blockEndMatcher(p1:string,type:{type:blockMatch,type2?:string,mode?:str
     }
 }
 
-export function risuChatParser(da:string, arg:{
+export interface RisuChatParserArg {
     chatID?:number
     db?:Database
     chara?:string|character
+    chat?:Chat
+    triggerId?: string
+    toggleSnapshot?:Record<string, string>
     rmVar?:boolean,
     var?:{[key:string]:string}
     tokenizeAccurate?:boolean
@@ -1918,10 +1925,37 @@ export function risuChatParser(da:string, arg:{
     functions?:Map<string,{data:string,arg:string[]}>
     callStack?:number
     cbsConditions?:CbsConditions
-} = {}):string{
+}
+
+export function risuChatParser(da:string, arg:RisuChatParserArg = {}):string{
+    if (arg.chat !== undefined || arg.toggleSnapshot !== undefined || (typeof arg.chara === 'object' && arg.chara !== null)) {
+        return runWithParserContext(
+            {
+                char: typeof arg.chara === 'object' && arg.chara ? arg.chara : undefined,
+                chat: arg.chat, db: arg.db,
+                triggerId: arg.triggerId,
+                toggleSnapshot: arg.toggleSnapshot,
+            },
+            () => risuChatParserInner(da, arg),
+        )
+    }
+    return risuChatParserInner(da, arg)
+}
+
+function risuChatParserInner(da:string, arg:RisuChatParserArg = {}):string{
     if (da == null) return ''
+    arg.callStack = (arg.callStack ?? 0) + 1
+
+    if(arg.callStack > 20){
+        return 'ERROR: Call stack limit reached'
+    }
+
+    if (typeof da === 'string' && !da.includes('{{') && !da.includes('{#') && !/<(?:user|char|bot)>/i.test(da)) {
+        return da
+    }
+
     const chatID = arg.chatID ?? -1
-    const db = arg.db ?? DBState.db
+    const db = arg.db ?? getActiveParserContext()?.db ?? DBState.db
     const aChara = arg.chara
     let chara:character|string = null
 
@@ -1956,12 +1990,6 @@ export function risuChatParser(da:string, arg:{
         data:string,
         arg:string[]
     }> = arg.functions ?? (new Map())
-
-    arg.callStack = (arg.callStack ?? 0) + 1
-
-    if(arg.callStack > 20){
-        return 'ERROR: Call stack limit reached'
-    }
 
     const matcherObj = {
         chatID: chatID,

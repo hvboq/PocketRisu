@@ -1,19 +1,19 @@
 <script lang="ts">
   import { tooltipRight } from "src/ts/gui/tooltip";
+  import { activityDescription } from '../UI/GUI/conversationActivity'
+  import ConversationActivityBadge from "../UI/GUI/ConversationActivityBadge.svelte";
 
   interface Props {
     rounded: boolean;
     src: string|Promise<string>;
     name: string;
     size?: string;
-    onClick?: any;
+    running?: number;
+    unread?: number;
     bordered?: boolean;
     color?: string;
     backgroundimg?: string|Promise<string>;
     children?: import('svelte').Snippet;
-    oncontextmenu?: (event: MouseEvent & {
-        currentTarget: EventTarget & HTMLDivElement;
-    }) => any
     chaId?: string;
   }
 
@@ -22,33 +22,24 @@
     src,
     name,
     size = "22",
-    onClick = () => {},
+    running = 0,
+    unread = 0,
     bordered = false,
     color = '',
     backgroundimg = '',
     children,
-    oncontextmenu,
     chaId
   }: Props = $props();
 
-  function handleContextMenu(e: MouseEvent & {
-    currentTarget: EventTarget & HTMLDivElement;
-  }) {
-    e.preventDefault();
-    oncontextmenu?.(e);
-  }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<span class="flex shrink-0 items-center justify-center avatar sidebar-touch-target"
+<span class="relative flex shrink-0 items-center justify-center avatar sidebar-touch-target"
       class:border = {bordered}
       class:border-selected={bordered}
       class:rounded-md={bordered}
-      oncontextmenu={handleContextMenu}
-      onclick={onClick} use:tooltipRight={name}
-      role="button"
-      tabindex="0"
+      use:tooltipRight={[name, activityDescription(running, unread)].filter(Boolean).join(' · ')}
       data-char-id={chaId}
+      data-generating={running > 0 ? "true" : undefined}
 >
   {#if src}
     {#if src === "slot"}
@@ -129,6 +120,7 @@
       class:rounded-md={!rounded} class:rounded-full={rounded} 
 ></div>
   {/if}
+  <span class="pointer-events-none absolute -bottom-0.5 -right-0.5"><ConversationActivityBadge {running} {unread} /></span>
 </span>
 
 <style>

@@ -86,4 +86,24 @@ describe('inlay thumbnails', () => {
     expect(names.some((n) => n.includes('.thumbs') || n.endsWith('.webp'))).toBe(false)
     expect(names.filter((n) => n.startsWith('inlay/')).sort()).toEqual(['inlay/thumb-a.png', 'inlay/thumb-b.png'])
   })
+
+  test('create never replaces an existing inlay and only one concurrent creation wins', async () => {
+    const create = (id: string, name: string) => client.fetch('/api/inlays/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex(`inlay/${id}`) },
+      body: Buffer.from(JSON.stringify({ data: PNG_1PX, ext: 'png', type: 'image', name })),
+    })
+    const read = async (id: string) => {
+      const response = await client.fetch('/api/read', { headers: { 'file-path': hex(`inlay_info/${id}`) } })
+      expect(response.status).toBe(200)
+      return await response.json() as { name: string }
+    }
+    expect((await create('thumb-a', 'replacement')).status).toBe(412)
+    expect((await read('thumb-a')).name).toBe('thumb-a')
+
+    const names = ['first.png', 'second.png']
+    const responses = await Promise.all(names.map(name => create('atomic-inlay', name)))
+    expect(responses.map(response => response.status).sort()).toEqual([200, 412])
+    expect((await read('atomic-inlay')).name).toBe(names[responses.findIndex(response => response.ok)])
+  })
 })

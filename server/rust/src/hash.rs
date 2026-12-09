@@ -19,12 +19,6 @@ pub fn hash_utf16_str(s: &str) -> u32 {
 }
 
 pub fn js_number_to_string(n: &serde_json::Number) -> String {
-    if let Some(i) = n.as_i64() {
-        return i.to_string();
-    }
-    if let Some(u) = n.as_u64() {
-        return u.to_string();
-    }
     if let Some(f) = n.as_f64() {
         if !f.is_finite() {
             return if f.is_nan() {

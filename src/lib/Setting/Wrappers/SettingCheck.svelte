@@ -36,7 +36,7 @@
 {#if ctx.layout === 'row'}
     <SettingRowLayout {item}>
         {#snippet control()}
-            <ShSwitch checked={!!localValue} onCheckedChange={(v) => (localValue = v)} />
+            <ShSwitch label={getLabel(item)} checked={!!localValue} onCheckedChange={(v) => (localValue = v)} />
         {/snippet}
     </SettingRowLayout>
 {:else}

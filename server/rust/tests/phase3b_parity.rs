@@ -329,6 +329,12 @@ async fn phase3b_risu_account_lock_and_basic_routes() {
 #[tokio::test]
 async fn phase3b_ops_update_tunnel_and_termux_routes() {
     let dir = TempDir::new("ops");
+    let bundled_package: Value =
+        serde_json::from_str(include_str!("../../../package.json")).unwrap();
+    assert_eq!(
+        pocketrisu_server::ops_routes::get_current_version(dir.path()),
+        bundled_package["version"].as_str().unwrap()
+    );
     fs::write(
         dir.path().join("package.json"),
         json!({ "name": "pocketrisu", "version": "1.2.3" }).to_string(),

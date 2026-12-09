@@ -41,4 +41,56 @@ describe('chat fingerprints', () => {
         const fps = client.messageFingerprints([{ data: 'a' }, { data: 'b' }])
         expect(client.prefixFingerprint(fps, 1)).not.toBe(client.prefixFingerprint(fps, 2))
     })
+
+    test('chatMetadataFingerprint preserves explicit null keys and canonicalizes binary metadata across TS and Node (#phase19)', () => {
+        const omitted = { id: 'c1', name: 'Chat', message: [] }
+        const cleared = { id: 'c1', name: 'Chat', folderId: null, modules: null, message: [] }
+        expect(client.chatMetadataFingerprint(omitted)).toBe(server.chatMetadataFingerprint(omitted))
+        expect(client.chatMetadataFingerprint(cleared)).toBe(server.chatMetadataFingerprint(cleared))
+        expect(client.chatMetadataFingerprint(cleared)).not.toBe(client.chatMetadataFingerprint(omitted))
+
+        // Message fingerprint stays null-ignoring for established wire compatibility.
+        expect(client.messageFingerprint({ role: 'char', data: 'x', other: null })).toBe(
+            client.messageFingerprint({ role: 'char', data: 'x' }),
+        )
+
+        const sharedVec = {
+            id: 'bin-vec',
+            customBytes: Uint8Array.of(0, 255),
+            longBytes: Uint8Array.of(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21),
+            emptyBytes: new Uint8Array(0),
+            folderId: null,
+            message: [],
+        }
+        const sharedVecObj = {
+            id: 'bin-vec',
+            customBytes: { '0': 0, '1': 255 },
+            longBytes: {
+                '0': 10, '1': 11, '2': 12, '3': 13, '4': 14, '5': 15,
+                '6': 16, '7': 17, '8': 18, '9': 19, '10': 20, '11': 21,
+            },
+            emptyBytes: {},
+            folderId: null,
+            message: [],
+        }
+        expect(client.chatMetadataFingerprint(sharedVec)).toBe('d54f6e368f063e14')
+        expect(server.chatMetadataFingerprint(sharedVec)).toBe('d54f6e368f063e14')
+        expect(server.chatMetadataFingerprint({ ...sharedVec, customBytes: Buffer.from([0, 255]) })).toBe('d54f6e368f063e14')
+        expect(client.chatMetadataFingerprint(sharedVecObj)).toBe('d54f6e368f063e14')
+        expect(server.chatMetadataFingerprint(sharedVecObj)).toBe('d54f6e368f063e14')
+
+        const httpVec = {
+            id: 'bin-http',
+            name: 'MC',
+            note: '',
+            localLore: [],
+            customBytes: Uint8Array.of(0, 255),
+            longBytes: Uint8Array.of(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21),
+            emptyBytes: new Uint8Array(0),
+            folderId: null,
+            message: [{ role: 'user', data: 'bin-body', chatId: 'b0' }],
+        }
+        expect(client.chatMetadataFingerprint(httpVec)).toBe('ea18ed17fb51c5a9')
+        expect(server.chatMetadataFingerprint(httpVec)).toBe('ea18ed17fb51c5a9')
+    })
 })

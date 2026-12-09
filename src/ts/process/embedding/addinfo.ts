@@ -2,7 +2,7 @@ import { getDatabase, type Chat, type character } from "src/ts/storage/database.
 import { HypaProcesser } from '../memory/hypamemory'
 import { getUserName } from "src/ts/util";
 
-export async function additionalInformations(char: character,chats:Chat,){
+export async function additionalInformations(char: character,chats:Chat, toggleSnapshot?:Record<string, string>){
     const processer = new HypaProcesser()
     const db = getDatabase()
 
@@ -16,7 +16,7 @@ export async function additionalInformations(char: character,chats:Chat,){
 
             if(!name){
                 if(chat.role === 'user'){
-                    name = getUserName()
+                    name = getUserName(chats)
                 }
                 else{
                     name = char.name

@@ -4,8 +4,16 @@ import { describe, test, expect, vi } from 'vitest'
 // unrelated $effect chains that fail in a stripped-down test environment.
 // Mirror the production isChatStub semantics including the hybrid guard so
 // the chat-data-loss tests below exercise the real intent.
-vi.mock('../globalApi.svelte', () => ({ forageStorage: { realStorage: null } }))
+const { fetchChatContentDelta, saveChatContentDelta, mockDb } = vi.hoisted(() => ({
+    fetchChatContentDelta: vi.fn(),
+    saveChatContentDelta: vi.fn(),
+    mockDb: { value: { characters: [] as any[] } },
+}))
+vi.mock('../globalApi.svelte', () => ({
+    forageStorage: { realStorage: { fetchChatContentDelta, saveChatContentDelta } },
+}))
 vi.mock('./database.svelte', () => ({
+    getDatabase: () => mockDb.value,
     isChatStub: (chat: any) => chat
         && chat._stub === true
         && !Array.isArray(chat.message),
@@ -28,6 +36,29 @@ const blankChat = (overrides: Partial<Chat> = {}): Chat => ({
     localLore: [],
     id: 'c1',
     ...overrides,
+})
+
+test('a chat autosave suspension waits for an existing save and releases only its own suspension', async () => {
+    const { isChatAutosaveSuspended, saveChatToServer, suspendChatAutosave } = await import('./chatStorage')
+    let resolveSave!: (result: 'ok') => void
+    saveChatContentDelta.mockReturnValueOnce(new Promise((resolve) => { resolveSave = resolve }))
+    const pending = saveChatToServer('char-suspend', 0, 'chat-suspend', blankChat({ id: 'chat-suspend' }))
+    const suspension = suspendChatAutosave('char-suspend', 'chat-suspend')
+    const newer = suspendChatAutosave('char-suspend', 'chat-suspend')
+    let idle = false
+    void newer.idle.then(() => { idle = true })
+
+    await Promise.resolve()
+    expect(idle).toBe(false)
+    expect(suspension.resume()).toBe(false)
+    expect(isChatAutosaveSuspended('char-suspend', 'chat-suspend')).toBe(true)
+    expect(isChatAutosaveSuspended('char-suspend', 'another-chat')).toBe(false)
+
+    resolveSave('ok')
+    await Promise.all([pending, newer.idle])
+    expect(idle).toBe(true)
+    expect(newer.resume()).toBe(true)
+    expect(isChatAutosaveSuspended('char-suspend', 'chat-suspend')).toBe(false)
 })
 
 describe('chatToStub', () => {
@@ -214,4 +245,230 @@ describe('hybrid corruption (chat with _stub:true + message)', () => {
         // Once stripped, the chat-data guard would see no chat-internal field
         // ops in a baseline-vs-current diff between two of these stubs.
     })
+})
+
+test('hydration resolves the placeholder by ID again after yielding a frame', async () => {
+    const { ensureChatHydrated, isHydrating } = await import('./chatStorage')
+    const sibling = blankChat({ id: 'sibling', message: [{ role: 'user', data: 'keep this' }] })
+    const chats = [stubToPlaceholder({ id: 'target', name: 'target', _stub: true }), sibling]
+    const restored = blankChat({ id: 'target', message: [{ role: 'char', data: 'restored' }], isStreaming: true })
+    fetchChatContentDelta.mockResolvedValueOnce({ chat: restored, deltaBase: null })
+    let paint!: FrameRequestCallback
+    const frame = new Promise<void>(resolve => {
+        vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { paint = callback; resolve(); return 1 })
+    })
+    try {
+        const hydration = ensureChatHydrated(chats, 0, 'char-a')
+        await frame
+        expect(isHydrating('char-a', 'target')).toBe(true)
+        chats.reverse()
+        paint(0)
+        expect(await hydration).toBe(restored)
+        expect(chats[0]).toBe(sibling)
+        expect(chats[1]).toBe(restored)
+        expect(restored.isStreaming).toBe(false)
+        expect(isHydrating('char-a', 'target')).toBe(false)
+    } finally { vi.unstubAllGlobals() }
+})
+
+test('canonical client SHA-256 digest matches Node and Rust shared fixed vectors including __proto__ and f64 parity (#phase13)', async () => {
+    const { computeClientChatBodyDigest } = await import('./chatBodyDigest')
+    const vec1 = JSON.parse('{"id":"v1","name":"Ignored","lastDate":123,"folderId":"f1","modules":["m"],"_stub":true,"message":[{"role":"char","data":"안녕😀"}],"scriptstate":{"10":1,"2":2,"안녕":"세상","😀":"emoji","neg":-0,"frac":1e-7}}')
+    const protoObj = JSON.parse('{"id":"v2","message":[],"scriptstate":{"__proto__":"own"}}')
+    const emptyState = JSON.parse('{"id":"v2","message":[],"scriptstate":{}}')
+    const bigIntObj = JSON.parse('{"id":"v3","message":[],"big":9007199254740993}')
+    const bigRounded = JSON.parse('{"id":"v3","message":[],"big":9007199254740992}')
+
+    expect(computeClientChatBodyDigest(vec1)).toBe('v2:f7e8c8fa984cde7a568e681db70b83ab13d49be7665062a124a34b25d9734c84')
+    expect(computeClientChatBodyDigest(protoObj)).toBe('v2:427bdd06e33c36ad810a4f49be12fd960e391b9979a069942a5c3e834b9ebd9b')
+    expect(computeClientChatBodyDigest(emptyState)).toBe('v2:97cc4d29a2c331b84ad644488eff3ab73364d91a3325dd4ccd9378d4f1525bac')
+    expect(computeClientChatBodyDigest(protoObj)).not.toBe(computeClientChatBodyDigest(emptyState))
+    expect(computeClientChatBodyDigest(bigIntObj)).toBe('v2:793436249b026eb0925bf0cfd786c5bb9c5bada1f9cac357f12c1c5be3b317b8')
+    expect(computeClientChatBodyDigest(bigIntObj)).toBe(computeClientChatBodyDigest(bigRounded))
+})
+
+test('browser encodeRisuSaveLegacy + decodeRisuSave preserves distinct own __proto__ and __proto_ keys (#phase14)', async () => {
+    const { encodeRisuSaveLegacy, decodeRisuSave } = await import('./risuSave')
+    const { computeClientChatBodyDigest } = await import('./chatBodyDigest')
+    const { messageFingerprint } = await import('./chatFingerprint')
+    const original = JSON.parse('{"id":"p-rt","message":[{"role":"user","chatId":"m1","data":"hi","extra":{"__proto__":"v1","__proto_":"v2"}}],"scriptstate":{"__proto__":"s1","__proto_":"s2","ok":42}}')
+
+    const encoded = encodeRisuSaveLegacy(original, 'noCompression')
+    const decoded = await decodeRisuSave(encoded)
+    expect(Object.getPrototypeOf(decoded.scriptstate)).toBe(Object.prototype)
+    expect(Object.getOwnPropertyDescriptor(decoded.scriptstate, '__proto__')?.value).toBe('s1')
+    expect(Object.getOwnPropertyDescriptor(decoded.scriptstate, '__proto_')?.value).toBe('s2')
+    expect(decoded.scriptstate.ok).toBe(42)
+    expect(computeClientChatBodyDigest(decoded)).toBe(computeClientChatBodyDigest(original))
+    expect(messageFingerprint(decoded.message[0])).toBe(messageFingerprint(original.message[0]))
+})
+
+test('hydration preserves concurrent stub metadata edits and deletes made while fetch is parked (#phase15)', async () => {
+    const { ensureChatHydrated } = await import('./chatStorage')
+    const placeholder = stubToPlaceholder({
+        id: 'target-meta',
+        name: 'OldPlaceholderName',
+        folderId: 'F-old',
+        modules: ['m-old'],
+        lastDate: 1111,
+        _stub: true,
+    })
+    const chats = [placeholder]
+    const restored = blankChat({
+        id: 'target-meta',
+        name: 'StaleServerName',
+        folderId: 'F-old',
+        modules: ['m-old'],
+        lastDate: 555,
+        message: [{ role: 'char', data: 'restored' }],
+    })
+    let releaseFetch!: () => void
+    const fetchGate = new Promise<void>((r) => { releaseFetch = r })
+    let fetchParked!: () => void
+    const waitFetchParked = new Promise<void>((r) => { fetchParked = r })
+    fetchChatContentDelta.mockImplementationOnce(async () => {
+        fetchParked()
+        await fetchGate
+        return { chat: restored, deltaBase: null }
+    })
+    let paint!: FrameRequestCallback
+    const frame = new Promise<void>(resolve => {
+        vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { paint = callback; resolve(); return 1 })
+    })
+    try {
+        const hydration = ensureChatHydrated(chats, 0, 'char-meta')
+        await waitFetchParked
+        placeholder.name = 'RenamedDuringHydration'
+        placeholder.folderId = 'F-moved'
+        delete (placeholder as any).modules
+        placeholder.lastDate = 9999
+        releaseFetch()
+        await frame
+        paint(0)
+        const installed = (await hydration)!
+        expect(installed.name).toBe('RenamedDuringHydration')
+        expect(installed.folderId).toBe('F-moved')
+        expect('modules' in installed).toBe(true)
+        expect(installed.modules).toBeNull()
+        expect(installed.lastDate).toBe(9999)
+        const stub = JSON.parse(JSON.stringify(chatToStub(installed)))
+        expect('modules' in stub).toBe(true)
+        expect(stub.modules).toBeNull()
+        expect(stub.folderId).toBe('F-moved')
+    } finally { vi.unstubAllGlobals() }
+})
+
+test('forceReloadChatFromServer awaits in-flight save, clears streaming flags, updates digest & clears conflict', async () => {
+    const { saveChatToServer, forceReloadChatFromServer } = await import('./chatStorage')
+    const { chatSyncConflicts, recordChatSyncConflict, resetChatSyncConflicts } = await import('../status/chatSyncConflict')
+    const { getSyncedChatBodyDigest, computeClientChatBodyDigest } = await import('./chatBodyDigest')
+    const { get } = await import('svelte/store')
+
+    resetChatSyncConflicts()
+    const liveChat = blankChat({
+        id: 'reload-1',
+        name: 'My Chat',
+        message: [{ role: 'user', data: 'local-dirty', chatId: 'm1' }],
+    })
+    mockDb.value = {
+        characters: [{ chaId: 'char-r', chats: [liveChat] }],
+    }
+
+    let releaseSave!: () => void
+    const saveGate = new Promise<void>((r) => { releaseSave = r })
+    let saveEntered!: () => void
+    const waitSaveEntered = new Promise<void>((r) => { saveEntered = r })
+    saveChatContentDelta.mockImplementationOnce(async () => {
+        saveEntered()
+        await saveGate
+        return 'ok'
+    })
+
+    const serverChat = blankChat({
+        id: 'reload-1',
+        name: 'Server Name',
+        isStreaming: true,
+        activeStreamingDisplayOptimizationMode: 'fast',
+        message: [{ role: 'user', data: 'server-truth', chatId: 'm1' }],
+    })
+    fetchChatContentDelta.mockResolvedValueOnce({ chat: serverChat, deltaBase: null })
+
+    recordChatSyncConflict({
+        chaId: 'char-r',
+        chatId: 'reload-1',
+        kind: 'conflicting-append',
+        conflictIds: ['m1'],
+        missingRefIds: [],
+        message: 'conflict',
+        detectedAt: Date.now(),
+    })
+
+    // Start an in-flight save, then call forceReloadChatFromServer
+    const saveP = saveChatToServer('char-r', 0, 'reload-1', liveChat)
+    await waitSaveEntered
+
+    const fetchCallsBefore = fetchChatContentDelta.mock.calls.length
+    const reloadP = forceReloadChatFromServer('char-r', 'reload-1')
+    await new Promise((r) => setTimeout(r, 0))
+    // Must NOT start fetching while saveChat is still in flight (W5 Guardrail 1D#1)
+    expect(fetchChatContentDelta.mock.calls.length).toBe(fetchCallsBefore)
+
+    releaseSave()
+    await saveP
+    expect(await reloadP).toBe(true)
+
+    const installed = mockDb.value.characters[0].chats[0]
+    expect(installed.message[0].data).toBe('server-truth')
+    expect(installed.isStreaming).toBe(false)
+    expect(installed.activeStreamingDisplayOptimizationMode).toBeUndefined()
+    expect(getSyncedChatBodyDigest('char-r', 'reload-1')).toBe(computeClientChatBodyDigest(installed))
+    expect(get(chatSyncConflicts).size).toBe(0)
+})
+
+test.each(['pending', 'acknowledged'])('force reload leaves the original intact when a newer save is %s', async (saveStatus) => {
+    const { saveChatToServer, forceReloadChatFromServer, isHydrating } = await import('./chatStorage')
+    const { getSyncedChatBodyDigest, computeClientChatBodyDigest } = await import('./chatBodyDigest')
+    const chaId = 'char-reload-race'
+    const chatId = `reload-${saveStatus}`
+    const live = blankChat({ id: chatId, message: [{ role: 'user', data: 'new text', chatId: 'm1' }] })
+    const stale = blankChat({ id: chatId, message: [{ role: 'user', data: 'old text', chatId: 'm1' }] })
+    mockDb.value = { characters: [{ chaId, chats: [live] }] }
+
+    let finishFetch!: () => void
+    const fetchGate = new Promise<void>(resolve => { finishFetch = resolve })
+    let beginFetch!: () => void
+    const fetchStarted = new Promise<void>(resolve => { beginFetch = resolve })
+    fetchChatContentDelta.mockImplementationOnce(async () => {
+        beginFetch()
+        await fetchGate
+        return { chat: stale, deltaBase: null }
+    })
+    const reload = forceReloadChatFromServer(chaId, chatId, () => true)
+    await fetchStarted
+    expect(isHydrating(chaId, chatId)).toBe(false)
+
+    let finishSave!: () => void
+    const saveGate = new Promise<void>(resolve => { finishSave = resolve })
+    let beginSave!: () => void
+    const saveStarted = new Promise<void>(resolve => { beginSave = resolve })
+    saveChatContentDelta.mockImplementationOnce(async () => {
+        beginSave()
+        await saveGate
+        return 'ok'
+    })
+    const saving = saveChatToServer(chaId, 0, chatId, live)
+    await saveStarted
+    if (saveStatus === 'acknowledged') {
+        finishSave()
+        await saving
+    }
+    finishFetch()
+    try {
+        expect(await reload).toBe(false)
+        expect(mockDb.value.characters[0].chats[0]).toBe(live)
+    } finally {
+        finishSave()
+        await saving
+    }
+    expect(getSyncedChatBodyDigest(chaId, chatId)).toBe(computeClientChatBodyDigest(live))
 })

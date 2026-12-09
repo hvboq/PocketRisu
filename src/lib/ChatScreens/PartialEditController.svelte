@@ -1,6 +1,6 @@
 <script lang="ts">
     import { CheckIcon, XIcon } from '@lucide/svelte';
-    import { createEventDispatcher, onDestroy } from 'svelte';
+    import { onDestroy } from 'svelte';
     import { DBState, holdChatEditorOverlay } from 'src/ts/stores.svelte';
     import { language } from 'src/lang';
     import { 
@@ -20,6 +20,8 @@
         dragEditEnabled?: boolean;
         translatedView?: boolean;
         getTranslationEditContext?: () => Promise<{ key: string; data: string } | null>;
+        holdRecovery?: () => (() => void) | undefined;
+        onSave: (newData: string, target: PartialEditTarget, translationKey?: string) => boolean | Promise<boolean>;
     }
 
     let {
@@ -30,11 +32,9 @@
         dragEditEnabled = false,
         translatedView = false,
         getTranslationEditContext,
+        holdRecovery,
+        onSave,
     }: Props = $props();
-
-    const dispatch = createEventDispatcher<{
-        save: { newData: string; target: 'original' | 'translation'; translationKey?: string };
-    }>();
 
     // Min drag selection length
     const MIN_DRAG_SELECTION_LENGTH = 5;
@@ -44,6 +44,8 @@
     let textareaRef: HTMLTextAreaElement | null = $state(null);
 
     let isConfirmingDelete = $state(false);
+    let saving = $state(false);
+    let saveFailed = $state(false);
 
     // Unified matching state: tracks both edit and delete operations
     type MatchingMode = 'edit' | 'delete' | null;
@@ -77,7 +79,9 @@
 
     function resetMatchingState() {
         matchingRequestId += 1;
+        matchingPending = false;
         matchingState = createMatchingState();
+        saveFailed = false;
     }
 
     let showMatchFailedModal = $state(false);
@@ -85,8 +89,16 @@
     // Any of the modals below is open. While it is, the chat layer is lifted
     // above the docked sidebar (see ChatScreen).
     const modalOpen = $derived(isEditing || isConfirmingDelete || showMatchFailedModal || matchingState.mode !== null);
+    let matchingPending = $state(false);
+    let releaseMatchingRecovery: (() => void) | undefined;
     $effect(() => {
         if (modalOpen) return holdChatEditorOverlay();
+    });
+    $effect(() => {
+        if (!modalOpen && !matchingPending) {
+            releaseMatchingRecovery?.();
+            releaseMatchingRecovery = undefined;
+        }
     });
 
     const SELECTOR = EDITABLE_BLOCK_SELECTORS.join(', ');
@@ -246,13 +258,20 @@
         if (!elementOrText || !messageData) return;
 
         const requestId = ++matchingRequestId;
+        releaseMatchingRecovery ??= holdRecovery?.();
+        matchingPending = true;
 
         // Set matching options based on mode
         const options = mode === 'edit' 
             ? { extendToEOL: false, snapStartToPrevEOL: false }
             : { extendToEOL: true, snapStartToPrevEOL: true };
 
-        const translationContext = await getTranslationContextIfNeeded();
+        let translationContext: Awaited<ReturnType<typeof getTranslationContextIfNeeded>>;
+        try {
+            translationContext = await getTranslationContextIfNeeded();
+        } finally {
+            if (requestId === matchingRequestId) matchingPending = false;
+        }
         if (requestId !== matchingRequestId) return;
 
         const sourceType: PartialEditTarget = translationContext ? 'translation' : 'original';
@@ -358,22 +377,31 @@
         resetMatchingState();
     }
 
-    // Save edited text
-    function handleSave() {
+    async function saveEdit(newData: string) {
+        if (saving) return false;
+        saving = true;
+        saveFailed = false;
+        try {
+            if (await onSave(newData, matchingState.sourceType, matchingState.translationKey ?? undefined)) return true;
+        } catch (error) {
+            console.error('Partial edit save failed', error);
+        } finally {
+            saving = false;
+        }
+        saveFailed = true;
+        return false;
+    }
+
+    async function handleSave() {
         if (!matchingState.selectedRange) return;
 
         const newData = replaceRange(matchingState.sourceData, matchingState.selectedRange, editText);
-        dispatch('save', {
-            newData,
-            target: matchingState.sourceType,
-            translationKey: matchingState.translationKey ?? undefined,
-        });
-
-        closeEdit();
+        if (await saveEdit(newData)) closeEdit();
     }
 
     // Cancel editing
     function handleCancel() {
+        if (saving) return;
         if (matchingState.targetElement && matchingState.originalHTML) {
             matchingState.targetElement.innerHTML = matchingState.originalHTML;
         }
@@ -395,22 +423,18 @@
     }
 
     // Confirm deletion
-    function handleConfirmDelete() {
+    async function handleConfirmDelete() {
         if (!matchingState.selectedRange) return;
 
         let newData = replaceRange(matchingState.sourceData, matchingState.selectedRange, '');
         newData = newData.replace(/\n{3,}/g, '\n\n').trim();
 
-        dispatch('save', {
-            newData,
-            target: matchingState.sourceType,
-            translationKey: matchingState.translationKey ?? undefined,
-        });
-        closeDeleteConfirm();
+        if (await saveEdit(newData)) closeDeleteConfirm();
     }
 
     // Cancel deletion
     function handleCancelDelete() {
+        if (saving) return;
         closeDeleteConfirm();
     }
 
@@ -642,6 +666,7 @@
 
     // Cleanup on component unmount
     onDestroy(() => {
+        releaseMatchingRecovery?.();
         matchingRequestId += 1;
         if (blockButtonWrapper) {
             blockButtonWrapper.remove();
@@ -748,10 +773,14 @@
             <div class="partial-delete-preview">
                 {matchingState.selectedRange ? matchingState.sourceData.slice(matchingState.selectedRange.start, matchingState.selectedRange.end).slice(0, 200) : ''}{matchingState.selectedRange && matchingState.sourceData.slice(matchingState.selectedRange.start, matchingState.selectedRange.end).length > 200 ? '...' : ''}
             </div>
+            {#if saveFailed}
+                <p role="alert" class="text-red-400">{language.partialEdit.saveFailed}</p>
+            {/if}
             <div class="partial-edit-buttons">
                 <button
                     type="button"
                     class="partial-delete-confirm-btn"
+                    disabled={saving}
                     onclick={handleConfirmDelete}
                 >
                     <CheckIcon size={14} />
@@ -760,6 +789,7 @@
                 <button
                     type="button"
                     class="partial-edit-cancel-btn"
+                    disabled={saving}
                     onclick={handleCancelDelete}
                 >
                     <XIcon size={14} />
@@ -800,15 +830,20 @@
                 bind:this={textareaRef}
                 bind:value={editText}
                 class="partial-edit-textarea"
+                readonly={saving}
                 onkeydown={handleKeydown}
                 oninput={adjustHeight}
                 style:font-size="{0.875 * (DBState.db.zoomsize / 100)}rem"
                 style:line-height="{(DBState.db.lineHeight ?? 1.25) * (DBState.db.zoomsize / 100)}rem"
             ></textarea>
+            {#if saveFailed}
+                <p role="alert" class="text-red-400">{language.partialEdit.saveFailed}</p>
+            {/if}
             <div class="partial-edit-buttons">
                 <button
                     type="button"
                     class="partial-edit-save-btn"
+                    disabled={saving}
                     onclick={handleSave}
                     title="{language.partialEdit.saveShortcut}"
                 >
@@ -818,6 +853,7 @@
                 <button
                     type="button"
                     class="partial-edit-cancel-btn"
+                    disabled={saving}
                     onclick={handleCancel}
                     title="{language.partialEdit.cancelShortcut}"
                 >

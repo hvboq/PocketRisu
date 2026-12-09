@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 
 static void wait_for_enter(void) {
@@ -28,7 +29,7 @@ int wmain(void) {
     WCHAR *sep = wcsrchr(dir, L'\\');
     if (sep) *sep = L'\0';
 
-    SetConsoleTitleW(L"RisuAI NodeOnly");
+    SetConsoleTitleW(L"PocketRisu");
     if (!SetCurrentDirectoryW(dir)) {
         wprintf(L"[Error] Failed to set working directory (error %lu).\n",
                 GetLastError());
@@ -54,35 +55,60 @@ int wmain(void) {
     if (!validPort) wcscpy(port, L"6001");
     SetEnvironmentVariableW(L"PORT", port);
 
-    /* Verify bin\node.exe exists */
-    size_t bufCap = sizeof(buf) / sizeof(buf[0]);
-    int n = swprintf(buf, bufCap, L"%ls\\bin\\node.exe", dir);
-    if (n < 0 || (size_t)n >= bufCap) {
-        wprintf(L"[Error] Executable path is too long.\n");
-        wait_for_enter();
-        return 1;
+    /* Prefer Rust backend (bin\pocketrisu-server.exe) unless POCKETRISU_BACKEND=node */
+    WCHAR backend[32];
+    int useRust = 1;
+    DWORD backendLen = GetEnvironmentVariableW(L"POCKETRISU_BACKEND", backend, 32);
+    if (backendLen > 0 && backendLen < 32 && _wcsicmp(backend, L"node") == 0) {
+        useRust = 0;
     }
-    if (GetFileAttributesW(buf) == INVALID_FILE_ATTRIBUTES) {
-        wprintf(L"[Error] bin\\node.exe not found.\n");
-        wait_for_enter();
-        return 1;
+
+    int launchRust = 0;
+    size_t bufCap = sizeof(buf) / sizeof(buf[0]);
+    size_t cmdCap = sizeof(cmd) / sizeof(cmd[0]);
+    if (useRust) {
+        int rn = swprintf(buf, bufCap, L"%ls\\bin\\pocketrisu-server.exe", dir);
+        if (rn >= 0 && (size_t)rn < bufCap &&
+            GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
+            int cn = swprintf(cmd, cmdCap, L"\"%ls\\bin\\pocketrisu-server.exe\"", dir);
+            if (cn < 0 || (size_t)cn >= cmdCap) {
+                wprintf(L"[Error] Launch command line is too long.\n");
+                wait_for_enter();
+                return 1;
+            }
+            launchRust = 1;
+        }
+    }
+
+    if (!launchRust) {
+        /* Fallback: verify bin\node.exe exists and build node launch command */
+        int n = swprintf(buf, bufCap, L"%ls\\bin\\node.exe", dir);
+        if (n < 0 || (size_t)n >= bufCap) {
+            wprintf(L"[Error] Executable path is too long.\n");
+            wait_for_enter();
+            return 1;
+        }
+        if (GetFileAttributesW(buf) == INVALID_FILE_ATTRIBUTES) {
+            wprintf(L"[Error] bin\\node.exe not found.\n");
+            wait_for_enter();
+            return 1;
+        }
+        n = swprintf(cmd, cmdCap,
+                     L"\"%ls\\bin\\node.exe\" \"%ls\\server\\node\\server.cjs\"",
+                     dir, dir);
+        if (n < 0 || (size_t)n >= cmdCap) {
+            wprintf(L"[Error] Launch command line is too long.\n");
+            wait_for_enter();
+            return 1;
+        }
     }
 
     /* Open default browser */
-    n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
-    if (n >= 0 && (size_t)n < bufCap) {
-        ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
-    }
-
-    /* Launch: bin\node.exe server\node\server.cjs */
-    size_t cmdCap = sizeof(cmd) / sizeof(cmd[0]);
-    n = swprintf(cmd, cmdCap,
-                 L"\"%ls\\bin\\node.exe\" \"%ls\\server\\node\\server.cjs\"",
-                 dir, dir);
-    if (n < 0 || (size_t)n >= cmdCap) {
-        wprintf(L"[Error] Launch command line is too long.\n");
-        wait_for_enter();
-        return 1;
+    {
+        int n = swprintf(buf, bufCap, L"http://localhost:%ls", port);
+        if (n >= 0 && (size_t)n < bufCap) {
+            ShellExecuteW(NULL, L"open", buf, NULL, NULL, SW_SHOWNORMAL);
+        }
     }
 
     STARTUPINFOW si;

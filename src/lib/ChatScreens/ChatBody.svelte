@@ -5,14 +5,16 @@
     import { alertError } from "../../ts/alert"
     import { tick } from 'svelte'
     import { addMetadataToElement, getDistance, ParseMarkdown, postTranslationParse, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
-    import { getLLMCache, translateHTML } from "../../ts/translator/translator"
+    import { getLLMCache, translateHTML, type TranslationContext } from "../../ts/translator/translator"
+    import { resolveChatTarget, type ChatTarget } from "src/ts/process/sendTarget"
     import { getModuleAssets, getModules } from "src/ts/process/modules";
     import { getCurrentCharacter } from "src/ts/storage/database.svelte";
     import { getFileSrc, resolvePrioritizedAssetManifestNames } from "src/ts/globalApi.svelte";
     import { get } from "svelte/store";
-    import { doingChat } from "src/ts/process/generationState";
+    import { doingChat, isCharacterGenerating } from "src/ts/process/generationState";
 
     interface Props {
+        room?: ChatTarget
         character?: simpleCharacterArgument|string|null
         firstMessage?: boolean
         idx?: number
@@ -30,6 +32,7 @@
     }
 
     let {
+        room,
         character = null,
         idx = 0,
         firstMessage = false,
@@ -54,6 +57,7 @@
         charArg: string | simpleCharacterArgument
         chatID: number
         retranslate: boolean
+        context?: TranslationContext
         // A re-render caused by an edited translation cache keeps the current
         // content instead of flashing the loading spinner.
         preserveContent?: boolean
@@ -64,7 +68,25 @@
     let translationPendingCharArg:string|simpleCharacterArgument = null
     let translationPendingChatID: number | null = null
     let translationPendingRetranslate = false
+    let translationPendingContext: TranslationContext | undefined = undefined
     let translationActiveRequest: TranslationRequest | null = null
+
+    function captureTranslationContext(charArg: string | simpleCharacterArgument): TranslationContext {
+        if (room) {
+            const loc = resolveChatTarget(room)
+            if (loc) return { char: loc.char, chat: loc.chat }
+        }
+        const charId = typeof charArg === 'object'
+            ? charArg?.chaId
+            : (typeof charArg === 'string' && charArg ? charArg : (typeof character === 'object' ? character?.chaId : undefined))
+        const resolvedChar = charId
+            ? DBState.db.characters.find((c) => c?.chaId === charId)
+            : getCurrentCharacter()
+        return {
+            char: resolvedChar ?? undefined,
+            chat: resolvedChar?.chats?.[resolvedChar.chatPage],
+        }
+    }
 
     const translationLoadingHTML = `<div style="display:flex;justify-content:center;align-items:center;height:48px;"><div style="animation: spin 1s linear infinite; border-radius: 50%; height: 32px; width: 32px; border: 2px solid #3b82f6; border-top: 2px solid transparent;"></div></div><style>@keyframes spin { to { transform: rotate(360deg); } }</style>`
 
@@ -74,6 +96,8 @@
 
     const isSameTranslationTarget = (a: TranslationRequest | null, b: TranslationRequest | null) => {
         return !!a && !!b && a.data === b.data && a.chatID === b.chatID && isEqual(a.charArg, b.charArg)
+            && a.context?.char?.chaId === b.context?.char?.chaId
+            && a.context?.chat?.id === b.context?.chat?.id
     }
 
     const shouldQueueTranslation = (request: TranslationRequest, existing: TranslationRequest | null) => {
@@ -95,6 +119,7 @@
             charArg: translationPendingCharArg,
             chatID: translationPendingChatID,
             retranslate: translationPendingRetranslate,
+            context: translationPendingContext,
         }
     }
 
@@ -108,6 +133,7 @@
         translationPendingCharArg = request.charArg
         translationPendingChatID = request.chatID
         translationPendingRetranslate = request.retranslate
+        translationPendingContext = request.context
     }
 
     const takePendingTranslation = () => {
@@ -116,6 +142,7 @@
         translationPendingCharArg = null
         translationPendingChatID = null
         translationPendingRetranslate = false
+        translationPendingContext = undefined
         return queued
     }
 
@@ -124,18 +151,18 @@
 
         if(DBState.db.translatorType === 'llm' && DBState.db.translateBeforeHTMLFormatting){
             await sleep(100)
-            const translatedData = await translateHTML(request.data, false, request.charArg, request.chatID, request.retranslate)
-            const marked = await ParseMarkdown(translatedData, request.charArg, mode, request.chatID, getCbsCondition())
+            const translatedData = await translateHTML(request.data, false, request.charArg, request.chatID, request.retranslate, request.context)
+            const marked = await ParseMarkdown(translatedData, request.charArg, mode, request.chatID, getCbsCondition(), request.context?.chat)
             transResult = marked
         }
         else if(!DBState.db.legacyTranslation){
-            const marked = await ParseMarkdown(request.data, request.charArg, 'pretranslate', request.chatID, getCbsCondition())
-            const translated = await postTranslationParse(await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate))
+            const marked = await ParseMarkdown(request.data, request.charArg, 'pretranslate', request.chatID, getCbsCondition(), request.context?.chat)
+            const translated = await postTranslationParse(await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate, request.context))
             transResult = translated
         }
         else{
-            const marked = await ParseMarkdown(request.data, request.charArg, mode, request.chatID, getCbsCondition())
-            const translated = await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate)
+            const marked = await ParseMarkdown(request.data, request.charArg, mode, request.chatID, getCbsCondition(), request.context?.chat)
+            const translated = await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate, request.context)
             transResult = translated
         }
 
@@ -161,7 +188,13 @@
             // rendered text for the spinner each time is the flicker of #21,
             // so the spinner then only fills an empty slot. A translation the
             // user asked for, or one outside streaming, shows it as upstream.
-            if (DBState.db.showTranslationLoading && !request.preserveContent && (!hasRenderableResult(lastParsed) || request.retranslate || !get(doingChat))) {
+            const targetChaId = request.context?.char?.chaId
+                ?? (typeof request.charArg === 'object' ? request.charArg?.chaId : request.charArg)
+                ?? (typeof character === 'object' ? character?.chaId : character)
+            const isCharGenerating = targetChaId
+                ? isCharacterGenerating(targetChaId)
+                : get(doingChat)
+            if (DBState.db.showTranslationLoading && !request.preserveContent && (!hasRenderableResult(lastParsed) || request.retranslate || !isCharGenerating)) {
                 lastParsed = translationLoadingHTML
             }
             // Leave the $derived sync section before writing bound state (state_unsafe_mutation)
@@ -199,6 +232,7 @@
                 translationPendingCharArg = null
                 translationPendingChatID = null
                 translationPendingRetranslate = false
+                translationPendingContext = undefined
             }
         })()
 
@@ -229,6 +263,7 @@
         translated;
         retranslate;
         const preservePendingContent = lastRenderedRevision !== null && requestedRevision !== lastRenderedRevision
+        const capturedContext = captureTranslationContext(charArg)
         let lastParsedQueue = ''
         let mode = 'notrim' as const
         try {
@@ -243,10 +278,10 @@
                     if(DBState.db.autoTranslate && DBState.db.translator){
                         if(DBState.db.autoTranslateCachedOnly && DBState.db.translatorType === 'llm'){
                             const cache = DBState.db.translateBeforeHTMLFormatting
-                            ? await getLLMCache(data)
+                            ? await getLLMCache(data, false, capturedContext)
                             : !DBState.db.legacyTranslation
-                            ? await getLLMCache(await ParseMarkdown(data, charArg, 'pretranslate', chatID, getCbsCondition()))
-                            : await getLLMCache(await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition()))
+                            ? await getLLMCache(await ParseMarkdown(data, charArg, 'pretranslate', chatID, getCbsCondition(), capturedContext.chat), false, capturedContext)
+                            : await getLLMCache(await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition(), capturedContext.chat), false, capturedContext)
                   
                             translateText = cache !== null
                         }
@@ -277,6 +312,7 @@
                     charArg,
                     chatID,
                     retranslate,
+                    context: capturedContext,
                     preserveContent: preservePendingContent,
                 }
                 
@@ -296,7 +332,7 @@
                 return transResult
             }
             else{
-                const marked = await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition())
+                const marked = await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition(), capturedContext.chat)
                 lastParsedQueue = marked
                 lastCharArg = charArg
                 return marked

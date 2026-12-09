@@ -138,7 +138,7 @@
             const isRerollTarget = i === lastRealCharIdx;
             const activeStreamingMessage = i === activeStreamingIndex && message.role === 'char';
             const hashMessageData = activeStreamingMessage ? '' : message.data;
-            let hashd = hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + (message.swipeId ?? 0).toString() + (message.swipes?.length ?? 0).toString();
+            let hashd = currentCharacter.chaId + currentChat.id + message.role + hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + (message.swipeId ?? 0).toString() + (message.swipes?.length ?? 0).toString();
             const currentHash = hashCode(hashd);
             currentHashes.add(currentHash);
             if(!hashes.has(currentHash)){
@@ -148,6 +148,9 @@
                 const inst = mount(Chat, {
                     target: b,
                     props: {
+                        room: { chaId: currentCharacter.chaId, chatId: currentChat.id },
+                        messageId: message.chatId,
+                        originalMessage: message,
                         message: message.data,
                         isLastMemory: false,
                         idx: i,
@@ -211,7 +214,7 @@
     };
 
     onDestroy(() => {
-        console.log('Unmounting Chats');
+        clearTimeout(scrollTimer)
         hashes.clear();
         mountInstances.forEach((inst) => {
             unmount(inst);
@@ -243,6 +246,7 @@
         scrollLatestIntoChatScreen();
     }
 
+    let scrollTimer: ReturnType<typeof setTimeout>
     let previousLength = 0;
     let previousChatRoomId: string | null = null;
 
@@ -254,13 +258,15 @@
         const currentChatRoomId = getCurrentChatRoomId();
         const isSameChat = currentChatRoomId === previousChatRoomId;
 
+        if (!isSameChat) { clearTimeout(scrollTimer); hasNewUnreadMessage = false }
         // Only auto-scroll if it's the same chat and new messages were added
         if(isSameChat && messages.length > previousLength){
             const lastMsg = messages[messages.length - 1];
             if(lastMsg && lastMsg.role === 'char' && DBState.db.autoScrollToNewMessage){
                 if(wasAtBottom || DBState.db.alwaysScrollToNewMessage){
-                    setTimeout(() => {
-                        scrollLatestIntoChatScreen();
+                    clearTimeout(scrollTimer)
+                    scrollTimer = setTimeout(() => {
+                        if (getCurrentChatRoomId() === currentChatRoomId && chatBody?.isConnected) scrollLatestIntoChatScreen();
                     }, 700);
                 } else {
                     hasNewUnreadMessage = true;

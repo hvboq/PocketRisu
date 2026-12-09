@@ -5,9 +5,9 @@ const https = require('https');
 const path = require('path');
 const net = require('net');
 const compression = require('compression');
-const { messageFingerprints, prefixFingerprint } = require('./chatFingerprint.cjs');
+const { messageFingerprints, prefixFingerprint, chatMetadataFingerprint } = require('./chatFingerprint.cjs');
 const htmlparser = require('node-html-parser');
-const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync } = require('fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync, openSync, closeSync, readSync, writeSync } = require('fs');
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
@@ -38,12 +38,18 @@ const {
     encodeRisuSaveLegacy,
     calculateHash,
     normalizeJSON,
+    canonicalizeJsonForHash,
+    stripChatStubFieldsForHash,
+    computeChatContentHash,
+    computeLegacyFullChatHash,
+    computeLegacyBodyChatHash,
     normalizeForwardHeaders,
     hasRemoteBlocks,
     timingSafeStringEqual,
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
+    isPlainRecordObject,
 } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
@@ -93,10 +99,52 @@ let dbCache = {};
 let saveTimers = {};
 const SAVE_INTERVAL = 5000;
 let fullChatStore = null; // Map<chaId, Map<chatId, chatObject>> — lazy-initialized
+const chatFingerprintSidecar = new Map(); // "${chaId}\0${chatId}" -> { chatRef, fps, totalFp, metaFp }
+
+function chatSidecarKey(chaId, chatId) {
+    return `${chaId}\0${chatId}`;
+}
+
+function invalidateChatFingerprintSidecar(chaId, chatId) {
+    if (!chaId || !chatId) return;
+    chatFingerprintSidecar.delete(chatSidecarKey(chaId, chatId));
+}
+
+function invalidateChatFingerprintSidecarForChar(chaId) {
+    if (!chaId) return;
+    const prefix = `${chaId}\0`;
+    for (const k of chatFingerprintSidecar.keys()) {
+        if (k.startsWith(prefix)) chatFingerprintSidecar.delete(k);
+    }
+}
+
+function getServerChatFingerprints(chaId, chatId, chat) {
+    if (!chat || typeof chat !== 'object' || !Array.isArray(chat.message)) return null;
+    if (isColdStorageChat(chat)) {
+        if (chaId && chatId) invalidateChatFingerprintSidecar(chaId, chatId);
+        return null;
+    }
+    const key = chaId && chatId ? chatSidecarKey(chaId, chatId) : null;
+    if (key) {
+        const existing = chatFingerprintSidecar.get(key);
+        if (existing && existing.chatRef === chat && existing.fps.length === chat.message.length) {
+            return existing;
+        }
+    }
+    const fps = messageFingerprints(chat.message);
+    const totalFp = prefixFingerprint(fps, fps.length);
+    const metaFp = chatMetadataFingerprint(chat);
+    const entry = { chatRef: chat, fps, totalFp, metaFp };
+    if (key) {
+        chatFingerprintSidecar.set(key, entry);
+    }
+    return entry;
+}
 // chaId → archivedAt of characters activated in this process whose return to
 // `characters` the client has not saved yet. Their chats live only in
 // fullChatStore until then, so initChatStore carries them over (see there).
 const pendingActivations = new Map();
+const pendingActivationSlots = new Map();
 const databasePatchHashCache = createPatchHashCache(calculateHash);
 
 // ETag for database.bin
@@ -104,6 +152,10 @@ let dbEtag = null;
 
 function computeBufferEtag(buffer) {
     return nodeCrypto.createHash('md5').update(buffer).digest('hex');
+}
+
+function translationCacheEtag(value) {
+    return value === null ? 'missing' : computeBufferEtag(value);
 }
 
 function computeDatabaseEtagFromObject(databaseObject) {
@@ -153,6 +205,14 @@ const assetManifestStore = createAssetManifestStore(sqliteDb, {
 // triggering response. Record the latest failure here and surface it on the
 // next /api/patch response. Cleared on next successful persist.
 let lastPersistFailure = null;
+let rootPersistFailure = null;
+
+function isGenericKeyPersistSource(source) {
+    return typeof source === 'string'
+        && source.startsWith('patch:')
+        && source !== 'patch:plugin-storage'
+        && source !== 'patch:database/database.bin';
+}
 
 function recordPersistFailure(error, source) {
     const message = String(error?.message || error || 'unknown error');
@@ -160,6 +220,19 @@ function recordPersistFailure(error, source) {
     // Preserve timestamp when the failure is identical to the last one — every
     // debounce cycle re-records the same failure, and clients dedupe by ts.
     // Without this guard a fresh ts every 5s would re-fire the toast.
+    if (!isGenericKeyPersistSource(source)) {
+        if (!rootPersistFailure
+            || rootPersistFailure.source !== source
+            || rootPersistFailure.message !== message
+            || rootPersistFailure.attemptedSize !== attemptedSize) {
+            rootPersistFailure = {
+                timestamp: Date.now(),
+                message,
+                attemptedSize,
+                source,
+            };
+        }
+    }
     if (lastPersistFailure
         && lastPersistFailure.source === source
         && lastPersistFailure.message === message
@@ -175,11 +248,18 @@ function recordPersistFailure(error, source) {
 }
 
 function clearPersistFailure() {
+    rootPersistFailure = null;
     lastPersistFailure = null;
 }
 
+function clearPersistFailureForSource(source) {
+    if (lastPersistFailure && lastPersistFailure.source === source) {
+        lastPersistFailure = rootPersistFailure;
+    }
+}
+
 function currentPersistWarning() {
-    return lastPersistFailure;
+    return lastPersistFailure || rootPersistFailure;
 }
 
 // ─── Server-side database backup (DB-only snapshots) ────────────────────────
@@ -385,9 +465,7 @@ function createBackupAndRotate({ force = false } = {}) {
 let dbFlushInFlight = null;
 
 async function flushPendingDb(source = 'flush') {
-    // /api/read and export flush outside the storage queue. A flush that
-    // finds the timer already taken must wait for that write: a cold load
-    // right after would otherwise read the disk from before it.
+    // Callers serialize flushes with chat and root updates using the storage queue.
     while (dbFlushInFlight) await dbFlushInFlight.catch(() => {});
     if (!saveTimers[DB_HEX_KEY]) return;
     const flush = writePendingDb(source);
@@ -399,30 +477,60 @@ async function flushPendingDb(source = 'flush') {
     }
 }
 
-async function writePendingDb(source = 'flush') {
+async function writePendingDb(source = 'flush', patchedDb, removedUnlisted) {
     clearTimeout(saveTimers[DB_HEX_KEY]);
     delete saveTimers[DB_HEX_KEY];
     const cold = !dbCache[DB_HEX_KEY];
     let didPersist = false;
     try {
         if (dbCache[DB_HEX_KEY]) {
-            await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin');
+            await persistDbCacheWithChats(DB_HEX_KEY, 'database/database.bin', patchedDb, removedUnlisted);
             didPersist = true;
         } else if (fullChatStore && fullChatStore.size > 0) {
+            ensureObligationsLoaded();
             // No stripped cache but chat store has data — merge and persist directly
             const raw = kvGet('database/database.bin');
             if (raw) {
-                const dbObj = normalizeJSON(await decodeRisuSave(raw));
+                const rawDecoded = await decodeRisuSave(raw);
+                if (!isPlainRecordObject(rawDecoded)) {
+                    throw new Error('Decoded database is not an object');
+                }
+                const dbObj = normalizeJSON(rawDecoded);
                 const fullDb = hydrateDatabaseForDisk(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
                 const encoded = Buffer.from(encodeRisuSaveLegacy(fullDb));
+                const prevCommitted = committedChatsLoaded ? committedChatIds : extractCommittedChatIds(dbObj);
+                const { nextCommitted, nextUnlisted, nextDeleted } = computeRootCommitObligations(
+                    fullDb,
+                    prevCommitted,
+                    unlistedChatPosts,
+                    deletedChatIds,
+                    Date.now(),
+                );
+                const retiredBodyKeys = [];
+                for (const [k, post] of unlistedChatPosts) {
+                    if (!nextUnlisted.has(k)) {
+                        retiredBodyKeys.push(unlistedChatBodyKey(post.chaId, post.chatId));
+                    }
+                }
                 try {
-                    kvSet('database/database.bin', encoded);
+                    sqliteDb.transaction(() => {
+                        kvSet('database/database.bin', encoded);
+                        syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                        for (const bodyKey of retiredBodyKeys) kvDel(bodyKey);
+                        syncObligationMapToDb(DELETED_CHAT_IDS_KEY, nextDeleted);
+                    })();
                 } catch (err) {
                     if (err && typeof err === 'object') {
                         try { err.attemptedSize = encoded.length; } catch {}
                     }
                     throw err;
                 }
+                committedChatIds = nextCommitted;
+                committedChatsLoaded = true;
+                replaceObligationMap(unlistedChatPosts, nextUnlisted);
+                replaceObligationMap(deletedChatIds, nextDeleted);
+                unlistedPostsLoadState = { status: 'loaded', error: null };
+                deletedChatsLoadState = { status: 'loaded', error: null };
                 didPersist = true;
             }
         }
@@ -452,6 +560,7 @@ async function writePendingDb(source = 'flush') {
 const PERSIST_RETRY_MS = process.env.POCKETRISU_PERSIST_RETRY_MS
     ? Number(process.env.POCKETRISU_PERSIST_RETRY_MS)
     : 30_000; // override for tests
+let testFailPostCommitOnce = process.env.NODE_ENV === 'test' && process.env.POCKETRISU_TEST_FAIL_POST_COMMIT_ONCE === '1';
 function retryDatabasePersistLater(source) {
     if (!dbCache[DB_HEX_KEY] || saveTimers[DB_HEX_KEY]) return;
     scheduleDatabasePersist(`${source}:retry`, PERSIST_RETRY_MS);
@@ -529,11 +638,20 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
     return true;
 }
 
-function invalidateDbCache() {
+function invalidateDbCache({ preserveObligations = false } = {}) {
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
+    chatFingerprintSidecar.clear();
+    committedChatIds = new Set();
+    committedChatsLoaded = false;
     pendingActivations.clear();
-    unlistedChatPosts.clear();
+    pendingActivationSlots.clear();
+    if (!preserveObligations) {
+        unlistedChatPosts.clear();
+        deletedChatIds.clear();
+        unlistedPostsLoadState = { status: 'unloaded', error: null };
+        deletedChatsLoadState = { status: 'unloaded', error: null };
+    }
     if (saveTimers[DB_HEX_KEY]) {
         clearTimeout(saveTimers[DB_HEX_KEY]);
         delete saveTimers[DB_HEX_KEY];
@@ -549,9 +667,18 @@ function assignMissingChatIds(dbObj) {
     for (const char of dbObj.characters) {
         if (!char?.chats) continue;
         for (const chat of char.chats) {
-            if (!chat || chat._stub || chat.id) continue;
-            chat.id = nodeCrypto.randomUUID();
-            changed = true;
+            if (!chat || typeof chat !== 'object') continue;
+            const isStub = chat._stub === true;
+            const hasMessage = Array.isArray(chat.message);
+            if (isStub && !hasMessage) continue;
+            if (isStub && hasMessage) {
+                delete chat._stub;
+                changed = true;
+            }
+            if (typeof chat.id !== 'string' || !chat.id) {
+                chat.id = nodeCrypto.randomUUID();
+                changed = true;
+            }
         }
     }
     return changed;
@@ -624,7 +751,11 @@ async function decodeDatabaseWithPersistentChatIds(raw, options = {}) {
         const fresh = kvGet('database/database.bin');
         if (fresh) raw = fresh;
     }
-    const dbObj = normalizeJSON(await decodeRisuSave(raw));
+    const rawDecoded = await decodeRisuSave(raw);
+    if (!isPlainRecordObject(rawDecoded)) {
+        throw new Error('Decoded database is not an object');
+    }
+    const dbObj = normalizeJSON(rawDecoded);
     let needsPersist = false;
 
     const hadMissingIds = assignMissingChatIds(dbObj);
@@ -742,9 +873,9 @@ function chatToStub(chat) {
     // Preserve key presence even when the value is null/undefined so the
     // round-trip distinguishes "user cleared" from "field absent". See
     // mergeChatStubWithFullChat — it relies on `in` semantics.
-    if ('lastDate' in chat) stub.lastDate = chat.lastDate;
-    if ('folderId' in chat) stub.folderId = chat.folderId;
-    if ('modules' in chat) stub.modules = chat.modules;
+    if ('lastDate' in chat) stub.lastDate = chat.lastDate ?? null;
+    if ('folderId' in chat) stub.folderId = chat.folderId ?? null;
+    if ('modules' in chat) stub.modules = chat.modules ?? null;
     return stub;
 }
 
@@ -757,79 +888,448 @@ function chatToStub(chat) {
  * Strip the `_stub` flag in place so subsequent reassemble passes don't
  * reproduce the hybrid on disk.
  */
-function initChatStore(dbObj) {
+function initChatStore(dbObj, { committedOverride = null, fallbackBodies = null } = {}) {
     const previous = fullChatStore;
     fullChatStore = new Map();
+    chatFingerprintSidecar.clear();
+    const nextCommitted = new Set();
+    if (Array.isArray(dbObj?.characters)) {
+        for (const char of dbObj.characters) {
+            if (!char?.chaId || !char.chats) continue;
+            const charChats = new Map();
+            for (const chat of char.chats) {
+                if (!chat) continue;
+                const isStub = chat._stub === true;
+                const hasMessage = Array.isArray(chat.message);
+                // Real stub (no payload) — fullChatStore tracks payloads only.
+                if (isStub && !hasMessage) continue;
+                // Hybrid: strip the corrupt _stub flag, keep the real chat.
+                if (isStub && hasMessage) {
+                    delete chat._stub;
+                }
+                if (!chat.id) {
+                    chat.id = nodeCrypto.randomUUID();
+                }
+                nextCommitted.add(`${char.chaId}\0${chat.id}`);
+                charChats.set(chat.id, chat);
+            }
+            if (charChats.size > 0) {
+                fullChatStore.set(char.chaId, charChats);
+            }
+        }
+    }
+    committedChatIds = committedOverride ?? nextCommitted;
+    committedChatsLoaded = true;
+    carryUnlistedChatPosts(previous, dbObj, fallbackBodies);
     carryPendingActivations(previous, dbObj);
-    if (!dbObj?.characters) return;
+}
+
+// Chat bodies posted while the database is not yet committed on disk: a chat
+// (or a character) created on the client reaches the server before the root
+// commit persists it. Every store rebuild keeps only listed chats, and disk
+// has no copy of these, so carry them across until committed.
+const unlistedChatPosts = new Map(); // `${chaId}\0${chatId}` -> { chaId, chatId, at }
+const deletedChatIds = new Map(); // `${chaId}\0${chatId}` -> { chaId, chatId, at }
+let committedChatIds = new Set(); // `${chaId}\0${chatId}` from committed database.bin non-stub chats
+let committedChatsLoaded = false;
+let unlistedPostsLoadState = { status: 'unloaded', error: null };
+let deletedChatsLoadState = { status: 'unloaded', error: null };
+const UNLISTED_CHAT_POST_TTL_MS = 10 * 60 * 1000;
+const UNLISTED_CHAT_POSTS_KEY = 'config/unlisted-chat-posts';
+const UNLISTED_CHAT_BODY_PREFIX = 'config/unlisted-chat-body/';
+const DELETED_CHAT_IDS_KEY = 'config/deleted-chat-ids';
+const DELETED_CHAT_IDS_CAP = 256;
+
+function unlistedChatBodyKey(chaId, chatId) {
+    return `${UNLISTED_CHAT_BODY_PREFIX}${chaId}\0${chatId}`;
+}
+
+function replaceObligationMap(target, source) {
+    target.clear();
+    for (const [k, v] of source) {
+        target.set(k, { ...v });
+    }
+}
+
+function pruneDeletedChatIdsMap(deletedMap) {
+    if (deletedMap.size <= DELETED_CHAT_IDS_CAP) return deletedMap;
+    const sorted = Array.from(deletedMap.entries()).sort((a, b) => {
+        if (b[1].at !== a[1].at) return b[1].at - a[1].at;
+        return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+    const pruned = new Map();
+    for (const [k, v] of sorted.slice(0, DELETED_CHAT_IDS_CAP)) {
+        pruned.set(k, v);
+    }
+    return pruned;
+}
+
+function extractCommittedChatIds(dbObj) {
+    const out = new Set();
+    if (!Array.isArray(dbObj?.characters)) return out;
     for (const char of dbObj.characters) {
-        if (!char?.chaId || !char.chats) continue;
-        const charChats = new Map();
+        if (!char?.chaId || !Array.isArray(char.chats)) continue;
         for (const chat of char.chats) {
-            if (!chat) continue;
+            if (!chat || typeof chat !== 'object') continue;
             const isStub = chat._stub === true;
             const hasMessage = Array.isArray(chat.message);
-            // Real stub (no payload) — fullChatStore tracks payloads only.
             if (isStub && !hasMessage) continue;
-            // Hybrid: strip the corrupt _stub flag, keep the real chat.
-            if (isStub && hasMessage) {
-                delete chat._stub;
+            if (typeof chat.id === 'string' && chat.id) {
+                out.add(`${char.chaId}\0${chat.id}`);
             }
-            if (!chat.id) {
-                chat.id = nodeCrypto.randomUUID();
-            }
-            charChats.set(chat.id, chat);
-        }
-        if (charChats.size > 0) {
-            fullChatStore.set(char.chaId, charChats);
         }
     }
-    carryUnlistedChatPosts(previous, dbObj);
+    return out;
 }
 
-// Chat bodies posted while the database did not list the chat: a chat (or a
-// character) created on the client reaches the server before the patch that
-// adds its entry. Every store rebuild — a persist, a full write, a cold load —
-// keeps only listed chats, and disk has no copy of these, so carry them across
-// until the database lists them. A post the entry never follows (the chat was
-// deleted first) is forgotten after UNLISTED_CHAT_POST_TTL_MS.
-const unlistedChatPosts = new Map(); // `${chaId}\0${chatId}` → { chaId, chatId, at }
-const UNLISTED_CHAT_POST_TTL_MS = 10 * 60 * 1000;
-
-function isChatListed(dbObj, chaId, chatId) {
-    const char = Array.isArray(dbObj?.characters) ? dbObj.characters.find((c) => c?.chaId === chaId) : null;
-    return Array.isArray(char?.chats) && char.chats.some((chat) => chat?.id === chatId);
-}
-
-function recordChatPost(chaId, chatId) {
-    if (isChatListed(dbCache[DB_HEX_KEY], chaId, chatId)) return;
-    unlistedChatPosts.set(`${chaId}\0${chatId}`, { chaId, chatId, at: Date.now() });
-}
-
-// Once the database lists a posted chat, its body is persisted like any other
-// one. A delete that follows before the next rebuild must not find the post
-// still on record and carry the deleted body across it.
-function forgetListedChatPosts(dbObj) {
-    if (unlistedChatPosts.size === 0) return;
-    for (const [key, post] of unlistedChatPosts) {
-        if (isChatListed(dbObj, post.chaId, post.chatId)) unlistedChatPosts.delete(key);
+function parseObligationEntries(key, raw) {
+    let parsed;
+    try {
+        parsed = JSON.parse(Buffer.from(raw).toString('utf-8'));
+    } catch (err) {
+        throw new Error(`Corrupt ${key} row: invalid JSON (${err?.message || err})`);
     }
-}
-
-function carryUnlistedChatPosts(previous, dbObj) {
-    if (unlistedChatPosts.size === 0) return;
+    if (!Array.isArray(parsed)) {
+        throw new Error(`Corrupt ${key} row: expected JSON array`);
+    }
     const now = Date.now();
+    const out = new Map();
+    for (const item of parsed) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error(`Corrupt ${key} row: expected entry object`);
+        }
+        if (typeof item.chaId !== 'string' || !item.chaId) {
+            throw new Error(`Corrupt ${key} row: missing chaId`);
+        }
+        if (typeof item.chatId !== 'string' || !item.chatId) {
+            throw new Error(`Corrupt ${key} row: missing chatId`);
+        }
+        let at = now;
+        if (item.at !== undefined) {
+            if (typeof item.at !== 'number' || !Number.isFinite(item.at)) {
+                throw new Error(`Corrupt ${key} row: invalid timestamp`);
+            }
+            at = Math.trunc(item.at);
+        }
+        let hash = undefined;
+        if (item.hash !== undefined && item.hash !== null) {
+            if (typeof item.hash !== 'string' || !item.hash) {
+                throw new Error(`Corrupt ${key} row: invalid hash`);
+            }
+            hash = item.hash;
+        }
+        let archivedAt = undefined;
+        if (item.archivedAt !== undefined && item.archivedAt !== null) {
+            if (typeof item.archivedAt !== 'number' || !Number.isFinite(item.archivedAt)) {
+                throw new Error(`Corrupt ${key} row: invalid archivedAt`);
+            }
+            archivedAt = Math.trunc(item.archivedAt);
+        }
+        let archiveSlotIndex = undefined;
+        if (item.archiveSlotIndex !== undefined && item.archiveSlotIndex !== null) {
+            if (typeof item.archiveSlotIndex !== 'number' || !Number.isInteger(item.archiveSlotIndex) || item.archiveSlotIndex < 0) {
+                throw new Error(`Corrupt ${key} row: invalid archiveSlotIndex`);
+            }
+            archiveSlotIndex = item.archiveSlotIndex;
+        }
+        out.set(`${item.chaId}\0${item.chatId}`, {
+            chaId: item.chaId,
+            chatId: item.chatId,
+            at,
+            ...(hash ? { hash } : {}),
+            ...(archivedAt !== undefined ? { archivedAt } : {}),
+            ...(archiveSlotIndex !== undefined ? { archiveSlotIndex } : {}),
+        });
+    }
+    return out;
+}
+
+function loadSingleObligationMap(key, targetMap) {
+    try {
+        const raw = kvGet(key);
+        if (raw === null || raw === undefined) {
+            targetMap.clear();
+            return { status: 'loaded', error: null };
+        }
+        const parsed = parseObligationEntries(key, raw);
+        replaceObligationMap(targetMap, parsed);
+        return { status: 'loaded', error: null };
+    } catch (err) {
+        return { status: 'error', error: err?.message || String(err) };
+    }
+}
+
+function loadObligations() {
+    unlistedPostsLoadState = loadSingleObligationMap(UNLISTED_CHAT_POSTS_KEY, unlistedChatPosts);
+    deletedChatsLoadState = loadSingleObligationMap(DELETED_CHAT_IDS_KEY, deletedChatIds);
+}
+
+function ensureObligationsLoaded() {
+    let firstErr = null;
+    if (unlistedPostsLoadState.status !== 'loaded') {
+        unlistedPostsLoadState = loadSingleObligationMap(UNLISTED_CHAT_POSTS_KEY, unlistedChatPosts);
+        if (unlistedPostsLoadState.status === 'error' && !firstErr) {
+            firstErr = unlistedPostsLoadState.error;
+        }
+    }
+    if (deletedChatsLoadState.status !== 'loaded') {
+        deletedChatsLoadState = loadSingleObligationMap(DELETED_CHAT_IDS_KEY, deletedChatIds);
+        if (deletedChatsLoadState.status === 'error' && !firstErr) {
+            firstErr = deletedChatsLoadState.error;
+        }
+    }
+    if (firstErr) {
+        const err = new Error(firstErr);
+        err.httpStatus = 500;
+        throw err;
+    }
+}
+
+function syncObligationMapToDb(key, entriesMap) {
+    if (entriesMap.size === 0) {
+        kvDel(key);
+        return;
+    }
+    let values = Array.from(entriesMap.values());
+    if (key === DELETED_CHAT_IDS_KEY) {
+        values.sort((a, b) => {
+            if (b.at !== a.at) return b.at - a.at;
+            if (a.chaId !== b.chaId) return a.chaId < b.chaId ? -1 : 1;
+            return a.chatId < b.chatId ? -1 : a.chatId > b.chatId ? 1 : 0;
+        });
+        values = values.slice(0, DELETED_CHAT_IDS_CAP);
+    }
+    const payload = Buffer.from(JSON.stringify(values), 'utf-8');
+    kvSet(key, payload);
+}
+
+function extractCommittedChatHashes(dbObj, targetPosts) {
+    const out = new Map();
+    if (!targetPosts || targetPosts.size === 0 || !Array.isArray(dbObj?.characters)) return out;
+    let hasHashedTarget = false;
+    for (const post of targetPosts.values()) {
+        if (typeof post?.hash === 'string' && post.hash.length > 0) {
+            hasHashedTarget = true;
+            break;
+        }
+    }
+    if (!hasHashedTarget) return out;
+    for (const char of dbObj.characters) {
+        if (!char?.chaId || !Array.isArray(char.chats)) continue;
+        for (const chat of char.chats) {
+            if (!chat || typeof chat !== 'object') continue;
+            const isStub = chat._stub === true;
+            const hasMessage = Array.isArray(chat.message);
+            if (isStub && !hasMessage) continue;
+            if (typeof chat.id === 'string' && chat.id) {
+                const key = `${char.chaId}\0${chat.id}`;
+                const post = targetPosts.get(key);
+                if (typeof post?.hash === 'string' && post.hash.length > 0) {
+                    out.set(key, computeChatContentHash(chat));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function findRemovedUnlistedChats(previous, next) {
+    const removed = new Set();
+    if (unlistedChatPosts.size === 0 || previous?.characters === next?.characters) return removed;
+    const archived = new Set(archivedStubsOf(next).map((stub) => stub.chaId));
+    const isListed = (db, post) => (Array.isArray(db?.characters) ? db.characters : []).some(
+        (char) => char?.chaId === post.chaId && Array.isArray(char.chats)
+            && char.chats.some((chat) => chat?.id === post.chatId),
+    );
+    for (const [key, post] of unlistedChatPosts) {
+        if (!archived.has(post.chaId) && isListed(previous, post) && !isListed(next, post)) {
+            removed.add(key);
+        }
+    }
+    return removed;
+}
+
+function computeRootCommitObligations(fullDb, prevCommitted, prevUnlisted, prevDeleted, now, removedUnlisted) {
+    const nextCommitted = extractCommittedChatIds(fullDb);
+    const committedHashes = extractCommittedChatHashes(fullDb, prevUnlisted);
+
+    const nextUnlisted = new Map();
+    for (const [k, post] of prevUnlisted) {
+        if (removedUnlisted?.has(k)) continue;
+        const actualHash = committedHashes.get(k);
+        const expected = typeof post.hash === 'string' ? post.hash : '';
+        let committedMatches = false;
+        let nextPost = { ...post };
+        if (expected && actualHash !== undefined) {
+            if (expected.startsWith('v2:')) {
+                committedMatches = actualHash === expected;
+            } else {
+                const rawSnap = kvGet(unlistedChatBodyKey(post.chaId, post.chatId));
+                if (rawSnap) {
+                    let snapshot = null;
+                    try {
+                        snapshot = JSON.parse(Buffer.from(rawSnap).toString('utf-8'));
+                    } catch {
+                        snapshot = null;
+                    }
+                    if (snapshot && validateUnlistedChatSnapshot(snapshot, { ...post, hash: null })) {
+                        const expectedLegacyFull = computeLegacyFullChatHash(snapshot);
+                        const expectedLegacyBody = computeLegacyBodyChatHash(snapshot);
+                        if (expected === expectedLegacyFull || expected === expectedLegacyBody) {
+                            const upgradedHash = computeChatContentHash(snapshot);
+                            nextPost = { ...post, hash: upgradedHash };
+                            committedMatches = actualHash === upgradedHash;
+                        }
+                    }
+                }
+            }
+        }
+        if (!committedMatches) {
+            nextUnlisted.set(k, nextPost);
+            nextCommitted.delete(k);
+        }
+    }
+
+    const archivedChars = new Set(archivedStubsOf(fullDb).map((s) => s.chaId));
+    let nextDeleted = new Map();
+    for (const [k, entry] of prevDeleted) {
+        if (nextCommitted.has(k)) continue;
+        if (k.startsWith('*\0')) {
+            const cid = k.slice(2);
+            const suffix = `\0${cid}`;
+            let existsCommitted = false;
+            for (const ck of nextCommitted) {
+                if (ck.endsWith(suffix)) { existsCommitted = true; break; }
+            }
+            if (existsCommitted) continue;
+        }
+        nextDeleted.set(k, { ...entry });
+    }
+    for (const key of prevCommitted) {
+        if (!nextCommitted.has(key) && !nextUnlisted.has(key)) {
+            const sep = key.indexOf('\0');
+            if (sep > 0) {
+                const chaId = key.slice(0, sep);
+                const chatId = key.slice(sep + 1);
+                if (!archivedChars.has(chaId)) {
+                    nextDeleted.set(key, { chaId, chatId, at: now });
+                }
+            }
+        }
+    }
+    for (const key of removedUnlisted ?? []) {
+        const { chaId, chatId } = prevUnlisted.get(key);
+        nextDeleted.set(key, { chaId, chatId, at: now });
+    }
+    nextDeleted = pruneDeletedChatIdsMap(nextDeleted);
+    return { nextCommitted, nextUnlisted, nextDeleted };
+}
+
+function hasCommittedChat(committed, ownerCharId, chatId) {
+    if (typeof ownerCharId === 'string' && ownerCharId) {
+        return committed.has(`${ownerCharId}\0${chatId}`);
+    }
+    const suffix = `\0${chatId}`;
+    for (const key of committed) {
+        if (key.endsWith(suffix)) return true;
+    }
+    return false;
+}
+
+function hasDeletedChatEvidence(deleted, ownerCharId, chatId) {
+    if (typeof ownerCharId === 'string' && ownerCharId) {
+        return deleted.has(`${ownerCharId}\0${chatId}`);
+    }
+    const suffix = `\0${chatId}`;
+    let count = 0;
+    for (const key of deleted.keys()) {
+        if (key.endsWith(suffix) && !key.startsWith('*\0')) {
+            count += 1;
+            if (count > 1) return false;
+        }
+    }
+    return count === 1;
+}
+
+async function ensureCommittedChatIdsLoaded() {
+    if (committedChatsLoaded) return;
+    await ensureChatStore();
+    if (committedChatsLoaded) return;
+    const raw = kvGet(DB_BLOB_KEY);
+    if (!raw) {
+        committedChatIds = new Set();
+        committedChatsLoaded = true;
+        return;
+    }
+    const dbObj = await decodeRisuSave(raw);
+    committedChatIds = extractCommittedChatIds(dbObj);
+    committedChatsLoaded = true;
+}
+
+loadObligations();
+
+function validateUnlistedChatSnapshot(chat, post) {
+    if (!chat || typeof chat !== 'object' || Array.isArray(chat)) return false;
+    if (chat._stub === true || !Array.isArray(chat.message)) return false;
+    if (!post || typeof post.chatId !== 'string' || !post.chatId) return false;
+    if (typeof chat.id !== 'string' || chat.id !== post.chatId) return false;
+    const expected = typeof post.hash === 'string' ? post.hash : '';
+    if (!expected) return true;
+    if (expected.startsWith('v2:')) {
+        return computeChatContentHash(chat) === expected;
+    }
+    return computeLegacyFullChatHash(chat) === expected || computeLegacyBodyChatHash(chat) === expected;
+}
+
+function parseUnlistedChatSnapshot(rawSnap, post) {
+    if (!rawSnap) return null;
+    try {
+        const parsed = JSON.parse(Buffer.from(rawSnap).toString('utf-8'));
+        return validateUnlistedChatSnapshot(parsed, post) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function stageUnlistedFallbackBodies(nextUnlisted, dbObj) {
+    const fallbackBodies = new Map();
+    if (!nextUnlisted || nextUnlisted.size === 0) return fallbackBodies;
+    const archived = new Set(archivedStubsOf(dbObj).map((s) => s.chaId));
+    for (const [key, post] of nextUnlisted) {
+        if (archived.has(post.chaId)) continue;
+        const cached = fullChatStore?.get(post.chaId)?.get(post.chatId);
+        if (cached && validateUnlistedChatSnapshot(cached, post)) continue;
+        const parsed = parseUnlistedChatSnapshot(kvGet(unlistedChatBodyKey(post.chaId, post.chatId)), post);
+        if (parsed) fallbackBodies.set(key, parsed);
+    }
+    return fallbackBodies;
+}
+
+function carryUnlistedChatPosts(previous, dbObj, fallbackBodies = null) {
+    if (unlistedChatPosts.size === 0) return;
     // A deactivated character's chats are carryPendingActivations' business.
     const archived = new Set(archivedStubsOf(dbObj).map((s) => s.chaId));
     for (const [key, post] of unlistedChatPosts) {
-        if (now - post.at > UNLISTED_CHAT_POST_TTL_MS || isChatListed(dbObj, post.chaId, post.chatId)) {
-            unlistedChatPosts.delete(key);
+        if (archived.has(post.chaId)) continue;
+        let body = previous?.get(post.chaId)?.get(post.chatId);
+        if (body && !validateUnlistedChatSnapshot(body, post)) {
+            body = null;
+        }
+        if (!body) {
+            if (fallbackBodies !== null) {
+                body = fallbackBodies.get(key) || null;
+            } else {
+                body = parseUnlistedChatSnapshot(kvGet(unlistedChatBodyKey(post.chaId, post.chatId)), post);
+            }
+        }
+        if (!body) {
+            fullChatStore.get(post.chaId)?.delete(post.chatId);
+            invalidateChatFingerprintSidecar(post.chaId, post.chatId);
             continue;
         }
-        const body = previous?.get(post.chaId)?.get(post.chatId);
-        if (!body || archived.has(post.chaId)) continue;
         if (!fullChatStore.has(post.chaId)) fullChatStore.set(post.chaId, new Map());
         fullChatStore.get(post.chaId).set(post.chatId, body);
+        invalidateChatFingerprintSidecar(post.chaId, post.chatId);
     }
 }
 
@@ -847,10 +1347,14 @@ function carryPendingActivations(previous, dbObj) {
     for (const [chaId, archivedAt] of pendingActivations) {
         if (listed.has(chaId) || stubAt.get(chaId) !== archivedAt) {
             pendingActivations.delete(chaId);
+            pendingActivationSlots.delete(chaId);
             continue;
         }
         const chats = previous?.get(chaId);
-        if (chats) fullChatStore.set(chaId, chats);
+        if (chats) {
+            fullChatStore.set(chaId, chats);
+            invalidateChatFingerprintSidecarForChar(chaId);
+        }
     }
 }
 
@@ -863,7 +1367,27 @@ function carryPendingActivations(previous, dbObj) {
  * and the persist path refuses on its own when a row is unreadable.
  * Returns the database the store was built from.
  */
+function populateStoreWithUnlistedSnapshots(archived = new Set()) {
+    if (unlistedChatPosts.size === 0) return;
+    for (const post of unlistedChatPosts.values()) {
+        if (archived.has(post.chaId)) continue;
+        const parsed = parseUnlistedChatSnapshot(kvGet(unlistedChatBodyKey(post.chaId, post.chatId)), post);
+        if (!parsed) {
+            fullChatStore?.get(post.chaId)?.delete(post.chatId);
+            invalidateChatFingerprintSidecar(post.chaId, post.chatId);
+            continue;
+        }
+        if (!fullChatStore.has(post.chaId)) fullChatStore.set(post.chaId, new Map());
+        fullChatStore.get(post.chaId).set(post.chatId, parsed);
+        invalidateChatFingerprintSidecar(post.chaId, post.chatId);
+    }
+}
+
 async function initChatStoreFromDisk(dbObj) {
+    if (unlistedPostsLoadState.status !== 'loaded') {
+        loadObligations();
+    }
+    const rootCommitted = extractCommittedChatIds(dbObj);
     let db = dbObj;
     if (findUnmergedArchivedChats(dbObj).length > 0) {
         try {
@@ -872,7 +1396,9 @@ async function initChatStoreFromDisk(dbObj) {
             logger.warn(`[Archive] load: could not restore chats from archive rows: ${error?.message || error}`);
         }
     }
-    initChatStore(db);
+    initChatStore(db, { committedOverride: rootCommitted });
+    const archived = new Set(archivedStubsOf(db).map((s) => s.chaId));
+    populateStoreWithUnlistedSnapshots(archived);
     return db;
 }
 
@@ -902,6 +1428,14 @@ function stripDatabaseForClient(dbObj, { reconcileManifests = false } = {}) {
     }).db;
 }
 
+function stripDatabaseForClientStaged(dbObj, { reconcileManifests = false } = {}) {
+    const chatStripped = stripChatsFromDb(dbObj);
+    return stripAssetManifests(chatStripped, assetManifestStore, {
+        activate: reconcileManifests ? 'reconcile' : true,
+        stageOnly: true,
+    });
+}
+
 /** Rebuild the exact legacy shape before any database.bin disk write. */
 function hydrateDatabaseForDisk(clientDb) {
     const chatsHydrated = reassembleFullDb(clientDb);
@@ -922,8 +1456,8 @@ function mergeChatStubWithFullChat(stub, fullChat) {
     const merged = {
         ...fullChat,
         id: stub.id || fullChat.id || '',
-        name: stub.name,
     };
+    if ('name' in stub && stub.name !== undefined) merged.name = stub.name;
     // Defensive: never let `_stub: true` ride along on a merged chat. If
     // fullChat carries a stale flag (legacy disk corruption), the spread
     // would propagate the hybrid pattern back to disk and re-trigger the
@@ -933,9 +1467,9 @@ function mergeChatStubWithFullChat(stub, fullChat) {
     // meaning "user cleared this field" — overwrites fullChat. The previous
     // `!= null` check conflated "cleared" with "absent" and silently kept
     // stale folderId / modules on disk, producing orphan-folder chats.
-    if ('lastDate' in stub) merged.lastDate = stub.lastDate;
-    if ('folderId' in stub) merged.folderId = stub.folderId;
-    if ('modules' in stub) merged.modules = stub.modules;
+    if ('lastDate' in stub) merged.lastDate = stub.lastDate ?? null;
+    if ('folderId' in stub) merged.folderId = stub.folderId ?? null;
+    if ('modules' in stub) merged.modules = stub.modules ?? null;
     return merged;
 }
 
@@ -1044,7 +1578,7 @@ async function migrateRemoteBlocksIfNeeded() {
 
     // Reset in-memory caches whose contents were derived from the pre-migration
     // bytes — next reader recomputes from the migrated database.bin.
-    invalidateDbCache();
+    invalidateDbCache({ preserveObligations: true });
     dbEtag = null;
 
     const characterCount = Array.isArray(dbObj.characters) ? dbObj.characters.length : 0;
@@ -1068,7 +1602,14 @@ async function ensureChatStore() {
             if (fullChatStore) return;
             const raw = kvGet('database/database.bin');
             if (!raw) {
-                if (!fullChatStore) fullChatStore = new Map();
+                if (!fullChatStore) {
+                    fullChatStore = new Map();
+                    chatFingerprintSidecar.clear();
+                }
+                committedChatIds = new Set();
+                committedChatsLoaded = true;
+                ensureObligationsLoaded();
+                populateStoreWithUnlistedSnapshots();
                 return;
             }
             const dbObj = await decodeDatabaseWithPersistentChatIds(raw, {
@@ -1196,10 +1737,14 @@ function findStubFlagLossChats(fullDb) {
 // /api/patch responses for the client's save dashboard.
 let lastDbPersistMs = null;
 
-async function persistDbCacheWithChats(filePath, decodedKey) {
-    const strippedDb = dbCache[filePath];
+async function persistDbCacheWithChats(filePath, decodedKey, patchedDb, removedUnlisted) {
+    const strippedDb = patchedDb ?? dbCache[filePath];
     if (!strippedDb) return;
     const persistStartedAt = performance.now();
+    if (decodedKey === 'database/database.bin') {
+        ensureObligationsLoaded();
+        await ensureCommittedChatIdsLoaded();
+    }
     await ensureChatStore();
     let fullDb = hydrateDatabaseForDisk(strippedDb);
 
@@ -1217,7 +1762,7 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
                 + `would silently strip messages on disk. sample=[${sample}]`
             );
             recordPersistFailure(err, 'persistDbCacheWithChats:stub-flag-loss');
-            delete dbCache[filePath];
+            if (!patchedDb) delete dbCache[filePath];
             throw err;
         }
         // A character that came back from the archive without its chats
@@ -1232,31 +1777,62 @@ async function persistDbCacheWithChats(filePath, decodedKey) {
             } catch (error) {
                 const err = new Error(`persist aborted: a deactivated character's archive row is unreadable — ${error?.message || error}`);
                 recordPersistFailure(err, 'persistDbCacheWithChats:archive-unreadable');
-                delete dbCache[filePath];
+                if (!patchedDb) delete dbCache[filePath];
                 throw err;
             }
         }
     }
 
-    const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
-    try {
-        kvSet(decodedKey, data);
-    } catch (err) {
-        // Tag with BLOB size so the visibility layer can surface it to the user.
-        // The dominant failure mode (better-sqlite3 INT_MAX) is size-driven.
-        if (err && typeof err === 'object') {
-            try { err.attemptedSize = data.length; } catch {}
-        }
-        throw err;
-    }
-    // Refresh fullChatStore from the persisted snapshot so subsequent
-    // /api/chat-content GETs return the same metadata (folderId, modules)
-    // that just hit disk. Without this, PATCH-only clears of stub fields
-    // leave fullChatStore holding stale fullChat objects, and hydration
-    // would resurrect the cleared values until the next /api/read.
     if (decodedKey === 'database/database.bin') {
-        initChatStore(fullDb);
+        assignMissingChatIds(fullDb);
+    }
+    const data = Buffer.from(encodeRisuSaveLegacy(fullDb));
+    if (decodedKey === 'database/database.bin') {
+        const { nextCommitted, nextUnlisted, nextDeleted } = computeRootCommitObligations(
+            fullDb,
+            committedChatIds,
+            unlistedChatPosts,
+            deletedChatIds,
+            Date.now(),
+            removedUnlisted,
+        );
+        const retiredBodyKeys = [];
+        for (const [k, post] of unlistedChatPosts) {
+            if (!nextUnlisted.has(k)) {
+                retiredBodyKeys.push(unlistedChatBodyKey(post.chaId, post.chatId));
+            }
+        }
+        const fallbackBodies = stageUnlistedFallbackBodies(nextUnlisted, fullDb);
+        try {
+            sqliteDb.transaction(() => {
+                kvSet(decodedKey, data);
+                syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                for (const bodyKey of retiredBodyKeys) kvDel(bodyKey);
+                syncObligationMapToDb(DELETED_CHAT_IDS_KEY, nextDeleted);
+            })();
+        } catch (err) {
+            if (err && typeof err === 'object') {
+                try { err.attemptedSize = data.length; } catch {}
+            }
+            throw err;
+        }
+        replaceObligationMap(unlistedChatPosts, nextUnlisted);
+        replaceObligationMap(deletedChatIds, nextDeleted);
+        unlistedPostsLoadState = { status: 'loaded', error: null };
+        deletedChatsLoadState = { status: 'loaded', error: null };
+        initChatStore(fullDb, { fallbackBodies });
+        committedChatIds = nextCommitted;
+        committedChatsLoaded = true;
         lastDbPersistMs = Math.round(performance.now() - persistStartedAt);
+    } else {
+        try {
+            kvSet(decodedKey, data);
+        } catch (err) {
+            if (err && typeof err === 'object') {
+                try { err.attemptedSize = data.length; } catch {}
+            }
+            throw err;
+        }
     }
 }
 
@@ -1463,7 +2039,7 @@ app.post('/api/termux-notify', async (req, res) => {
     });
 });
 
-const RAW_BINARY_EXACT_PATHS = new Set(['/api/write', '/proxy', '/proxy2']);
+const RAW_BINARY_EXACT_PATHS = new Set(['/api/write', '/api/inlays/create', '/proxy', '/proxy2']);
 const RAW_BINARY_PREFIX_PATHS = ['/api/chat-content/', '/hub-proxy/'];
 app.use((req, res, next) => {
     const p = req.path;
@@ -2578,24 +3154,22 @@ function requestLocalTargetStream(targetUrl, arg) {
         }
 
         let settled = false;
-        let cleanupAbort = () => {};
         const finishReject = (error) => {
             if (settled) return;
             settled = true;
-            cleanupAbort();
             reject(error);
         };
 
         const req = client.request(parsedUrl, {
             method: arg.method,
-            headers
+            headers,
+            signal: arg.signal
         }, (res) => {
             if (settled) {
                 res.destroy();
                 return;
             }
             settled = true;
-            cleanupAbort();
             resolve({
                 status: res.statusCode || 502,
                 headers: normalizeProxyResponseHeaders(res.headers),
@@ -2610,20 +3184,6 @@ function requestLocalTargetStream(targetUrl, arg) {
         req.setTimeout(arg.timeoutMs, () => {
             req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
         });
-
-        if (arg.signal) {
-            const onAbort = () => {
-                const abortError = new Error('Proxy stream job aborted');
-                abortError.name = 'AbortError';
-                req.destroy(abortError);
-            };
-            if (arg.signal.aborted) {
-                onAbort();
-                return;
-            }
-            arg.signal.addEventListener('abort', onAbort, { once: true });
-            cleanupAbort = () => arg.signal.removeEventListener('abort', onAbort);
-        }
 
         if (arg.bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
             req.write(arg.bodyBuffer);
@@ -2740,7 +3300,9 @@ async function runProxyStreamJob(job, arg) {
         pushJobEvent(job, { type: 'done' });
         markJobDone(job);
     } catch (error) {
-        const message = error?.name === 'AbortError' ? 'Proxy stream job aborted' : `${error}`;
+        const message = job.abortController.signal.aborted || error?.name === 'AbortError'
+            ? 'Proxy stream job aborted'
+            : `${error}`;
         pushJobEvent(job, { type: 'error', status: 504, message });
         markJobDone(job);
     }
@@ -3082,7 +3644,7 @@ async function assertBackupDatabaseDecodable(raw) {
             'BACKUP_DATABASE_UNREADABLE'
         );
     }
-    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    if (!isPlainRecordObject(decoded)) {
         throw backupImportError(
             'Backup database is not a RisuAI database. The file may be corrupted or encrypted. Your existing database was not replaced.',
             'BACKUP_DATABASE_UNREADABLE'
@@ -3102,8 +3664,6 @@ async function importBackupFromSource(dataSource, options) {
 }
 
 async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, totalBytes = 0, onProgress = null } = {}) {
-    const BATCH_SIZE = 5000;
-    const BATCH_MAX_BYTES = 64 * 1024 * 1024;
     // Defer Buffer.concat until enough bytes for the next entry are buffered.
     // Concatenating on every chunk arrival is O(n²) when a single entry (e.g.
     // database.risudat) far exceeds chunk size.
@@ -3120,32 +3680,30 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
     let encryptedMarker = false;
     let assetsRestored = 0;
     let bytesReceived = 0;
-    let pendingKvWrites = [];
-    let pendingKvBytes = 0;
+    const stagedKvEntries = [];
     const seenEntryNames = new Set();
     const importedInlayIds = new Set();
     const importedSidecarIds = new Set();
     const explicitSidecarMap = new Map();
     const legacyInlayInfoMap = new Map();
-    // Rows a backup replaces wholesale. They are deleted in the final
-    // transaction, and only those the backup did not bring: entries are
-    // committed in BATCH_SIZE batches, so a delete in the first batch survived
-    // a rejection later in the stream (duplicate entry, the encryption marker
-    // upstream writes after every asset, a truncated upload, an undecodable
-    // database) and left the old database without its images and cold items.
-    // Rows the import creates are removed again when it fails (createdKeys).
-    // Incoming rows overwrite same-named old rows on the way in and stay;
-    // asset names are content hashes and cold ids are UUIDs, so those carry
-    // the same data.
+    // Rows a backup replaces wholesale. Keep the live values until the upload is validated.
     const REPLACED_PREFIXES = ['assets/', 'inlay/', 'inlay_thumb/', 'inlay_meta/', 'inlay_info/', 'coldstorage/', 'drafts/', 'remotes/'];
     const importedKeys = new Set();
-    const createdKeys = new Set();
 
     const stagingDir = path.join(savePath, 'inlays_import_staging');
     const backupInlayDir = path.join(savePath, 'inlays_import_backup');
+    const kvSpoolPath = path.join(stagingDir, '.backup-kv-spool');
+    let kvSpoolFd;
     await fs.rm(stagingDir, { recursive: true, force: true });
     await fs.rm(backupInlayDir, { recursive: true, force: true });
     await fs.mkdir(stagingDir, { recursive: true });
+
+    function closeKvSpool() {
+        if (kvSpoolFd === undefined) return;
+        const fd = kvSpoolFd;
+        kvSpoolFd = undefined;
+        closeSync(fd);
+    }
 
     // Entry ids become file names here. Ids are validated before use, and
     // this check keeps a crafted name from writing outside the staging dir
@@ -3186,20 +3744,12 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
         writeFileSync(stagingSidecarPath(id), JSON.stringify(sidecar));
     }
 
-    await flushPendingDb();
-    // Always snapshot the live database right before it is replaced. The
-    // default cooldown could skip this when an autosave snapshot landed
-    // within the last few minutes, leaving no pre-import copy to restore.
-    preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
-
-    const flushKvBatch = sqliteDb.transaction((items) => {
-        for (const item of items) {
-            if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
-            kvSet(item.key, item.value);
-        }
-    });
-
     try {
+        await queueStorageOperation(() => flushPendingDb());
+        // Force a recovery snapshot even when another snapshot just ran.
+        preImportSnapshotKey = createBackupAndRotate({ force: true }) ?? null;
+        kvSpoolFd = openSync(kvSpoolPath, 'wx+');
+
         for await (const chunk of dataSource) {
             bytesReceived += chunk.length;
             if (maxBytes > 0 && bytesReceived > maxBytes) {
@@ -3314,19 +3864,18 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
                                 parseColdStorageJsonBuffer(data, name, { allowPlainJson: true }).coldData
                             )
                             : data;
+                        let written = 0;
+                        while (written < storageValue.length) {
+                            const count = writeSync(kvSpoolFd, storageValue, written, storageValue.length - written, null);
+                            if (count === 0) throw new Error('Could not write staged backup entry');
+                            written += count;
+                        }
+                        stagedKvEntries.push({ key: storageKey, length: storageValue.length });
                         importedKeys.add(storageKey);
-                        pendingKvWrites.push({ key: storageKey, value: Buffer.from(storageValue) });
-                        pendingKvBytes += storageValue.length;
                         assetsRestored += 1;
                     }
                 }
             });
-
-            if (pendingKvWrites.length >= BATCH_SIZE || pendingKvBytes >= BATCH_MAX_BYTES) {
-                flushKvBatch(pendingKvWrites);
-                pendingKvWrites = [];
-                pendingKvBytes = 0;
-            }
 
             if (remaining.length === 0) {
                 nextEntryThreshold = 8;
@@ -3376,24 +3925,27 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             }
         }
         sqliteDb.transaction(() => {
-            if (pendingKvWrites.length > 0) {
-                for (const item of pendingKvWrites) {
-                    if (kvGetUpdatedAt(item.key) === null) createdKeys.add(item.key);
-                    kvSet(item.key, item.value);
+            let spoolOffset = 0;
+            for (const { key, length } of stagedKvEntries) {
+                const value = Buffer.allocUnsafe(length);
+                let read = 0;
+                while (read < length) {
+                    const count = readSync(kvSpoolFd, value, read, length - read, spoolOffset);
+                    if (count === 0) throw new Error('Staged backup entry is incomplete');
+                    read += count;
+                    spoolOffset += count;
                 }
-                pendingKvWrites = [];
-                pendingKvBytes = 0;
+                kvSet(key, value);
             }
+            // The staging directory becomes the live inlay directory after commit.
+            closeKvSpool();
+            unlinkSync(kvSpoolPath);
             kvSet('database/database.bin', pendingDatabase);
             // Backup = full replace, same as assets/. The .bin carries plugin
             // storage inside database.risudat (export reassembles it there, never
             // as kv entries), so decodeDatabaseWithPersistentChatIds below
-            // re-splits it. Cleared only in the FINAL transaction, after the
-            // stream validated: entries are committed in batches, so a
-            // delete in the first batch would survive a later truncation failure
-            // and leave the old database.bin with its plugin rows gone. Dropping
-            // the marker with the prefix makes the re-split a first migration
-            // (DB-wins), which is what a full replace means.
+            // re-splits it. Dropping the migration marker with the prefix
+            // makes this a first migration so the imported database wins.
             kvDelPrefix(pluginStorage.PREFIX);
             // See REPLACED_PREFIXES. archive/ and archive-meta/ rows are
             // deliberately NOT wiped: the imported database is inlined and
@@ -3413,18 +3965,16 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             // Allow remote-block migration to re-evaluate against the new
             // database.bin — a fresh import is a clear "data changed" signal.
             kvDel(REMOTE_MIGRATION_MARKER_KEY);
+            kvDel(UNLISTED_CHAT_POSTS_KEY);
+            kvDelPrefix(UNLISTED_CHAT_BODY_PREFIX);
+            kvDel(DELETED_CHAT_IDS_KEY);
             clearEntities();
         })();
     } catch (error) {
-        // Earlier batches are committed already: take back the rows they added.
-        if (createdKeys.size > 0) {
-            try {
-                sqliteDb.transaction(() => {
-                    for (const key of createdKeys) kvDel(key);
-                })();
-            } catch (cleanupError) {
-                logger.error(`[Backup Import] Could not remove ${createdKeys.size} row(s) of the failed import:`, cleanupError);
-            }
+        try {
+            closeKvSpool();
+        } catch (cleanupError) {
+            logger.warn('[Backup Import] Could not close the staged entries:', cleanupError);
         }
         await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
         await fs.rm(backupInlayDir, { recursive: true, force: true }).catch(() => {});
@@ -4008,7 +4558,143 @@ app.delete('/proxy-stream-jobs/:jobId', asyncRoute(async (req, res) => {
 // that disconnects mid-generation can recover the response. All logic lives
 // in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
 const { createModelJobs } = require('./model-jobs.cjs');
-const modelJobs = createModelJobs({ saveDir: savePath, logger });
+const modelJobs = createModelJobs({
+    saveDir: savePath,
+    logger,
+    flushBeforeClaim: async (job) => {
+        if (importInProgress) {
+            const err = new Error('Another import is already in progress');
+            err.httpStatus = 409;
+            throw err;
+        }
+        await queueStorageOperation(async () => {
+            if (importInProgress) {
+                const err = new Error('Another import is already in progress');
+                err.httpStatus = 409;
+                throw err;
+            }
+            await flushPendingDb('model-job-claim');
+            ensureObligationsLoaded();
+            if (rootPersistFailure) {
+                const err = new Error(`Refusing claim after persist failure (${rootPersistFailure.source}): ${rootPersistFailure.message}`);
+                err.httpStatus = 500;
+                throw err;
+            }
+            if (job?.kind === 'main' && job?.chatId) {
+                await ensureCommittedChatIdsLoaded();
+                const matchingKeys = job.ownerCharId
+                    ? (unlistedChatPosts.has(`${job.ownerCharId}\0${job.chatId}`) ? [`${job.ownerCharId}\0${job.chatId}`] : [])
+                    : Array.from(unlistedChatPosts.entries())
+                        .filter(([, p]) => p.chatId === job.chatId)
+                        .map(([k]) => k);
+                if (matchingKeys.length > 0 && job.claimReason !== 'chat-deleted') {
+                    const err = new Error('Chat is not yet listed in the persisted root database');
+                    err.httpStatus = 409;
+                    throw err;
+                }
+                if (job.claimReason === 'missing-chat') {
+                    if (hasCommittedChat(committedChatIds, job.ownerCharId, job.chatId)) {
+                        const err = new Error('Chat still exists in the persisted root database; client recovery must refresh database');
+                        err.httpStatus = 409;
+                        throw err;
+                    }
+                    if (!hasDeletedChatEvidence(deletedChatIds, job.ownerCharId, job.chatId)) {
+                        const err = new Error('Chat has no durable deletion evidence on server');
+                        err.httpStatus = 409;
+                        throw err;
+                    }
+                } else if (job.claimReason === 'chat-deleted') {
+                    let unlistedDirty = false;
+                    let nextUnlisted = unlistedChatPosts;
+                    let nextDeleted = null;
+                    const removedBodyKeys = [];
+                    const now = Date.now();
+                    const callerOwner = typeof job.claimOwnerCharId === 'string' && job.claimOwnerCharId ? job.claimOwnerCharId : null;
+                    if (typeof job.ownerCharId === 'string' && job.ownerCharId) {
+                        if (callerOwner && callerOwner !== job.ownerCharId) {
+                            const err = new Error('Deleting character does not match job owner');
+                            err.httpStatus = 409;
+                            err.code = 'CLAIM_OWNER_MISMATCH';
+                            throw err;
+                        }
+                        unlistedDirty = matchingKeys.length > 0;
+                        nextUnlisted = new Map(unlistedChatPosts);
+                        for (const k of matchingKeys) {
+                            const post = nextUnlisted.get(k);
+                            if (post) removedBodyKeys.push(unlistedChatBodyKey(post.chaId, post.chatId));
+                            nextUnlisted.delete(k);
+                        }
+                        nextDeleted = new Map(deletedChatIds);
+                        nextDeleted.set(`${job.ownerCharId}\0${job.chatId}`, {
+                            chaId: job.ownerCharId,
+                            chatId: job.chatId,
+                            at: now,
+                        });
+                    } else {
+                        const suffix = `\0${job.chatId}`;
+                        const candidates = new Set();
+                        for (const post of unlistedChatPosts.values()) {
+                            if (post.chatId === job.chatId && post.chaId && post.chaId !== '*') {
+                                candidates.add(post.chaId);
+                            }
+                        }
+                        for (const k of committedChatIds) {
+                            if (k.endsWith(suffix)) {
+                                const chaId = k.slice(0, k.length - suffix.length);
+                                if (chaId && chaId !== '*') candidates.add(chaId);
+                            }
+                        }
+                        for (const k of deletedChatIds.keys()) {
+                            if (k.endsWith(suffix)) {
+                                const chaId = k.slice(0, k.length - suffix.length);
+                                if (chaId && chaId !== '*') candidates.add(chaId);
+                            }
+                        }
+                        if (candidates.size > 1) {
+                            const err = new Error('Ownerless chat-deleted claim is ambiguous across multiple characters');
+                            err.httpStatus = 409;
+                            throw err;
+                        }
+                        if (candidates.size === 1) {
+                            const resolvedChaId = Array.from(candidates)[0];
+                            if (callerOwner && callerOwner !== resolvedChaId) {
+                                const err = new Error('Ownerless chat-deleted claim owner does not match server chat owner');
+                                err.httpStatus = 409;
+                                err.code = 'CLAIM_OWNER_MISMATCH';
+                                throw err;
+                            }
+                            const resolvedKey = `${resolvedChaId}\0${job.chatId}`;
+                            nextUnlisted = new Map(unlistedChatPosts);
+                            const existingPost = nextUnlisted.get(resolvedKey);
+                            if (existingPost) removedBodyKeys.push(unlistedChatBodyKey(existingPost.chaId, existingPost.chatId));
+                            unlistedDirty = nextUnlisted.delete(resolvedKey);
+                            nextDeleted = new Map(deletedChatIds);
+                            nextDeleted.set(resolvedKey, {
+                                chaId: resolvedChaId,
+                                chatId: job.chatId,
+                                at: now,
+                            });
+                        }
+                    }
+                    if (nextDeleted) {
+                        nextDeleted = pruneDeletedChatIdsMap(nextDeleted);
+                        sqliteDb.transaction(() => {
+                            if (unlistedDirty) syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                            for (const bodyKey of removedBodyKeys) kvDel(bodyKey);
+                            syncObligationMapToDb(DELETED_CHAT_IDS_KEY, nextDeleted);
+                        })();
+                        if (unlistedDirty) {
+                            replaceObligationMap(unlistedChatPosts, nextUnlisted);
+                            unlistedPostsLoadState = { status: 'loaded', error: null };
+                        }
+                        replaceObligationMap(deletedChatIds, nextDeleted);
+                        deletedChatsLoadState = { status: 'loaded', error: null };
+                    }
+                }
+            }
+        });
+    },
+});
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 
 // app.get('/api/password', async(req, res)=> {
@@ -4454,19 +5140,17 @@ app.get('/api/read', async (req, res, next) => {
     try {
         const key = Buffer.from(filePath, 'hex').toString('utf-8');
         if (key === 'database/database.bin') {
-            await flushPendingDb();
-            if (!dbCache[filePath]) {
-                await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
-            }
-            if (!dbCache[filePath]) {
-                return res.send();
-            }
-            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-            dbEtag = computeBufferEtag(value);
-            if (req.headers['if-none-match'] === dbEtag) {
-                return res.status(304).end();
-            }
-            res.setHeader('x-db-etag', dbEtag);
+            const snapshot = await queueStorageOperation(async () => {
+                await flushPendingDb();
+                if (!await loadDbCacheIfMissing({ createBackup: true })) return null;
+                const value = Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY]));
+                dbEtag = computeBufferEtag(value);
+                return { value, etag: dbEtag };
+            });
+            if (!snapshot) return res.send();
+            const { value, etag } = snapshot;
+            if (req.headers['if-none-match'] === etag) return res.status(304).end();
+            res.setHeader('x-db-etag', etag);
             res.setHeader('Content-Type', 'application/octet-stream');
             return res.send(value);
         }
@@ -4478,6 +5162,9 @@ app.get('/api/read', async (req, res, next) => {
         }
         if (value === null) {
             value = kvGet(key);
+        }
+        if (key.startsWith('cache/llm-translate/')) {
+            res.setHeader('x-kv-etag', translationCacheEtag(value));
         }
         if (value === null) {
             res.send();
@@ -4540,6 +5227,46 @@ app.get('/api/plugin-storage/all', async (req, res, next) => {
     }
 });
 
+app.post('/api/inlays/remove-with-draft-check', async (req, res, next) => {
+    if (!await checkAuth(req, res) || !checkActiveSession(req, res)) return;
+    const { ids } = req.body ?? {};
+    if (!Array.isArray(ids) || ids.some(id => !isSafeInlayId(id))) {
+        return res.status(400).json({ error: 'Invalid inlay IDs' });
+    }
+    try {
+        await queueStorageOperation(async () => {
+            if (importInProgress) return res.status(409).json({ error: 'Another import is already in progress' });
+            const { refCounts } = await scanChatInlayReferences(true);
+            const attached = new Set();
+            for (const key of kvList('drafts/')) {
+                const bytes = kvGet(key);
+                if (!bytes) continue;
+                const draft = JSON.parse(bytes.toString('utf8'));
+                if (Array.isArray(draft?.files)) {
+                    for (const id of draft.files) if (typeof id === 'string') attached.add(id);
+                }
+            }
+            const removed = [];
+            const referenced = [];
+            for (const id of new Set(ids)) {
+                if (attached.has(id) || refCounts[id] > 0) {
+                    referenced.push(id);
+                    continue;
+                }
+                sqliteDb.transaction(() => {
+                    for (const prefix of ['inlay', 'inlay_info', 'inlay_thumb', 'inlay_meta']) kvDel(`${prefix}/${id}`);
+                })();
+                await deleteInlayFile(id);
+                if (await resolveInlayFilePath(id)) throw new Error(`Could not remove inlay ${id}`);
+                removed.push(id);
+            }
+            return res.json({ removed, referenced });
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
 app.get('/api/remove', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
@@ -4564,14 +5291,20 @@ app.get('/api/remove', async (req, res, next) => {
                 return res.status(409).send({ error: 'asset removal must go through server-side cleanup' });
             }
             if (key === DB_BLOB_KEY) {
+                sqliteDb.transaction(() => {
+                    kvDel(DB_BLOB_KEY);
+                    kvDel(UNLISTED_CHAT_POSTS_KEY);
+                    kvDelPrefix(UNLISTED_CHAT_BODY_PREFIX);
+                    kvDel(DELETED_CHAT_IDS_KEY);
+                })();
                 invalidateDbCache();
-            } else {
-                if (saveTimers[filePath]) {
-                    clearTimeout(saveTimers[filePath]);
-                    delete saveTimers[filePath];
-                }
-                delete dbCache[filePath];
+                return res.send({ success: true });
             }
+            if (saveTimers[filePath]) {
+                clearTimeout(saveTimers[filePath]);
+                delete saveTimers[filePath];
+            }
+            delete dbCache[filePath];
             if (key.startsWith('inlay/')) {
                 const id = key.slice('inlay/'.length)
                 await deleteInlayFile(id)
@@ -4695,7 +5428,7 @@ app.delete('/api/logs', async (req, res, next) => {
 const requestLogs = createRequestLogs({ saveDir: savePath });
 requestLogs.registerRoutes(app, { auth: checkAuth, activeSession: checkActiveSession });
 
-app.post('/api/write', async (req, res, next) => {
+async function writeStorage(req, res, next, createInlay = false) {
     if(!await checkAuth(req, res)){
         return;
     }
@@ -4716,6 +5449,15 @@ app.post('/api/write', async (req, res, next) => {
     try {
         await queueStorageOperation(async () => {
             const key = Buffer.from(filePath, 'hex').toString('utf-8');
+            if (createInlay) {
+                const id = key.slice('inlay/'.length);
+                if (!key.startsWith('inlay/') || !isSafeInlayId(id)) {
+                    return res.status(400).json({ error: 'Invalid inlay ID' });
+                }
+                if (await resolveInlayFilePath(id) || kvSize(key) !== null) {
+                    return res.status(412).json({ error: 'Inlay already exists' });
+                }
+            }
 
             // ETag conflict detection for database.bin
             if (key === 'database/database.bin') {
@@ -4736,6 +5478,10 @@ app.post('/api/write', async (req, res, next) => {
                 }
             }
 
+            let dbCommitted = false;
+            let persistedEtag;
+            let persistedHashes;
+            let persistedView;
             if (key.startsWith('inlay/')) {
                 const id = key.slice('inlay/'.length)
                 const parsed = JSON.parse(Buffer.from(fileContent).toString('utf-8'));
@@ -4762,15 +5508,14 @@ app.post('/api/write', async (req, res, next) => {
             } else if (key === 'database/database.bin') {
                 // Client sends stubs-only DB — merge full chats from server before persisting
                 try {
-                    // eslint-disable-next-line no-var
-                    var persistedEtag;
-                    // eslint-disable-next-line no-var
-                    var persistedHashes;
-                    // eslint-disable-next-line no-var
-                    var persistedView;
                     const incomingDb = await decodeRisuSave(fileContent);
+                    if (!isPlainRecordObject(incomingDb)) {
+                        throw new Error('Decoded database is not an object');
+                    }
                     await loadDbCacheIfMissing();
                     await ensureChatStore();
+                    ensureObligationsLoaded();
+                    await ensureCommittedChatIdsLoaded();
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
                     if (archiveConflict) {
                         logger.warn(`[Write] Rejected: ${archiveConflict}`);
@@ -4858,23 +5603,56 @@ app.post('/api/write', async (req, res, next) => {
                         logger.info(`[PluginStorage] Split ${pluginMigration.keys} key(s) from a full database.bin write into kv`);
                     }
 
+                    assignMissingChatIds(fullDb);
                     const mergedContent = Buffer.from(encodeRisuSaveLegacy(fullDb));
-                    // Re-init chat store from merged result
-                    initChatStore(fullDb);
-                    kvSet(key, mergedContent);
-                    // ETag of what the next /api/read will serve: the
-                    // PERSISTED DB, stripped. Not the request bytes — the
-                    // split above may have emptied pluginCustomStorage, so
-                    // the client's copy and the served copy differ.
-                    persistedView = normalizeJSON(stripDatabaseForClient(fullDb, { reconcileManifests: true }));
+                    const { nextCommitted, nextUnlisted, nextDeleted } = computeRootCommitObligations(
+                        fullDb,
+                        committedChatIds,
+                        unlistedChatPosts,
+                        deletedChatIds,
+                        Date.now(),
+                        findRemovedUnlistedChats(dbCache[DB_HEX_KEY], fullDb),
+                    );
+                    const retiredBodyKeys = [];
+                    for (const [k, post] of unlistedChatPosts) {
+                        if (!nextUnlisted.has(k)) {
+                            retiredBodyKeys.push(unlistedChatBodyKey(post.chaId, post.chatId));
+                        }
+                    }
+                    const fallbackBodies = stageUnlistedFallbackBodies(nextUnlisted, fullDb);
+                    const stagedStrip = stripDatabaseForClientStaged(fullDb, { reconcileManifests: true });
+                    persistedView = normalizeJSON(stagedStrip.db);
                     persistedEtag = computeDatabaseEtagFromObject(persistedView);
-                    // Hashes of that same view, so the client can tell at once
-                    // whether the baseline it re-seeds from its own bytes matches
-                    // what the server holds — a silent difference here is what
-                    // turns every later save into a full write.
+                    let manifestCacheUpdates = [];
                     try {
-                        // keyHashes first: hash() then composes from the cached
-                        // per-key values instead of walking the view again.
+                        sqliteDb.transaction(() => {
+                            manifestCacheUpdates = assetManifestStore.applyStagedManifestOpsInTx(stagedStrip.stagedOps);
+                            kvSet(key, mergedContent);
+                            syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                            for (const bodyKey of retiredBodyKeys) kvDel(bodyKey);
+                            syncObligationMapToDb(DELETED_CHAT_IDS_KEY, nextDeleted);
+                        })();
+                        dbCommitted = true;
+                        assetManifestStore.commitStagedManifestCache(manifestCacheUpdates);
+                    } catch (err) {
+                        if (err && typeof err === 'object') {
+                            try { err.attemptedSize = mergedContent.length; } catch {}
+                        }
+                        throw err;
+                    }
+                    if (process.env.NODE_ENV === 'test' && testFailPostCommitOnce) {
+                        testFailPostCommitOnce = false;
+                        throw new Error('Injected post-commit publication failure');
+                    }
+                    // Re-init chat store only after SQLite commits merged root bytes + obligations.
+                    replaceObligationMap(unlistedChatPosts, nextUnlisted);
+                    replaceObligationMap(deletedChatIds, nextDeleted);
+                    unlistedPostsLoadState = { status: 'loaded', error: null };
+                    deletedChatsLoadState = { status: 'loaded', error: null };
+                    initChatStore(fullDb, { fallbackBodies });
+                    committedChatIds = nextCommitted;
+                    committedChatsLoaded = true;
+                    try {
                         const diagnostics = databaseHashDiagnostics(persistedView);
                         persistedHashes = {
                             serverHash: databasePatchHashCache.hash(persistedView).toString(16),
@@ -4884,13 +5662,23 @@ app.post('/api/write', async (req, res, next) => {
                         persistedHashes = undefined;
                     }
                 } catch (e) {
+                    if (dbCommitted) {
+                        invalidateDbCache({ preserveObligations: false });
+                    }
                     logger.error('[Write] Failed to merge chats into database.bin:', e.message);
-                    // Do NOT write stubs-only to disk — that would permanently
-                    // destroy existing full chat data. Preserve disk as-is.
+                    recordPersistFailure(e, '/api/write');
                     res.status(500).json({ error: 'Database merge failed' });
                     return;
                 }
             } else {
+                const ifMatch = req.headers['x-if-match'];
+                if (ifMatch && key.startsWith('cache/llm-translate/')) {
+                    const currentEtag = translationCacheEtag(kvGet(key));
+                    if (ifMatch !== currentEtag) {
+                        res.status(409).json({ error: 'Translation cache entry changed', code: 'KV_ETAG_MISMATCH', currentEtag });
+                        return;
+                    }
+                }
                 kvSet(key, fileContent);
                 if (saveTimers[filePath]) {
                     clearTimeout(saveTimers[filePath]);
@@ -4929,7 +5717,10 @@ app.post('/api/write', async (req, res, next) => {
     } catch (error) {
         next(error);
     }
-});
+}
+
+app.post('/api/write', writeStorage);
+app.post('/api/inlays/create', (req, res, next) => writeStorage(req, res, next, true));
 
 // NOT session-locked: flush carries no data — it only asks the server to
 // fsync what it already has. It fires automatically on tab-hide from EVERY
@@ -4945,6 +5736,9 @@ app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
                 return res.status(409).json({ error: 'Another import is already in progress' });
             }
             await flushPendingDb('flush');
+            if (rootPersistFailure) {
+                return res.status(500).json({ error: rootPersistFailure.message });
+            }
             res.send({
                 success: true,
                 etag: dbEtag ?? undefined
@@ -5227,17 +6021,24 @@ app.post('/api/patch', async (req, res, next) => {
                     return;
                 }
             }
+            // Apply plugin KV writes BEFORE mutating patch hash cache and dbCache
+            // so a failed KV transaction never leaves server RAM diverged on 500.
+            applyPluginKvOps();
+            let persistedRemoval = false;
             if (decodedKey === 'database/database.bin') {
+                const removedUnlisted = findRemovedUnlistedChats(dbCache[filePath], next);
+                if (removedUnlisted.size > 0) {
+                    // Retire pending bodies in the same transaction as the root deletion.
+                    await writePendingDb('patch', next, removedUnlisted);
+                    persistedRemoval = true;
+                }
                 databasePatchHashCache.update(dbCache[filePath], next, patch);
             }
             dbCache[filePath] = next;
-            if (decodedKey === 'database/database.bin') forgetListedChatPosts(next);
-            // DB patch is in; now the kv half (see ordering note above).
-            applyPluginKvOps();
 
             // Schedule save to KV (debounced) — merge full chats back for database.bin
             if (decodedKey === 'database/database.bin') {
-                scheduleDatabasePersist('patch');
+                if (!persistedRemoval) scheduleDatabasePersist('patch');
             } else {
                 if (saveTimers[filePath]) {
                     clearTimeout(saveTimers[filePath]);
@@ -5255,7 +6056,7 @@ app.post('/api/patch', async (req, res, next) => {
                                 }
                                 throw err;
                             }
-                            clearPersistFailure();
+                            clearPersistFailureForSource(`patch:${decodedKey}`);
                         } catch (error) {
                             logger.error(`[Patch] Error saving ${decodedKey}:`, error);
                             recordPersistFailure(error, `patch:${decodedKey}`);
@@ -5368,8 +6169,15 @@ app.post('/api/asset-manifests/resolve', async (req, res, next) => {
 app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const descriptor = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                res.status(409).json({ error: 'Another import is already in progress' });
+                return null;
+            }
             const currentDb = await ensureDatabaseCache();
             // Validate that the owner exists in the canonical cache before the
             // SQLite live pointer advances. This keeps a malformed request from
@@ -5410,6 +6218,7 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             scheduleDatabasePersist('asset-manifest');
             return enriched;
         });
+        if (!descriptor || res.headersSent) return;
         res.json({ ...descriptor, ownerKind: req.params.kind, ownerId: req.params.ownerId });
     } catch (error) {
         if (error?.code === 'MANIFEST_CONFLICT') {
@@ -5702,7 +6511,7 @@ async function buildFullExportDbValue() {
 app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
         const plan = await buildSettingsOnlyPlan({ includeModuleAssets: true });
         if (!plan) {
             res.status(500).json({ error: 'database.bin missing' });
@@ -5729,7 +6538,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         const settingsOnly = req.query.mode === 'settings';
         const includeModuleAssets = req.query.moduleAssets !== '0';
         // Flush any pending patches to ensure export includes latest data
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Settings-only re-encodes a trimmed DB up front: its byte length is
         // needed for content-length, and the trimmed object drives the asset
@@ -6134,7 +6943,7 @@ app.post('/api/backup/server/save', async (req, res, next) => {
     if (!await checkAuth(req, res)) { return; }
     if (!checkActiveSession(req, res, { changesData: false })) return;
     try {
-        await flushPendingDb();
+        await queueStorageOperation(() => flushPendingDb());
 
         // Pre-flight disk check — bail before streaming if the target dir
         // can't fit the backup. Avoids wasted minutes + half-written tmp files.
@@ -6611,11 +7420,14 @@ function restoreColdStorageChat(chat) {
         const coldData = entry.coldData;
         if (Array.isArray(coldData)) {
             chat.message = coldData;
-        } else if (coldData?.message) {
+        } else if (coldData && typeof coldData === 'object' && Array.isArray(coldData.message)) {
             chat.message = coldData.message;
             if (coldData.hypaV3Data) chat.hypaV3Data = coldData.hypaV3Data;
             if (coldData.scriptstate) chat.scriptstate = coldData.scriptstate;
             if (coldData.localLore) chat.localLore = coldData.localLore;
+        } else {
+            logger.error(`[ColdStorage] malformed cold chat payload for key ${key}`);
+            return false;
         }
         chat.lastDate = Date.now();
         return true;
@@ -6635,30 +7447,84 @@ function restoreColdStorageChat(chat) {
 // spliced onto the stored prefix. Anything that does not verify falls back
 // to a full transfer (GET) or a 409 the client answers with a full save
 // (POST) — the delta path never guesses. See chatFingerprint.cjs.
-function readChatDeltaBase(req) {
-    const countHeader = req.headers['x-chat-base-count'];
+function parseNonNegativeDecimalInt(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseChatDeltaBase(req, { minCount = 1 } = {}) {
+    const count = parseNonNegativeDecimalInt(req.headers['x-chat-base-count']);
     const fp = req.headers['x-chat-base-fp'];
-    if (typeof countHeader !== 'string' || typeof fp !== 'string' || !fp) return null;
-    const count = Number(countHeader);
-    if (!Number.isInteger(count) || count < 1) return null;
+    if (count === null || count < minCount || typeof fp !== 'string' || !fp) return null;
     return { count, fp };
 }
 
-function chatPrefixMatches(chat, base) {
-    const messages = Array.isArray(chat?.message) ? chat.message : null;
-    if (!messages || base.count > messages.length) return false;
-    return prefixFingerprint(messageFingerprints(messages.slice(0, base.count)), base.count) === base.fp;
+function readChatDeltaBase(req) {
+    return parseChatDeltaBase(req, { minCount: 1 });
 }
 
-function sendChatContent(req, res, chat) {
+function readChatDeltaSaveBase(req) {
+    const base = parseChatDeltaBase(req, { minCount: 0 });
+    const totalCountHeader = req.headers['x-chat-base-total-count'];
+    const totalFpHeader = req.headers['x-chat-base-total-fp'];
+    const metaFpHeader = req.headers['x-chat-base-meta-fp'];
+    const hasAnyHeader =
+        req.headers['x-chat-base-count'] !== undefined
+        || req.headers['x-chat-base-fp'] !== undefined
+        || totalCountHeader !== undefined
+        || totalFpHeader !== undefined
+        || metaFpHeader !== undefined;
+    if (!base) {
+        return hasAnyHeader ? { count: 0, fp: '', totalCount: 0, totalFp: '', invalid: true } : null;
+    }
+    let metaFp;
+    if (metaFpHeader !== undefined) {
+        const trimmedMetaFp = typeof metaFpHeader === 'string' ? metaFpHeader.trim() : '';
+        if (!trimmedMetaFp) {
+            return { ...base, totalCount: 0, totalFp: '', invalid: true };
+        }
+        metaFp = trimmedMetaFp;
+    }
+    const hasTotalCount = totalCountHeader !== undefined;
+    const hasTotalFp = totalFpHeader !== undefined;
+    if (!hasTotalCount && !hasTotalFp) {
+        return { ...base, totalCount: base.count, totalFp: base.fp, metaFp, invalid: false };
+    }
+    const totalCount = parseNonNegativeDecimalInt(totalCountHeader);
+    if (totalCount === null || totalCount < base.count || typeof totalFpHeader !== 'string' || !totalFpHeader) {
+        return { ...base, totalCount: 0, totalFp: '', invalid: true };
+    }
+    return { ...base, totalCount, totalFp: totalFpHeader, metaFp, invalid: false };
+}
+
+function sendChatContent(req, res, chat, chaId = null, chatId = null) {
+    if (!chat || typeof chat !== 'object' || !Array.isArray(chat.message)) {
+        return res.status(500).json({ error: 'Chat payload is malformed' });
+    }
+    const fpInfo = getServerChatFingerprints(chaId, chatId, chat);
+    if (!fpInfo) {
+        return res.status(500).json({ error: 'Chat payload is malformed' });
+    }
     // The body depends on the base headers, so a cached response must never
     // be reused for a request with different ones.
     res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp');
     res.setHeader('Content-Type', 'application/octet-stream');
+    const msgs = chat.message;
+    res.setHeader('x-chat-server-count', String(msgs.length));
+    res.setHeader('x-chat-server-fp', fpInfo.totalFp);
+    res.setHeader('x-chat-server-meta-fp', fpInfo.metaFp);
     const base = readChatDeltaBase(req);
-    if (base && chatPrefixMatches(chat, base)) {
-        res.setHeader('x-chat-delta-base', String(base.count));
-        return res.send(Buffer.from(encodeRisuSaveLegacy({ ...chat, message: chat.message.slice(base.count) })));
+    if (base && base.count <= msgs.length) {
+        const matches = base.count === msgs.length
+            ? fpInfo.totalFp === base.fp
+            : prefixFingerprint(fpInfo.fps, base.count) === base.fp;
+        if (matches) {
+            res.setHeader('x-chat-delta-base', String(base.count));
+            return res.send(Buffer.from(encodeRisuSaveLegacy({ ...chat, message: chat.message.slice(base.count) })));
+        }
     }
     return res.send(Buffer.from(encodeRisuSaveLegacy(chat)));
 }
@@ -6670,38 +7536,121 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
         const chatIndex = parseInt(req.params.chatIndex, 10);
         const expectedChatId = req.headers['x-chat-id'];
 
-        await ensureChatStore();
+        if (!fullChatStore) await queueStorageOperation(ensureChatStore);
+        ensureObligationsLoaded();
+        const activePost = expectedChatId ? unlistedChatPosts.get(`${chaId}\0${expectedChatId}`) : null;
         // First try fullChatStore (fast path)
-        const charChats = fullChatStore.get(chaId);
+        const charChats = fullChatStore?.get(chaId);
         if (charChats && expectedChatId) {
             const chat = charChats.get(expectedChatId);
             if (chat) {
+                if (activePost && !validateUnlistedChatSnapshot(chat, activePost)) {
+                    return res.status(500).json({ error: 'Pending chat snapshot is invalid' });
+                }
+                if (activePost && isColdStorageChat(chat)) {
+                    const cloned = { ...chat };
+                    if (!restoreColdStorageChat(cloned)) {
+                        return res.status(500).json({ error: 'Cold storage restore failed' });
+                    }
+                    return sendChatContent(req, res, cloned);
+                }
+                const wasCold = isColdStorageChat(chat);
                 if (!restoreColdStorageChat(chat)) {
                     return res.status(500).json({ error: 'Cold storage restore failed' });
                 }
-                return sendChatContent(req, res, chat);
+                if (wasCold) {
+                    invalidateChatFingerprintSidecar(chaId, expectedChatId);
+                }
+                return sendChatContent(req, res, chat, chaId, expectedChatId);
             }
         }
 
-        // Fallback: load from disk and find by index
+        // Fallback: load from disk to distinguish archived/unlisted/missing
         const raw = kvGet('database/database.bin');
+        let dbObj = null;
+        let archivedSet = new Set();
+        if (raw) {
+            dbObj = dbCache[DB_HEX_KEY] || await decodeRisuSave(raw);
+            archivedSet = new Set(archivedStubsOf(dbObj).map((s) => s.chaId));
+        }
+
+        if (expectedChatId && activePost) {
+            const rawSnap = kvGet(unlistedChatBodyKey(chaId, expectedChatId));
+            if (!rawSnap) {
+                return res.status(500).json({ error: 'Pending chat snapshot is missing' });
+            }
+            let parsedSnap;
+            try {
+                parsedSnap = JSON.parse(Buffer.from(rawSnap).toString('utf-8'));
+            } catch {
+                return res.status(500).json({ error: 'Pending chat snapshot is unreadable' });
+            }
+            if (!validateUnlistedChatSnapshot(parsedSnap, activePost)) {
+                return res.status(500).json({ error: 'Pending chat snapshot is invalid' });
+            }
+            if (archivedSet.has(chaId)) {
+                return res.status(409).json({
+                    error: 'Chat snapshot belongs to an archived character pending activation',
+                    code: 'CHAT_ARCHIVED_PENDING',
+                });
+            }
+            if (!restoreColdStorageChat(parsedSnap)) {
+                return res.status(500).json({ error: 'Cold storage restore failed' });
+            }
+            return sendChatContent(req, res, parsedSnap);
+        }
+
         if (!raw) {
             return res.status(404).json({ error: 'Database not found' });
         }
-        const dbObj = await decodeRisuSave(raw);
+        if (archivedSet.has(chaId)) {
+            return res.status(409).json({
+                error: 'Character is archived',
+                code: 'CHARACTER_ARCHIVED',
+            });
+        }
         const char = dbObj.characters?.find(c => c?.chaId === chaId);
         if (!char?.chats?.[chatIndex]) {
             return res.status(404).json({ error: 'Chat not found' });
         }
-        const chat = char.chats[chatIndex];
+        const diskChat = char.chats[chatIndex];
         // Verify chatId matches if provided
-        if (expectedChatId && chat.id !== expectedChatId) {
+        if (expectedChatId && diskChat.id !== expectedChatId) {
             return res.status(409).json({ error: 'Chat ID mismatch — index may have shifted' });
         }
+        const diskActivePost = !expectedChatId && diskChat.id
+            ? unlistedChatPosts.get(`${chaId}\0${diskChat.id}`)
+            : null;
+        let chat = (diskChat.id && charChats?.get(diskChat.id)) || null;
+        if (diskActivePost) {
+            if (!chat) {
+                chat = parseUnlistedChatSnapshot(kvGet(unlistedChatBodyKey(chaId, diskChat.id)), diskActivePost);
+            }
+            if (!validateUnlistedChatSnapshot(chat, diskActivePost)) {
+                return res.status(500).json({ error: 'Pending chat snapshot is invalid' });
+            }
+            if (isColdStorageChat(chat)) {
+                const cloned = { ...chat };
+                if (!restoreColdStorageChat(cloned)) {
+                    return res.status(500).json({ error: 'Cold storage restore failed' });
+                }
+                return sendChatContent(req, res, cloned);
+            }
+        } else if (!chat) {
+            if (diskChat._stub === true && !Object.hasOwn(diskChat, 'message')) {
+                return res.status(404).json({ error: 'Chat body not found' });
+            }
+            chat = diskChat;
+        }
+        const fromStore = Boolean(chat && diskChat.id && charChats?.get(diskChat.id) === chat);
+        const wasCold = isColdStorageChat(chat);
         if (!restoreColdStorageChat(chat)) {
             return res.status(500).json({ error: 'Cold storage restore failed' });
         }
-        sendChatContent(req, res, chat);
+        if (wasCold && fromStore) {
+            invalidateChatFingerprintSidecar(chaId, diskChat.id);
+        }
+        sendChatContent(req, res, chat, fromStore ? chaId : null, fromStore ? diskChat.id : null);
     } catch (error) {
         next(error);
     }
@@ -6735,7 +7684,7 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 chatData = req.body;
             }
 
-            if (!chatData || !expectedChatId) {
+            if (!isPlainRecordObject(chatData) || !expectedChatId) {
                 return res.status(400).json({ error: 'Chat data and x-chat-id required' });
             }
 
@@ -6746,21 +7695,88 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
             // chat only when that prefix verifies; otherwise ask for a full
             // save (the client retries with the whole chat — never an error
             // the user sees, never a partial write).
-            const deltaBase = readChatDeltaBase(req);
+            const deltaBase = readChatDeltaSaveBase(req);
+            let splicedSidecar = null;
             if (deltaBase) {
-                const stored = fullChatStore.get(chaId)?.get(expectedChatId);
-                if (!stored || !restoreColdStorageChat(stored) || !Array.isArray(chatData.message) || !chatPrefixMatches(stored, deltaBase)) {
+                const storedRaw = fullChatStore.get(chaId)?.get(expectedChatId);
+                const isStoredCold = Boolean(storedRaw && isColdStorageChat(storedRaw));
+                const stored = isStoredCold ? { ...storedRaw } : storedRaw;
+                const storedRestored = Boolean(stored && restoreColdStorageChat(stored));
+                const storedFps = storedRestored
+                    ? getServerChatFingerprints(
+                        isStoredCold ? null : chaId,
+                        isStoredCold ? null : expectedChatId,
+                        stored,
+                    )
+                    : null;
+                const prefixMatches = Boolean(
+                    !deltaBase.invalid
+                    && storedFps
+                    && Array.isArray(stored.message)
+                    && Array.isArray(chatData.message)
+                    && storedFps.fps.length === deltaBase.totalCount
+                    && storedFps.totalFp === deltaBase.totalFp
+                    && (deltaBase.metaFp === undefined || storedFps.metaFp === deltaBase.metaFp)
+                    && deltaBase.count <= deltaBase.totalCount
+                    && (deltaBase.count === deltaBase.totalCount
+                        ? deltaBase.fp === storedFps.totalFp
+                        : prefixFingerprint(storedFps.fps, deltaBase.count) === deltaBase.fp)
+                );
+                if (!prefixMatches) {
                     return res.status(409).json({ error: 'Chat delta base does not match', code: 'CHAT_DELTA_BASE_MISMATCH' });
                 }
-                chatData.message = stored.message.slice(0, deltaBase.count).concat(chatData.message);
+                const incomingMsgs = chatData.message;
+                chatData.message = stored.message.slice(0, deltaBase.count).concat(incomingMsgs);
+                if (!isColdStorageChat(chatData)) {
+                    const nextFps = storedFps.fps.slice(0, deltaBase.count).concat(messageFingerprints(incomingMsgs));
+                    splicedSidecar = {
+                        chatRef: chatData,
+                        fps: nextFps,
+                        totalFp: prefixFingerprint(nextFps, nextFps.length),
+                        metaFp: chatMetadataFingerprint(chatData),
+                    };
+                }
             }
 
-            // Update fullChatStore
+            // Ensure obligation state is readable and classify strictly against committed DB chats.
+            ensureObligationsLoaded();
+            const unlistedKey = `${chaId}\0${expectedChatId}`;
+            const alreadyCommitted = committedChatIds.has(unlistedKey);
+            let nextUnlisted = null;
+            if (!alreadyCommitted || unlistedChatPosts.has(unlistedKey)) {
+                nextUnlisted = new Map(unlistedChatPosts);
+                const existingEntry = unlistedChatPosts.get(unlistedKey);
+                const pendingSlot = pendingActivationSlots.get(chaId)?.get(expectedChatId);
+                const archivedAt = pendingSlot?.archivedAt ?? existingEntry?.archivedAt;
+                const archiveSlotIndex = pendingSlot?.slotIndex ?? existingEntry?.archiveSlotIndex;
+                nextUnlisted.set(unlistedKey, {
+                    chaId,
+                    chatId: expectedChatId,
+                    at: Date.now(),
+                    hash: computeChatContentHash(chatData),
+                    ...(archivedAt !== undefined ? { archivedAt } : {}),
+                    ...(archiveSlotIndex !== undefined ? { archiveSlotIndex } : {}),
+                });
+                const bodyPayload = Buffer.from(JSON.stringify(chatData), 'utf-8');
+                const bodyKey = unlistedChatBodyKey(chaId, expectedChatId);
+                sqliteDb.transaction(() => {
+                    syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                    kvSet(bodyKey, bodyPayload);
+                })();
+            }
             if (!fullChatStore.has(chaId)) {
                 fullChatStore.set(chaId, new Map());
             }
             fullChatStore.get(chaId).set(expectedChatId, chatData);
-            recordChatPost(chaId, expectedChatId);
+            if (splicedSidecar && !isColdStorageChat(chatData)) {
+                chatFingerprintSidecar.set(chatSidecarKey(chaId, expectedChatId), splicedSidecar);
+            } else {
+                invalidateChatFingerprintSidecar(chaId, expectedChatId);
+            }
+            if (nextUnlisted) {
+                replaceObligationMap(unlistedChatPosts, nextUnlisted);
+                unlistedPostsLoadState = { status: 'loaded', error: null };
+            }
 
             // Schedule debounced persist (reuses shared queue-serialized timer)
             scheduleDatabasePersist('chat-content');
@@ -6832,7 +7848,16 @@ function clearExistingData() {
     // preserve upstream's split-character format) and we want the migration
     // to re-evaluate against the new contents on the next ensureChatStore.
     kvDel(REMOTE_MIGRATION_MARKER_KEY);
+    kvDel(UNLISTED_CHAT_POSTS_KEY);
+    kvDelPrefix(UNLISTED_CHAT_BODY_PREFIX);
+    kvDel(DELETED_CHAT_IDS_KEY);
     clearEntities();
+}
+
+const MIGRATE_RESERVED_PREFIXES = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
+
+function isReservedMigrationKey(key) {
+    return MIGRATE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -6840,43 +7865,46 @@ async function importHexFilesFromDir(dirPath) {
     if (hexFiles.length === 0) return { imported: 0 };
     if (!hasDatabase) throw new Error('Save folder does not contain database/database.bin');
 
-    await flushPendingDb();
+    await queueStorageOperation(() => flushPendingDb());
     createBackupAndRotate();
-    invalidateDbCache();
 
     const insert = sqliteDb.prepare(
         `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
     );
     const now = Date.now();
+    let importedCount = 0;
 
     const run = sqliteDb.transaction(() => {
         clearExistingData();
         for (const hexFile of hexFiles) {
             const key = Buffer.from(hexFile, 'hex').toString('utf-8');
+            if (isReservedMigrationKey(key)) continue;
             const value = readFileSync(path.join(dirPath, hexFile));
             // Chunk the DB blob so an oversized database.bin imports instead of
             // failing the BLOB bind limit; other keys keep the bulk fast path.
-            if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
+            if (key === DB_BLOB_KEY) { kvSet(key, value); importedCount += 1; continue; }
             insert.run(key, value, now);
+            importedCount += 1;
         }
     });
     run();
+    invalidateDbCache();
     sessionLock.revokeAll();
     await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: hexFiles.length };
+    return { imported: importedCount };
 }
 
 async function importHexEntries(entries) {
-    if (entries.length === 0) return { imported: 0 };
-    const hasDb = entries.some(e => e.key === 'database/database.bin');
+    const filteredEntries = entries.filter((e) => e && typeof e.key === 'string' && !isReservedMigrationKey(e.key));
+    if (filteredEntries.length === 0) return { imported: 0 };
+    const hasDb = filteredEntries.some(e => e.key === 'database/database.bin');
     if (!hasDb) throw new Error('Data does not contain database/database.bin');
 
-    await flushPendingDb();
+    await queueStorageOperation(() => flushPendingDb());
     createBackupAndRotate();
-    invalidateDbCache();
 
     const insert = sqliteDb.prepare(
         `INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)`
@@ -6885,7 +7913,7 @@ async function importHexEntries(entries) {
 
     const run = sqliteDb.transaction(() => {
         clearExistingData();
-        for (const { key, value } of entries) {
+        for (const { key, value } of filteredEntries) {
             // Chunk the DB blob so an oversized database.bin imports instead of
             // failing the BLOB bind limit; other keys keep the bulk fast path.
             if (key === DB_BLOB_KEY) { kvSet(key, value); continue; }
@@ -6893,12 +7921,13 @@ async function importHexEntries(entries) {
         }
     });
     run();
+    invalidateDbCache();
     sessionLock.revokeAll();
     await fs.rm(inlayDir, { recursive: true, force: true }).catch(() => {});
     await migrateInlaysToFilesystem();
 
     writeFileSync(migrationMarkerPath, new Date().toISOString(), 'utf-8');
-    return { imported: entries.length };
+    return { imported: filteredEntries.length };
 }
 
 app.post('/api/migrate/save-folder/scan', async (req, res, next) => {
@@ -7030,7 +8059,6 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             return;
         }
 
-        const MIGRATE_RESERVED_PREFIXES = ['config/', 'plugin-storage-snapshot/', 'plugin-storage-blob/'];
         const entries = [];
         let actualUncompressed = 0;
         for (const [entryPath, data] of Object.entries(unzipped)) {
@@ -7044,7 +8072,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
             if (!hexRegex.test(basename)) continue;
             try {
                 const key = Buffer.from(basename, 'hex').toString('utf-8');
-                if (MIGRATE_RESERVED_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+                if (isReservedMigrationKey(key)) {
                     continue;
                 }
                 entries.push({ key, value: Buffer.from(data) });
@@ -7499,7 +8527,7 @@ const INLAY_REF_RE = /\{\{(?:inlay|inlayed|inlayeddata)::(.+?)\}\}/g;
 
 // Bump when addInlayRefCounts reads more fields: archive index rows counted
 // by an older version are counted again from their payload.
-const INLAY_REFS_VERSION = 2;
+const INLAY_REFS_VERSION = 3;
 
 // Counts every place a chat keeps an inlay token: each message's text and its
 // other swipes, and the chat's script variables (image-generation triggers
@@ -7537,50 +8565,74 @@ function addInlayRefCounts(refCounts, chats) {
 // their archive rows (their counts come from archive-meta, orphan rows
 // included — kept rows keep their images). Fails closed: an unreadable index
 // makes the whole request fail rather than under-count.
+// The caller holds the storage queue so the reference set can also guard a deletion.
+async function scanChatInlayReferences(requireComplete = false) {
+    await ensureChatStore();
+    const refCounts = Object.create(null);
+    let totalMessages = 0;
+    let chats = 0;
+    for (const [chaId, charChats] of fullChatStore) {
+        chats += charChats.size;
+        for (const [chatId, stored] of charChats) {
+            let chat = stored;
+            if (requireComplete && isColdStorageChat(stored)) {
+                chat = { ...stored };
+                if (!restoreColdStorageChat(chat)) throw new Error(`Could not read cold chat ${chaId}/${chatId}`);
+            }
+            totalMessages += addInlayRefCounts(refCounts, [chat]);
+        }
+    }
+    const metas = listArchiveMetas();
+    const indexedArchives = new Set();
+    for (const meta of metas) {
+        const rowId = archiveRowId(meta.chaId, meta.archivedAt);
+        if (requireComplete) indexedArchives.add(archiveKey(meta.chaId, meta.archivedAt));
+        let refs = meta.inlayRefs;
+        if (!refs || typeof refs !== 'object' || (requireComplete && Array.isArray(refs))) {
+            throw new Error(`archive index lacks inlay references: ${rowId}`);
+        }
+        if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
+            try {
+                const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
+                if (!decoded && requireComplete) throw new Error(`Could not read archive ${rowId}`);
+                if (decoded) {
+                    const decodedChats = decoded.payload.character.chats;
+                    if (!decodedChats.every(restoreColdStorageChat)) throw new Error(`Could not read cold chat in archive ${rowId}`);
+                    const rebuilt = Object.create(null);
+                    addInlayRefCounts(rebuilt, decodedChats);
+                    refs = rebuilt;
+                    try {
+                        kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({
+                            ...meta, inlayRefs: rebuilt, inlayRefsVersion: INLAY_REFS_VERSION,
+                        }), 'utf-8'));
+                    } catch (err) {
+                        logger.warn(`[Inlay] could not update archive ${rowId} inlay counts: ${err?.message || err}`);
+                    }
+                }
+            } catch (err) {
+                if (requireComplete) throw err;
+                logger.warn(`[Inlay] archive ${rowId} kept its old inlay counts: ${err?.message || err}`);
+            }
+        }
+        for (const [id, count] of Object.entries(refs)) {
+            if (requireComplete && (!Number.isSafeInteger(count) || count < 0)) {
+                throw new Error(`Invalid inlay reference count in archive ${rowId}`);
+            }
+            if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
+        }
+    }
+    if (requireComplete) {
+        for (const key of kvList(ARCHIVE_PREFIX)) {
+            if (!indexedArchives.has(key)) throw new Error(`Archive lacks an inlay reference index: ${key}`);
+        }
+    }
+    return { scannedAt: Date.now(), totalMessages, refCounts, sources: { chats, archived: metas.length } };
+}
+
 app.get('/api/inlays/references', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
-        const result = await queueStorageOperation(async () => {
-            await ensureChatStore();
-            // Null-prototype map: an id such as "constructor" must still count.
-            const refCounts = Object.create(null);
-            let totalMessages = 0;
-            let chats = 0;
-            for (const charChats of fullChatStore.values()) {
-                const list = Array.from(charChats.values());
-                chats += list.length;
-                totalMessages += addInlayRefCounts(refCounts, list);
-            }
-            let archived = 0;
-            for (const meta of listArchiveMetas()) {
-                archived++;
-                let refs = meta.inlayRefs;
-                // Fail closed: an index row without inlay counts cannot vouch
-                // for its chats, and skipping it would under-count.
-                if (!refs || typeof refs !== 'object') {
-                    throw new Error(`archive index lacks inlay references: ${archiveRowId(meta.chaId, meta.archivedAt)}`);
-                }
-                if (meta.inlayRefsVersion !== INLAY_REFS_VERSION) {
-                    // Counted by an older scanner that missed swipes and script
-                    // variables: count again from the payload, once. An
-                    // unreadable payload keeps its old counts, as before.
-                    try {
-                        const decoded = await decodeArchivePayload(meta.chaId, meta.archivedAt);
-                        if (decoded) {
-                            refs = Object.create(null);
-                            addInlayRefCounts(refs, decoded.payload.character.chats);
-                            kvSet(archiveMetaKey(meta.chaId, meta.archivedAt), Buffer.from(JSON.stringify({ ...meta, inlayRefs: refs, inlayRefsVersion: INLAY_REFS_VERSION }), 'utf-8'));
-                        }
-                    } catch (err) {
-                        logger.warn(`[Inlay] archive ${archiveRowId(meta.chaId, meta.archivedAt)} kept its old inlay counts: ${err?.message || err}`);
-                    }
-                }
-                for (const [id, count] of Object.entries(refs)) {
-                    if (typeof count === 'number' && count > 0) refCounts[id] = (refCounts[id] ?? 0) + count;
-                }
-            }
-            return { scannedAt: Date.now(), totalMessages, refCounts, sources: { chats, archived } };
-        });
+        const result = await queueStorageOperation(() => scanChatInlayReferences());
         res.json(result);
     } catch (err) {
         logger.warn(`[Inlay] reference scan failed: ${err?.message || err}`);
@@ -7650,7 +8702,7 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
         assetRefs: Array.from(buildUncleanableSet({ characters: [full] })),
         // Inlay references of the archived chats, for /api/inlays/references.
         inlayRefs: (() => { const counts = Object.create(null); addInlayRefCounts(counts, fullChats); return counts; })(),
-        inlayRefsVersion: INLAY_REFS_VERSION,
+        inlayRefsVersion: fullChats.some(isColdStorageChat) ? null : INLAY_REFS_VERSION,
     };
     kvSet(archiveMetaKey(chaId, archivedAt), Buffer.from(JSON.stringify(meta), 'utf-8'));
     logger.info(`[Archive] deactivated ${chaId}@${archivedAt} (${encoded.length} bytes, ${meta.chatCount} chats, ${meta.assetRefs.length} asset refs)`);
@@ -7660,13 +8712,20 @@ async function writeArchiveRow(db, chaId, { acceptLostChats = false } = {}) {
 app.post('/api/characters/:chaId/archive', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const chaId = req.params.chaId;
     if (!isArchivableChaId(chaId)) {
         return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
     }
     try {
         await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
             await flushPendingDb();
+            ensureObligationsLoaded();
             if (!(await loadDbCacheIfMissing())) {
                 return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
             }
@@ -7691,6 +8750,9 @@ const ARCHIVE_BATCH_MAX = 100;
 app.post('/api/characters/archive-batch', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const chaIds = req.body?.chaIds;
     if (!Array.isArray(chaIds) || chaIds.length === 0 || chaIds.length > ARCHIVE_BATCH_MAX
         || chaIds.some((id) => typeof id !== 'string') || new Set(chaIds).size !== chaIds.length) {
@@ -7699,7 +8761,11 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
     const acceptLostChats = req.body?.acceptLostChats === true;
     try {
         await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
             await flushPendingDb();
+            ensureObligationsLoaded();
             if (!(await loadDbCacheIfMissing())) {
                 return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
             }
@@ -7726,16 +8792,42 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+function deterministicArchiveCollisionChatIdForAttempt(chaId, archivedAt, slotIndex, origChatId, attempt) {
+    const seed = `pocketrisu-archive-rename-v1\0${chaId}\0${String(archivedAt)}\0${String(slotIndex)}\0${origChatId || ''}${attempt === 0 ? '' : `\0${String(attempt)}`}`;
+    const buf = Buffer.from(nodeCrypto.createHash('sha256').update(seed, 'utf8').digest().subarray(0, 16));
+    buf[6] = (buf[6] & 0x0f) | 0x50;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    const hex = buf.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function deterministicArchiveCollisionChatId(chaId, archivedAt, slotIndex, origChatId, liveIds, ownIds) {
+    for (let attempt = 0; attempt < 1024; attempt++) {
+        const candidate = deterministicArchiveCollisionChatIdForAttempt(chaId, archivedAt, slotIndex, origChatId, attempt);
+        if (!liveIds.has(candidate) && !ownIds.has(candidate)) {
+            return candidate;
+        }
+    }
+    return nodeCrypto.randomUUID();
+}
+
 app.post('/api/characters/:chaId/activate', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const chaId = req.params.chaId;
     if (!isArchivableChaId(chaId)) {
         return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
     }
     try {
         await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return res.status(409).json({ error: 'Another import is already in progress' });
+            }
             await flushPendingDb();
+            ensureObligationsLoaded();
             if (!(await loadDbCacheIfMissing())) {
                 return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
             }
@@ -7762,34 +8854,185 @@ app.post('/api/characters/:chaId/activate', async (req, res, next) => {
                 return res.status(404).json({ error: 'Deactivated character data is missing', code: 'ARCHIVE_PAYLOAD_MISSING' });
             }
             const full = decoded.payload.character;
-            assignMissingChatIds({ characters: [full] });
+            if (!Array.isArray(full.chats)) full.chats = [];
             // The browser keeps every chaId and chat id unique across the
             // database and renames a returning chat whose id another chat took
-            // meanwhile — away from its body. Rename here instead, where the
-            // body moves with it (the row itself is left unchanged).
+            // meanwhile — away from its body. Rename deterministically here instead,
+            // where the body moves with it and survives restarts/retries without duplication.
+            await ensureChatStore();
+            ensureObligationsLoaded();
             const liveIds = new Set();
             for (const c of Array.isArray(db.characters) ? db.characters : []) {
                 if (c?.chaId) liveIds.add(c.chaId);
                 for (const ch of Array.isArray(c?.chats) ? c.chats : []) if (ch?.id) liveIds.add(ch.id);
             }
+            const unlistedForCha = new Set(
+                Array.from(unlistedChatPosts.values())
+                    .filter((p) => p.chaId === chaId)
+                    .map((p) => p.chatId)
+            );
             const ownIds = new Set([chaId]);
-            for (const chat of full.chats) {
-                if (!chat || typeof chat !== 'object') continue;
-                if (!chat.id || liveIds.has(chat.id) || ownIds.has(chat.id)) {
-                    const next = nodeCrypto.randomUUID();
-                    logger.warn(`[Archive] activate ${chaId}: chat id ${chat.id || '(none)'} is taken; renamed to ${next}`);
+            const renamedByOrigId = new Map();
+            const slotFinalIds = [];
+            const slotOrigIds = [];
+            for (let slotIndex = 0; slotIndex < full.chats.length; slotIndex++) {
+                const chat = full.chats[slotIndex];
+                if (!chat || typeof chat !== 'object') {
+                    slotFinalIds.push(null);
+                    slotOrigIds.push('');
+                    continue;
+                }
+                const origId = typeof chat.id === 'string' ? chat.id : '';
+                if (!origId || liveIds.has(origId) || ownIds.has(origId)) {
+                    const next = deterministicArchiveCollisionChatId(chaId, archivedAt, slotIndex, origId, liveIds, ownIds);
+                    logger.warn(`[Archive] activate ${chaId}: chat id ${origId || '(none)'} is taken; renamed to ${next}`);
                     chat.id = next;
+                    if (origId && !renamedByOrigId.has(origId)) renamedByOrigId.set(origId, slotIndex);
+                } else if (!unlistedForCha.has(origId)) {
+                    const priorRenamed = deterministicArchiveCollisionChatId(chaId, archivedAt, slotIndex, origId, liveIds, ownIds);
+                    if (unlistedForCha.has(priorRenamed) && !liveIds.has(priorRenamed) && !ownIds.has(priorRenamed)) {
+                        chat.id = priorRenamed;
+                        if (!renamedByOrigId.has(origId)) renamedByOrigId.set(origId, slotIndex);
+                    }
                 }
                 ownIds.add(chat.id);
+                slotFinalIds.push(chat.id);
+                slotOrigIds.push(origId);
             }
-            await ensureChatStore();
             const charChats = new Map();
+            const slotCount = full.chats.length;
             for (const chat of full.chats) {
                 if (!chat || chat._stub === true || !Array.isArray(chat.message)) continue;
                 charChats.set(chat.id, chat);
             }
+            const matchingPosts = Array.from(unlistedChatPosts.values())
+                .filter((p) => p.chaId === chaId)
+                .sort((a, b) => (a.at - b.at) || (a.chatId < b.chatId ? -1 : a.chatId > b.chatId ? 1 : 0));
+            const nextUnlisted = new Map(unlistedChatPosts);
+            const migratedBodies = [];
+            const obsoleteBodyKeys = [];
+            let extraCollisionIdx = 0;
+            const findPriorSlotForPost = (postChatId) => {
+                for (let s = 0; s < slotOrigIds.length; s++) {
+                    if (!slotFinalIds[s]) continue;
+                    for (let attempt = 0; attempt < 1024; attempt++) {
+                        if (deterministicArchiveCollisionChatIdForAttempt(chaId, archivedAt, s, slotOrigIds[s], attempt) === postChatId) {
+                            return s;
+                        }
+                    }
+                }
+                return null;
+            };
+            for (const post of matchingPosts) {
+                const rawSnap = kvGet(unlistedChatBodyKey(chaId, post.chatId));
+                if (!rawSnap) continue;
+                let snapshot;
+                try {
+                    snapshot = JSON.parse(Buffer.from(rawSnap).toString('utf-8'));
+                } catch (err) {
+                    const e = new Error(`Failed to load pending chat body for ${chaId}/${post.chatId}: ${err?.message || err}`);
+                    e.httpStatus = 500;
+                    throw e;
+                }
+                if (!validateUnlistedChatSnapshot(snapshot, post)) {
+                    const e = new Error(`Failed to load pending chat body for ${chaId}/${post.chatId}: invalid chat snapshot`);
+                    e.httpStatus = 500;
+                    throw e;
+                }
+                let matchedSlotIndex = null;
+                if (
+                    post.archivedAt === archivedAt
+                    && Number.isInteger(post.archiveSlotIndex)
+                    && post.archiveSlotIndex >= 0
+                    && post.archiveSlotIndex < slotFinalIds.length
+                    && slotFinalIds[post.archiveSlotIndex]
+                ) {
+                    matchedSlotIndex = post.archiveSlotIndex;
+                } else if (renamedByOrigId.has(post.chatId)) {
+                    matchedSlotIndex = renamedByOrigId.get(post.chatId);
+                } else {
+                    const directSlot = slotFinalIds.indexOf(post.chatId);
+                    if (directSlot >= 0) matchedSlotIndex = directSlot;
+                    else matchedSlotIndex = findPriorSlotForPost(post.chatId);
+                }
+                let targetChatId = post.chatId;
+                if (matchedSlotIndex !== null) {
+                    targetChatId = slotFinalIds[matchedSlotIndex];
+                } else if (liveIds.has(post.chatId)) {
+                    targetChatId = deterministicArchiveCollisionChatId(
+                        chaId,
+                        archivedAt,
+                        slotCount + extraCollisionIdx,
+                        post.chatId,
+                        liveIds,
+                        ownIds,
+                    );
+                    extraCollisionIdx++;
+                    ownIds.add(targetChatId);
+                }
+                delete snapshot._stub;
+                snapshot.id = targetChatId;
+                const existingIdx = full.chats.findIndex((c) => c?.id === targetChatId);
+                if (existingIdx >= 0) full.chats[existingIdx] = snapshot;
+                else {
+                    full.chats.push(snapshot);
+                    ownIds.add(targetChatId);
+                }
+                charChats.set(targetChatId, snapshot);
+                const needsMetadataAttach = matchedSlotIndex !== null && (post.archivedAt !== archivedAt || post.archiveSlotIndex !== matchedSlotIndex);
+                if (targetChatId !== post.chatId || needsMetadataAttach) {
+                    const oldMapKey = `${chaId}\0${post.chatId}`;
+                    const newMapKey = `${chaId}\0${targetChatId}`;
+                    if (targetChatId !== post.chatId) nextUnlisted.delete(oldMapKey);
+                    const existingNext = nextUnlisted.get(newMapKey);
+                    if (targetChatId === post.chatId || !existingNext || existingNext.at <= post.at) {
+                        nextUnlisted.set(newMapKey, {
+                            chaId,
+                            chatId: targetChatId,
+                            at: post.at,
+                            hash: computeChatContentHash(snapshot),
+                            ...(matchedSlotIndex !== null ? { archivedAt, archiveSlotIndex: matchedSlotIndex } : {}),
+                        });
+                        if (targetChatId !== post.chatId) {
+                            migratedBodies.push([
+                                unlistedChatBodyKey(chaId, targetChatId),
+                                Buffer.from(JSON.stringify(snapshot), 'utf-8'),
+                            ]);
+                        }
+                    }
+                    if (targetChatId !== post.chatId) {
+                        obsoleteBodyKeys.push(unlistedChatBodyKey(chaId, post.chatId));
+                    }
+                }
+            }
+            if (obsoleteBodyKeys.length > 0 || migratedBodies.length > 0 || nextUnlisted.size > 0) {
+                let anyPostChanged = obsoleteBodyKeys.length > 0;
+                if (!anyPostChanged && nextUnlisted.size === unlistedChatPosts.size) {
+                    for (const [k, v] of nextUnlisted) {
+                        const prev = unlistedChatPosts.get(k);
+                        if (!prev || prev.archivedAt !== v.archivedAt || prev.archiveSlotIndex !== v.archiveSlotIndex) {
+                            anyPostChanged = true;
+                            break;
+                        }
+                    }
+                }
+                if (anyPostChanged) {
+                    sqliteDb.transaction(() => {
+                        syncObligationMapToDb(UNLISTED_CHAT_POSTS_KEY, nextUnlisted);
+                        for (const [k, v] of migratedBodies) kvSet(k, v);
+                        for (const oldKey of obsoleteBodyKeys) kvDel(oldKey);
+                    })();
+                    replaceObligationMap(unlistedChatPosts, nextUnlisted);
+                }
+            }
             fullChatStore.set(chaId, charChats);
+            invalidateChatFingerprintSidecarForChar(chaId);
             pendingActivations.set(chaId, archivedAt);
+            const slotMap = new Map();
+            for (let idx = 0; idx < slotFinalIds.length; idx++) {
+                if (slotFinalIds[idx]) slotMap.set(slotFinalIds[idx], { archivedAt, slotIndex: idx });
+            }
+            pendingActivationSlots.set(chaId, slotMap);
             // Client view: chats as stubs, asset array as a manifest descriptor.
             // `reconcile` reuses the live manifest when the content is unchanged.
             const clientView = stripDatabaseForClient({ characters: [full] }, { reconcileManifests: true }).characters[0];
@@ -7828,15 +9071,21 @@ app.get('/api/characters/archived/inline', async (req, res, next) => {
 app.post('/api/db/archive/purge-orphans', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             await flushPendingDb();
             if (!(await loadDbCacheIfMissing())) return { error: 'Database unavailable — refusing to purge' };
             const db = dbCache[DB_HEX_KEY];
             if (!db || !Array.isArray(db.characters)) return { error: 'Database decode failed — refusing to purge' };
             return { ok: true, ...purgeOrphanArchiveRows(db) };
         });
-        if (result.error) return res.status(400).json(result);
+        if (result.error) return res.status(result.status || 400).json({ error: result.error });
         logger.info(`[Archive] purged ${result.deleted} orphan row(s), ${result.metas} index row(s), ${result.bytes} bytes`);
         res.json(result);
     } catch (err) { next(err); }
@@ -7849,12 +9098,18 @@ app.post('/api/db/archive/purge-orphans', async (req, res, next) => {
 app.delete('/api/characters/:chaId/archive', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     const chaId = req.params.chaId;
     if (!isArchivableChaId(chaId)) {
         return res.status(400).json({ error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
     }
     try {
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             await flushPendingDb();
             if (!(await loadDbCacheIfMissing())) return { status: 404, error: 'No database', code: 'ARCHIVE_NO_DB' };
             const db = dbCache[DB_HEX_KEY];
@@ -8435,7 +9690,7 @@ app.get('/api/db/stats', async (req, res, next) => {
 app.get('/api/db/stats/characters', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
-        await ensureChatStore();
+        if (!fullChatStore) await queueStorageOperation(ensureChatStore);
         const raw = kvGet(DB_BLOB_KEY);
         if (!raw) {
             res.json({ characters: [], orphan: { count: 0, totalSize: 0 }, chatBytesNote: 'estimate' });
@@ -8634,13 +9889,19 @@ app.get('/api/db/stats/modules', async (req, res, next) => {
 app.post('/api/db/assets/purge-orphans', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             const sweep = await computeAssetSweep({ includeAssets: true, checkpointLabel: 'PurgeOrphans' });
             if (sweep.error) return sweep;
             return { ok: true, deleted: sweep.deleted, bytes: sweep.bytes, scanned: sweep.scanned };
         });
-        if (result.error) return res.status(400).json(result);
+        if (result.error) return res.status(result.status || 400).json({ error: result.error });
         logger.info(`[PurgeOrphans] removed ${result.deleted}/${result.scanned} assets (${result.bytes} bytes)`);
         res.json(result);
     } catch (err) { next(err); }
@@ -8649,9 +9910,15 @@ app.post('/api/db/assets/purge-orphans', async (req, res, next) => {
 app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const includeAssets = req.body?.assets === true;
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             return computeAssetSweep({
                 includeAssets,
                 assetGraceMs: AUTO_SWEEP_GRACE_MS,
@@ -8659,7 +9926,7 @@ app.post('/api/db/assets/auto-sweep', async (req, res, next) => {
                 checkpointLabel: 'AutoSweep',
             });
         });
-        if (result.error) return res.status(400).json(result);
+        if (result.error) return res.status(result.status || 400).json({ error: result.error });
         logger.info(`[AutoSweep] removed assets=${result.assetsDeleted}, remotes=${result.remotesDeleted}, scanned=${result.scanned}, bytes=${result.bytes}`);
         res.json(result);
     } catch (err) { next(err); }
@@ -8689,6 +9956,9 @@ app.post('/api/db/optimize', async (req, res, next) => {
         }
 
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             await flushPendingDb();
             const t0 = Date.now();
             // Reclaim chunks orphaned by edits/snapshot rotation before VACUUM, so
@@ -8721,6 +9991,7 @@ app.post('/api/db/optimize', async (req, res, next) => {
                 chunksReclaimed: gcDeleted,
             };
         });
+        if (result.error) return res.status(result.status || 400).json({ error: result.error });
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -8728,12 +9999,18 @@ app.post('/api/db/optimize', async (req, res, next) => {
 app.post('/api/db/wal-checkpoint', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (importInProgress) {
+        return res.status(409).json({ error: 'Another import is already in progress' });
+    }
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const walFilePath = path.join(saveDir, 'risuai.db-wal');
         const preWalSize = statSafe(walFilePath)?.size ?? 0;
 
         const result = await queueStorageOperation(async () => {
+            if (importInProgress) {
+                return { status: 409, error: 'Another import is already in progress' };
+            }
             await flushPendingDb();
             const t0 = Date.now();
             checkpointWal('TRUNCATE');
@@ -8747,6 +10024,7 @@ app.post('/api/db/wal-checkpoint', async (req, res, next) => {
                 reclaimed: Math.max(0, preWalSize - postWalSize),
             };
         });
+        if (result.error) return res.status(result.status || 400).json({ error: result.error });
         res.json(result);
     } catch (err) { next(err); }
 });
@@ -8878,15 +10156,30 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
         if (!isSnapshotKey(key)) {
             return res.status(400).json({ error: 'Invalid snapshot key' });
         }
-        const blob = kvGet(key);
-        if (!blob) {
-            return res.status(404).json({ error: 'Snapshot not found' });
-        }
         let snapshotMissing = false;
         let blockedByImport = false;
+        let invalidSnapshot;
         await queueStorageOperation(async () => {
             if (importInProgress) {
                 blockedByImport = true;
+                return;
+            }
+            const blob = kvGet(key);
+            if (!blob) {
+                snapshotMissing = true;
+                return;
+            }
+            try {
+                let damagedBlock;
+                const decoded = await decodeRisuSave(blob, {
+                    onBlockError: ({ error }) => { damagedBlock ??= error; },
+                });
+                if (damagedBlock) throw damagedBlock;
+                if (!isPlainRecordObject(decoded)) {
+                    throw new Error('Decoded database is not an object');
+                }
+            } catch (err) {
+                invalidSnapshot = `Invalid database snapshot: ${err?.message ?? err}`;
                 return;
             }
             restoringSnapshotKey = key;
@@ -8898,9 +10191,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             } finally {
                 restoringSnapshotKey = null;
             }
-            // A delete may have run while this waited in the queue. Copying a
-            // missing snapshot is a silent no-op that would still wipe the
-            // live plugin storage below, so stop here instead.
+            // Copying a missing snapshot would still wipe the live plugin rows.
             if (kvSize(key) === null) {
                 snapshotMissing = true;
                 return;
@@ -8911,6 +10202,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             sqliteDb.transaction(() => {
                 kvCopyValue(key, DB_BLOB_KEY);
                 pluginStorage.restoreFrom(snapshotPluginId(key));
+                kvDel(UNLISTED_CHAT_POSTS_KEY);
+                kvDelPrefix(UNLISTED_CHAT_BODY_PREFIX);
+                kvDel(DELETED_CHAT_IDS_KEY);
             })();
             // The flush above may have left one snapshot over the limits
             // while the restored one was protected.
@@ -8948,6 +10242,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
         }
         if (snapshotMissing) {
             return res.status(404).json({ error: 'Snapshot not found' });
+        }
+        if (invalidSnapshot) {
+            return res.status(422).json({ error: invalidSnapshot });
         }
         res.json({ ok: true });
     } catch (err) { next(err); }
@@ -9495,7 +10792,7 @@ app.post('/api/self-update', async (req, res) => {
         setTimeout(async () => {
             try {
             console.log(`[Update] Self-update to v${targetVersion} complete. Restarting...`);
-            try { await flushPendingDb(); } catch {}
+            try { await queueStorageOperation(() => flushPendingDb()); } catch {}
             try { checkpointWal('TRUNCATE'); } catch {}
 
             const port = process.env.PORT || 6001;

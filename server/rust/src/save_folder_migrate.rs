@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 
 use crate::auth::{check_active_session, check_auth, header_str};
 use crate::backup::{backup_import_max_bytes, backup_upload_stall_ms, ImportFlagGuard};
-use crate::chat_store::{flush_pending_db, invalidate_db_cache, REMOTE_MIGRATION_MARKER_KEY};
+use crate::chat_store::{
+    invalidate_db_cache, queue_db_flush, DELETED_CHAT_IDS_KEY, REMOTE_MIGRATION_MARKER_KEY,
+    UNLISTED_CHAT_BODY_PREFIX, UNLISTED_CHAT_POSTS_KEY,
+};
 use crate::db::{is_hex_str, KvDb, DB_BLOB_KEY};
 use crate::http_utils::{read_body_bytes, JSON_TEXT_LIMIT_BYTES};
 use crate::inlays;
@@ -53,7 +56,7 @@ fn is_pure_hex(s: &str) -> bool {
 }
 
 fn decode_hex_lossy(hex_name: &str) -> Option<String> {
-    if !is_pure_hex(hex_name) || hex_name.len() % 2 != 0 {
+    if !is_pure_hex(hex_name) || !hex_name.len().is_multiple_of(2) {
         return None;
     }
     let raw = hex::decode(hex_name).ok()?;
@@ -108,14 +111,25 @@ pub fn clear_existing_data(db: &KvDb) -> Result<(), String> {
     }
     db.kv_del_prefix(plugin_storage::PREFIX)?;
     db.kv_del(REMOTE_MIGRATION_MARKER_KEY)?;
+    db.kv_del(UNLISTED_CHAT_POSTS_KEY)?;
+    db.kv_del_prefix(UNLISTED_CHAT_BODY_PREFIX)?;
+    db.kv_del(DELETED_CHAT_IDS_KEY)?;
     db.clear_entities();
     Ok(())
+}
+
+fn is_reserved_migration_key(key: &str) -> bool {
+    MIGRATE_RESERVED_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
 async fn apply_hex_entries(
     state: &Arc<AppState>,
     entries: Vec<(String, Vec<u8>)>,
 ) -> Result<usize, String> {
+    let entries: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .filter(|(k, _)| !is_reserved_migration_key(k))
+        .collect();
     if entries.is_empty() {
         return Ok(0);
     }
@@ -123,7 +137,7 @@ async fn apply_hex_entries(
         return Err("Data does not contain database/database.bin".to_string());
     }
 
-    flush_pending_db(state, "save-folder-import").await?;
+    queue_db_flush(state, "save-folder-import").await?;
     {
         let mut db = state.db.lock().expect("db lock");
         let mut cache = state.cache.lock().expect("cache lock");
@@ -135,13 +149,6 @@ async fn apply_hex_entries(
         cache.last_snapshot_stamp = last_st;
     }
 
-    invalidate_db_cache(state);
-    state
-        .asset_manifests
-        .lock()
-        .expect("asset manifests lock")
-        .clear_cache();
-
     let count = entries.len();
     {
         let mut db = state.db.lock().expect("db lock");
@@ -150,9 +157,19 @@ async fn apply_hex_entries(
             for (key, value) in &entries {
                 tx_db.kv_set(key, value)?;
             }
+            tx_db.kv_del(UNLISTED_CHAT_POSTS_KEY)?;
+            tx_db.kv_del_prefix(UNLISTED_CHAT_BODY_PREFIX)?;
+            tx_db.kv_del(DELETED_CHAT_IDS_KEY)?;
             Ok(())
         })?;
     }
+
+    invalidate_db_cache(state);
+    state
+        .asset_manifests
+        .lock()
+        .expect("asset manifests lock")
+        .clear_cache();
 
     state.session_lock.revoke_all();
     let _ = fs::remove_dir_all(&state.inlay_dir);
@@ -191,6 +208,9 @@ pub async fn import_hex_files_from_dir(
         let Some(key) = decode_hex_lossy(&hex_file) else {
             continue;
         };
+        if is_reserved_migration_key(&key) {
+            continue;
+        }
         let value = fs::read(dir.join(&hex_file))
             .map_err(|e| format!("Failed to read {hex_file}: {e}"))?;
         entries.push((key, value));
@@ -404,10 +424,12 @@ pub async fn post_save_folder_upload(
     }
 }
 
+type HexSaveEntry = (String, Vec<u8>);
+
 fn extract_zip_hex_entries(
     zip_bytes: Vec<u8>,
     max_unzip_bytes: u64,
-) -> Result<Vec<(String, Vec<u8>)>, (StatusCode, String)> {
+) -> Result<Vec<HexSaveEntry>, (StatusCode, String)> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or corrupted zip file".to_string()))?;
 

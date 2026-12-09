@@ -7,47 +7,40 @@
     CheckIcon,
   } from "@lucide/svelte";
   import { language } from "src/lang";
-  import { DBState, selectedCharID } from "src/ts/stores.svelte";
+  import type { SerializableHypaV3Data } from "src/ts/process/memory/hypav3";
   import type { Category, CategoryManagerState, SearchState, FilterState } from "./types";
-  import { createCategoryId } from "./utils";
+  import { createCategoryId, getSummaryCategoryId } from "./utils";
 
   interface Props {
     categoryManagerState: CategoryManagerState;
+    hypaV3Data: SerializableHypaV3Data;
     searchState: SearchState;
+    categories: Category[];
+    categoryIds: ReadonlySet<string>;
     filterState?: FilterState;
     onCategoryFilter?: (categoryId: string) => void;
   }
 
   let {
     categoryManagerState = $bindable(),
+    hypaV3Data,
     searchState = $bindable(),
+    categories,
+    categoryIds,
     filterState,
     onCategoryFilter,
   }: Props = $props();
 
-  const hypaV3Data = $derived(
-    DBState.db.characters[$selectedCharID].chats[
-      DBState.db.characters[$selectedCharID].chatPage
-    ].hypaV3Data
-  );
-
-  let categories = $derived((() => {
-    const savedCategories = hypaV3Data.categories || [];
-    const uncategorized = { id: "", name: language.hypaV3Modal.unclassified };
-
-    const hasUncategorized = savedCategories.some(c => c.id === "");
-
-    if (hasUncategorized) {
-      return [uncategorized, ...savedCategories.filter(c => c.id !== "")];
-    } else {
-      return [uncategorized, ...savedCategories];
-    }
-  })());
+  const isCurrent = $derived(categoryManagerState.target !== null && categoryManagerState.target === hypaV3Data);
 
   function closeCategoryManager() {
-    categoryManagerState.isOpen = false;
+    categoryManagerState.target = null;
     categoryManagerState.editingCategory = null;
   }
+
+  $effect.pre(() => {
+    if (categoryManagerState.target && !isCurrent) closeCategoryManager();
+  });
 
   function startEditCategory(category: Category) {
     categoryManagerState.editingCategory = { ...category };
@@ -58,12 +51,16 @@
   }
 
   function saveEditingCategory() {
-    if (!categoryManagerState.editingCategory) return;
+    const draft = categoryManagerState.editingCategory;
+    if (!isCurrent || !draft) return;
 
-    if (categoryManagerState.editingCategory.id === "") {
-      addCategory(categoryManagerState.editingCategory.name);
+    const name = draft.name.trim();
+    if (!name) return;
+
+    if (draft.id === "") {
+      addCategory(name);
     } else {
-      updateCategory(categoryManagerState.editingCategory.id, categoryManagerState.editingCategory.name);
+      updateCategory(draft.id, name);
     }
 
     categoryManagerState.editingCategory = null;
@@ -89,7 +86,7 @@
   }
 
   function deleteCategory(id: string) {
-    if (id === "") return;
+    if (!isCurrent || id === "") return;
 
     for (const summary of hypaV3Data.summaries) {
       if (summary.categoryId === id) {
@@ -108,13 +105,13 @@
   }
 
   function selectCategory(categoryId: string) {
+    if (!isCurrent) return;
     categoryManagerState.selectedCategoryFilter = categoryId;
     if (onCategoryFilter) {
       onCategoryFilter(categoryId);
     }
     if (searchState) {
       searchState.query = '';
-      searchState.results = [];
       searchState.currentResultIndex = -1;
     }
     closeCategoryManager();
@@ -122,7 +119,7 @@
 </script>
 
 <!-- Category Manager Modal -->
-{#if categoryManagerState.isOpen}
+{#if isCurrent}
   <div class="fixed inset-0 z-50 p-4 bg-black/70 flex items-center justify-center">
     <div class="bg-zinc-900 rounded-lg p-6 w-full max-w-md">
       <div class="flex justify-between items-center mb-6">
@@ -131,6 +128,7 @@
           <!-- Add Category Button -->
           <button
             class="p-2 text-zinc-400 hover:text-green-400 transition-colors"
+            aria-label={language.add}
             onclick={startAddCategory}
           >
             <PlusIcon class="w-5 h-5" />
@@ -138,6 +136,7 @@
           <!-- Close Button -->
           <button
             class="p-2 text-zinc-400 hover:text-zinc-200 transition-colors"
+            aria-label={language.close}
             onclick={closeCategoryManager}
           >
             <XIcon class="w-5 h-5" />
@@ -163,31 +162,45 @@
         </button>
 
         {#each categories as category}
-          {@const count = hypaV3Data.summaries.filter(s => (s.categoryId || '') === category.id).length}
+          {@const count = hypaV3Data.summaries.filter(s => getSummaryCategoryId(s.categoryId, categoryIds) === category.id).length}
           <div
             class="flex items-center gap-3 px-3 py-2.5 rounded transition-colors {categoryManagerState.selectedCategoryFilter === category.id
               ? 'bg-blue-600 text-white'
               : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'}"
           >
             {#if categoryManagerState.editingCategory?.id === category.id}
-              <input
-                type="text"
-                class="flex-1 px-3 py-1.5 text-sm rounded-sm border border-zinc-600 bg-zinc-900 text-zinc-200 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
-                bind:value={categoryManagerState.editingCategory.name}
-                placeholder={language.hypaV3Modal.categoryName}
-              />
-              <button
-                class="p-1.5 text-green-400 hover:text-green-300 transition-colors"
-                onclick={saveEditingCategory}
+              <form
+                class="flex min-w-0 flex-1 items-center gap-3"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  saveEditingCategory();
+                }}
               >
-                <CheckIcon class="w-4 h-4" />
-              </button>
-              <button
-                class="p-1.5 text-zinc-400 hover:text-zinc-200 transition-colors"
-                onclick={cancelEditingCategory}
-              >
-                <XIcon class="w-4 h-4" />
-              </button>
+                <input
+                  type="text"
+                  required
+                  class="min-w-0 flex-1 px-3 py-1.5 text-sm rounded-sm border border-zinc-600 bg-zinc-900 text-zinc-200 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                  bind:value={categoryManagerState.editingCategory.name}
+                  aria-label={language.hypaV3Modal.categoryName}
+                  placeholder={language.hypaV3Modal.categoryName}
+                />
+                <button
+                  type="submit"
+                  class="p-1.5 text-green-400 hover:text-green-300 transition-colors disabled:opacity-50"
+                  aria-label={language.apply}
+                  disabled={!categoryManagerState.editingCategory.name.trim()}
+                >
+                  <CheckIcon class="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  class="p-1.5 text-zinc-400 hover:text-zinc-200 transition-colors"
+                  aria-label={language.cancel}
+                  onclick={cancelEditingCategory}
+                >
+                  <XIcon class="w-4 h-4" />
+                </button>
+              </form>
             {:else}
               <button
                 class="flex-1 text-sm text-left"

@@ -453,3 +453,67 @@ test('setFullChat does not reuse a message already claimed by chatId for a posit
     { role: 'user', data: 'moved', chatId: 'id-1', time: 1 },
   ])
 })
+
+test('stopChat stops each invocation on the same warm Lua VM', async () => {
+  const code = 'function onStart(id) stopChat(id) end'
+  const options = { char: { chaId: 'stop-char' }, chat: { id: 'stop-chat', message: [] }, mode: 'start' }
+  for (let i = 0; i < 2; i++) {
+    expect((await runScripted(code, options as never)).stopSending).toBe(true)
+  }
+})
+
+test('identical Lua scripts in two rooms overlap an awaited host call and retain independent globals', async () => {
+  const { requestChatData } = await import('./request/request')
+  const { getDatabase } = await import('../storage/database.svelte')
+  const chars = ['a', 'b'].map(id => ({
+    chaId: 'lua-' + id, type: 'character', chatPage: 0,
+    chats: [{ id, message: [], scriptstate: { $name: 'owner-' + id } }],
+  }))
+  vi.mocked(getDatabase).mockReturnValue({ characters: chars } as never)
+  const code = `
+    visits = 0
+    onStart = async(function(id)
+      visits = visits + 1
+      local name = getChatVar(id, "name")
+      local response = simpleLLM(id, name):await()
+      setChatVar(id, "saved", name .. "/" .. response.result)
+      return visits
+    end)
+  `
+  const release = new Map<string, () => void>()
+  const request = vi.mocked(requestChatData)
+  request.mockImplementation(async arg => {
+    const id = arg.currentChat!.id
+    await new Promise<void>(resolve => { release.set(id, resolve) })
+    return { type: 'success', result: 'reply-' + id }
+  })
+  const run = (char: typeof chars[number]) => runScripted(code, {
+    char: char as never, chat: char.chats[0] as never, mode: 'start', lowLevelAccess: true,
+  })
+  const a = run(chars[0])
+  const b = run(chars[1])
+  const both = Promise.all([a, b])
+  try {
+    await vi.waitFor(() => expect([...release.keys()].sort()).toEqual(['a', 'b']))
+    for (const c of chars) {
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({ currentChar: c, currentChat: c.chats[0],
+        formated: [{ role: 'user', content: 'owner-' + c.chats[0].id }] }), 'model', undefined)
+    }
+    release.get('b')!()
+    expect((await b).res).toBe(1)
+    expect(chars[0].chats[0].scriptstate).not.toHaveProperty('$saved')
+    release.get('a')!()
+    expect((await both).map(r => r.res)).toEqual([1, 1])
+    expect(chars.map(c => c.chats[0].scriptstate)).toEqual([
+      { $name: 'owner-a', $saved: 'owner-a/reply-a' },
+      { $name: 'owner-b', $saved: 'owner-b/reply-b' },
+    ])
+    request.mockResolvedValue({ type: 'success', result: 'again' })
+    expect((await run(chars[0])).res).toBe(2)
+  } finally {
+    request.mockResolvedValue({ type: 'success', result: 'ok' })
+    for (const resume of release.values()) resume()
+    await Promise.allSettled([a, b])
+    vi.mocked(getDatabase).mockReturnValue({ characters: [] } as never)
+  }
+})

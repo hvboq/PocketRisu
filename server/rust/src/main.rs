@@ -38,13 +38,6 @@ async fn main() -> ExitCode {
 
     let tls_acceptor = pocketrisu_server::tls::try_load_tls_acceptor(&cwd);
     let https_mode = tls_acceptor.is_some();
-    let state = match AppState::init_with_https(cwd, dist_dir, config.port, https_mode) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: failed to initialize backend state: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
 
     let listener = match TcpListener::bind(config.bind_addr()).await {
         Ok(listener) => listener,
@@ -58,6 +51,14 @@ async fn main() -> ExitCode {
         Ok(addr) => addr,
         Err(err) => {
             eprintln!("error: failed to read listen address: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let state = match AppState::init_with_https(cwd, dist_dir, local_addr.port(), https_mode) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to initialize backend state: {err}");
             return ExitCode::FAILURE;
         }
     };
