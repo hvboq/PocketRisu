@@ -1,7 +1,10 @@
 package com.pocketrisu.app
 
+import android.Manifest
 import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +18,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
@@ -26,6 +31,20 @@ import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
   private val downloadExecutor = Executors.newSingleThreadExecutor()
+  private val pendingDownloads = mutableListOf<() -> Unit>()
+  private val localNetworkPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    if (!granted) {
+      Toast.makeText(applicationContext, "Local network permission is required to connect to LAN servers", Toast.LENGTH_LONG).show()
+    }
+  }
+  private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    if (granted) {
+      pendingDownloads.forEach { it() }
+    } else {
+      Toast.makeText(applicationContext, "Storage permission is required to save downloads", Toast.LENGTH_LONG).show()
+    }
+    pendingDownloads.clear()
+  }
   @Volatile private var activeWebView: WebView? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,6 +53,12 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
+
+    if (Build.VERSION.SDK_INT >= 37 &&
+      ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+    ) {
+      localNetworkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    }
 
     val contentView = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, windowInsets ->
@@ -78,8 +103,19 @@ class MainActivity : TauriActivity() {
         return@setDownloadListener
       }
       val cookie = CookieManager.getInstance().getCookie(url)
-      downloadExecutor.execute {
-        saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+      val download = {
+        downloadExecutor.execute {
+          saveHttpDownload(url, userAgent, contentDisposition, mimetype, cookie)
+        }
+        Unit
+      }
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+      ) {
+        pendingDownloads.add(download)
+        if (pendingDownloads.size == 1) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+      } else {
+        download()
       }
     }
   }
@@ -206,7 +242,9 @@ class MainActivity : TauriActivity() {
         val completed = ContentValues().apply {
           put(MediaStore.Downloads.IS_PENDING, 0)
         }
-        resolver.update(uri, completed, null, null)
+        if (resolver.update(uri, completed, null, null) != 1) {
+          throw IllegalStateException("Failed to complete Downloads entry")
+        }
       } catch (err: Exception) {
         resolver.delete(uri, null, null)
         throw err
@@ -214,16 +252,23 @@ class MainActivity : TauriActivity() {
       return
     }
 
-    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-    dir.mkdirs()
+    @Suppress("DEPRECATION")
+    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    if (!dir.isDirectory && !dir.mkdirs()) throw IllegalStateException("Failed to create Downloads directory")
     val target = uniqueDownloadFile(dir, fileName)
-    FileOutputStream(target).use { output ->
-      while (true) {
-        val read = input.read(buffer)
-        if (read <= 0) break
-        output.write(buffer, 0, read)
+    try {
+      FileOutputStream(target).use { output ->
+        while (true) {
+          val read = input.read(buffer)
+          if (read <= 0) break
+          output.write(buffer, 0, read)
+        }
       }
+    } catch (err: Exception) {
+      target.delete()
+      throw err
     }
+    MediaScannerConnection.scanFile(applicationContext, arrayOf(target.path), arrayOf(mimeType), null)
   }
 
   private fun resolveDownloadFileName(
@@ -269,16 +314,17 @@ class MainActivity : TauriActivity() {
     return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "download.bin" else cleaned
   }
 
-  private fun uniqueDownloadFile(dir: File, fileName: String): File {
-    val initial = File(dir, fileName)
-    if (!initial.exists()) return initial
-    val dotIdx = fileName.lastIndexOf('.')
-    val stem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
-    val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
-    for (idx in 1..9999) {
-      val candidate = File(dir, "$stem ($idx)$ext")
-      if (!candidate.exists()) return candidate
-    }
-    return initial
+}
+
+internal fun uniqueDownloadFile(dir: File, fileName: String): File {
+  val initial = File(dir, fileName)
+  if (initial.createNewFile()) return initial
+  val dotIdx = fileName.lastIndexOf('.')
+  val stem = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+  val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+  for (idx in 1..9999) {
+    val candidate = File(dir, "$stem ($idx)$ext")
+    if (candidate.createNewFile()) return candidate
   }
+  throw IllegalStateException("Too many files named $fileName")
 }

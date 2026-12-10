@@ -56,7 +56,7 @@ corepack pnpm run tauri:build:nobundle
 Prerequisites:
 - Rust Android targets (`aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`)
 - Java 17/21/25 (e.g. Android Studio JBR, not OpenJDK 27+)
-- Android SDK + NDK `28.2.13676358` (`ANDROID_HOME`, `NDK_HOME`)
+- Android SDK platform 37.0 and NDK `28.2.13676358` (`ANDROID_HOME`, `NDK_HOME`)
 
 Build a release APK (arm64, or universal for all ABIs):
 
@@ -67,6 +67,7 @@ corepack pnpm run tauri:android:build:universal
 ```
 
 By default, release APKs sign with the Android debug keystore so sideloading works immediately. To sign with a release keystore, set `POCKETRISU_ANDROID_KEYSTORE_PATH`, `POCKETRISU_ANDROID_KEYSTORE_PASSWORD`, `POCKETRISU_ANDROID_KEY_ALIAS`, and `POCKETRISU_ANDROID_KEY_PASSWORD`.
+Debug-signed APKs from separate CI runs cannot update each other; use a persistent release keystore for upgradeable builds. Android 7–9 asks for storage permission before saving to the public Downloads folder. Android 17 asks for local network permission to connect to LAN servers; if setup appears before permission is granted, tap **Retry Current** afterward.
 
 ---
 
