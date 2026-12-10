@@ -414,15 +414,15 @@ function createModelJobs(opts = {}) {
         return { success: true };
     }
 
-    // Atomic take: delete-and-report in one statement, so among concurrent
-    // claimers exactly one sees claimed=true — the cross-device at-most-once
-    // guarantee for resuming an interrupted send.
     function clearPendingSendGeneration(chatId, generationId) {
         return { cleared: stmtPendingDeleteGeneration.run(chatId, generationId).changes > 0 };
     }
 
-    function claimPendingSend(chatId) {
-        const info = stmtPendingDelete.run(chatId);
+    // Both forms atomically delete and report, so only one claimer wins.
+    function claimPendingSend(chatId, generationId) {
+        const info = generationId === undefined
+            ? stmtPendingDelete.run(chatId)
+            : stmtPendingDeleteGeneration.run(chatId, generationId);
         return { claimed: info.changes > 0 };
     }
 
@@ -1050,6 +1050,14 @@ function createModelJobs(opts = {}) {
                 return res.status(400).send({ error: 'generationId is required' });
             }
             res.send(clearPendingSendGeneration(req.params.chatId, req.body.generationId));
+        }));
+
+        app.post('/api/pending-sends/:chatId/generations/claim', asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
+                return res.status(400).send({ error: 'generationId is required' });
+            }
+            res.send(claimPendingSend(req.params.chatId, req.body.generationId));
         }));
 
         app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {

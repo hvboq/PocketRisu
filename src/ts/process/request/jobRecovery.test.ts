@@ -682,6 +682,17 @@ describe('pending-send evaluation', () => {
         expect(calls.some((c) => c.url === '/api/pending-sends/chat-1/generations' && c.method === 'DELETE')).toBe(false)
     })
 
+    test('an older discovery cannot replace a newer resume generation', async () => {
+        const { recovery, pending } = await loadModules()
+        mocks.db.characters = [makeChar(makeChat({ message: [{ role: 'user', data: 'hello?' }] }))]
+        setupServer({})
+        const older = Date.now() - 20 * 60 * 1000
+        const newer = Date.now() - 10 * 60 * 1000
+        await recovery.evaluatePendingSend(record({ generationId: 'gen-new', createdAt: newer }), new Set())
+        await recovery.evaluatePendingSend(record({ generationId: 'gen-old', createdAt: older }), new Set())
+        expect(pending.takeResumable('chat-1')).toEqual({ generationId: 'gen-new', createdAt: newer })
+    })
+
     test('a record younger than the min age is left alone (send may still be running)', async () => {
         const { recovery, pending } = await loadModules()
         const chat = makeChat({ message: [{ role: 'user', data: 'hello?' }] })

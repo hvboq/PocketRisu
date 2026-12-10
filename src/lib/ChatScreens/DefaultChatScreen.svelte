@@ -19,7 +19,7 @@
     import { prepareComposerTarget } from "../../ts/process/composerTarget";
     import { createSendContext, resolveSendTarget, type ActiveSendContext } from "../../ts/process/sendContext";
     import type { SendTarget } from "../../ts/process/sendTarget";
-    import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
+    import { claimPendingSend, clearPendingSend, restoreResumable, resumableSends, takeResumable, type ResumableSend } from "../../ts/process/request/pendingSends";
     import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
     import { language } from "../../lang";
@@ -690,8 +690,6 @@ import { isMobile } from 'src/ts/platform'
         if(!endGeneration(genKey, { controller: abortController })){
             return generated
         }
-        // Send concluded on THIS client (success, failure or abort alike) —
-        // drop the resumable-send tombstone so no later boot re-runs it.
         if(DBState.db.playMessage){
             playNotificationSound(DBState.db.messageSound, DBState.db.messageSoundVolume)
         }
@@ -710,27 +708,31 @@ import { isMobile } from 'src/ts/platform'
     // be generating, the chat must still end on the user's turn, and the
     // server-side CLAIM must succeed — the atomic claim is what makes the
     // re-run at-most-once across devices, tabs and reloads.
-    async function resumeInterruptedSend(chatId: string) {
+    async function resumeInterruptedSend(chatId: string, flag: ResumableSend) {
         const char = DBState.db.characters[$selectedCharID]
         if (currentChatGenKey() !== chatId || $generationStates.has(chatId) || (char?.chaId && [...$generationStates.values()].some((e) => e.chaId === char.chaId))) {
             // Not runnable right now (selection moved / something generating)
             // but not concluded either — restore the flag so returning to the
             // chat can retry without waiting for another discovery pass (and
             // without a duplicate notice).
-            markResumable(chatId)
+            restoreResumable(chatId, flag)
             return
         }
         const chat = char?.chats?.[char.chatPage]
         const last = chat?.message?.[chat.message.length - 1]
-        if (!last || last.role !== 'user') return        // tail changed — concluded
-        if (!await claimPendingSend(chatId)) return      // another client won (or server unreachable)
-        if (currentChatGenKey() !== chatId || $generationStates.has(chatId) || (char?.chaId && [...$generationStates.values()].some((e) => e.chaId === char.chaId))) return
+        if (!char?.chaId || !last || last.role !== 'user') return // tail changed — concluded
+        if (!await claimPendingSend(chatId, flag.generationId)) return      // stale, already claimed, or unavailable
+        const targetChar = DBState.db.characters.find((c) => c?.chaId === char?.chaId)
+        const targetChat = targetChar?.chats?.find((c) => c?.id === chatId)
+        const targetLast = targetChat?.message?.at(-1)
+        if (!targetChar || !targetLast || targetLast.role !== 'user' || $generationStates.has(chatId)
+            || [...$generationStates.values()].some((e) => e.chaId === targetChar.chaId)) return
         const abortController = new AbortController()
         registerAbort(chatId, abortController)
         try {
             await sendChat(-1, {
                 signal: abortController.signal,
-                target: char?.chaId ? { chaId: char.chaId, chatId } : undefined,
+                target: { chaId: targetChar.chaId, chatId },
             })
         } catch (error) {
             console.error(error)
@@ -745,8 +747,9 @@ import { isMobile } from 'src/ts/platform'
         const chatId = char?.chats?.[char.chatPage]?.id
         if (!chatId || !$resumableSends.has(chatId)) return
         if ($generationStates.has(chatGenKey(chatId))) return
-        if (!takeResumable(chatId)) return
-        setTimeout(() => { void resumeInterruptedSend(chatId) }, 0)
+        const flag = takeResumable(chatId)
+        if (!flag) return
+        setTimeout(() => { void resumeInterruptedSend(chatId, flag) }, 0)
     })
 
     function abortChat(){

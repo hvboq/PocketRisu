@@ -76,25 +76,39 @@ describe('pendingSends', () => {
     test('claim returns true only on a confirmed server claim', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => new Response('{"claimed":true}', { status: 200 })))
         const pending = await loadModule()
-        expect(await pending.claimPendingSend('chat-1')).toBe(true)
+        expect(await pending.claimPendingSend('chat-1', 'gen-1')).toBe(true)
 
         vi.stubGlobal('fetch', vi.fn(async () => new Response('{"claimed":false}', { status: 200 })))
-        expect(await pending.claimPendingSend('chat-1')).toBe(false)
+        expect(await pending.claimPendingSend('chat-1', 'gen-1')).toBe(false)
 
         vi.stubGlobal('fetch', vi.fn(async () => new Response('nope', { status: 404 }))) // older server
-        expect(await pending.claimPendingSend('chat-1')).toBe(false)
+        expect(await pending.claimPendingSend('chat-1', 'gen-1')).toBe(false)
 
         vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('down') }))
-        expect(await pending.claimPendingSend('chat-1')).toBe(false)
+        expect(await pending.claimPendingSend('chat-1', 'gen-1')).toBe(false)
     })
 
-    test('takeResumable consumes exactly once; markResumable restores', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })))
+    test('flags retain generation identity and stale discovery or restore cannot replace a newer flag', async () => {
         const pending = await loadModule()
-        pending.markResumable('chat-1', 'gen-1')
-        expect(pending.takeResumable('chat-1')).toBe(true)
-        expect(pending.takeResumable('chat-1')).toBe(false)
-        pending.markResumable('chat-1')
-        expect(get(pending.resumableSends).has('chat-1')).toBe(true)
+        pending.markResumable('chat-1', 'gen-new', 200)
+        pending.markResumable('chat-1', 'gen-old', 100)
+        pending.restoreResumable('chat-1', { generationId: 'gen-old', createdAt: 100 })
+        expect(pending.takeResumable('chat-1')).toEqual({ generationId: 'gen-new', createdAt: 200 })
+        expect(pending.takeResumable('chat-1')).toBeNull()
+        pending.restoreResumable('chat-1', { generationId: null })
+        expect(pending.takeResumable('chat-1')?.generationId).toBeNull()
+        pending.markResumable('chat-2', 'unknown-age')
+        pending.markResumable('chat-2', 'unconfirmed-order', 300)
+        expect(pending.takeResumable('chat-2')?.generationId).toBe('unknown-age')
+    })
+
+    test('claims send the discovered generation, including legacy null, without falling back on old servers', async () => {
+        const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{}', { status: 404 }))
+        vi.stubGlobal('fetch', fetchMock)
+        const pending = await loadModule()
+        expect(await pending.claimPendingSend('chat/1', null)).toBe(false)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(fetchMock.mock.calls[0][0]).toBe('/api/pending-sends/chat%2F1/generations/claim')
+        expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ generationId: null })
     })
 })

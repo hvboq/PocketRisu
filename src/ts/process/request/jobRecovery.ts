@@ -732,7 +732,7 @@ export async function evaluatePendingSend(
         return null
     }
     const alreadyFlagged = get(resumableSends).has(record.chatId)
-    markResumable(record.chatId, record.generationId ?? undefined)
+    markResumable(record.chatId, record.generationId, record.createdAt)
     if (alreadyFlagged) return null
     return (loc.char as { name?: string }).name || loc.chat.name || record.chatId
 }

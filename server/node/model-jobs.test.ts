@@ -560,6 +560,30 @@ describe('model-jobs', () => {
         expect((await second.json()).claimed).toBe(false)
     })
 
+    it('conditionally claims only the discovered generation, including legacy null', async () => {
+        const headers = { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }
+        const register = (generationId: string | null) => fetch(`${base}/api/pending-sends`, {
+            method: 'POST', headers, body: JSON.stringify({ chatId: 'chat-claim-versioned', generationId }),
+        })
+        const claim = (generationId: string | null) => fetch(`${base}/api/pending-sends/chat-claim-versioned/generations/claim`, {
+            method: 'POST', headers, body: JSON.stringify({ generationId }),
+        })
+        await register('old')
+        await register('new')
+        expect((await (await claim('old')).json()).claimed).toBe(false)
+        expect((await (await claim(null)).json()).claimed).toBe(false)
+        const [first, second] = await Promise.all([claim('new'), claim('new')])
+        const outcomes = await Promise.all([first.json(), second.json()])
+        expect(outcomes.filter((value) => value.claimed)).toHaveLength(1)
+        await register(null)
+        expect((await (await claim('new')).json()).claimed).toBe(false)
+        expect((await (await claim(null)).json()).claimed).toBe(true)
+        const invalid = await fetch(`${base}/api/pending-sends/chat-claim-versioned/generations/claim`, {
+            method: 'POST', headers, body: '{}',
+        })
+        expect(invalid.status).toBe(400)
+    })
+
     it('expired pending sends are swept by the cleanup pass', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-ps-'))
         const localStore = createModelJobs({ saveDir: dir })

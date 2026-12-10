@@ -17,7 +17,11 @@ import { authHeader } from './jobFetch'
 
 /** Chats with an interrupted send that should re-run when opened.
  *  Keyed by real chat.id. Consumed one-shot via takeResumable. */
-export const resumableSends = writable<Map<string, { generationId?: string }>>(new Map())
+export interface ResumableSend {
+    generationId: string | null
+    createdAt?: number
+}
+export const resumableSends = writable<Map<string, ResumableSend>>(new Map())
 
 function enabled(): boolean {
     try {
@@ -79,12 +83,14 @@ export function clearPendingSend(chatId: string, generationId?: string | null): 
 /** Atomically take the tombstone before resuming: the server deletes it and
  *  reports whether THIS caller got it. At most one device/tab can win, so an
  *  interrupted send is re-run at most once even with several clients around.
- *  False on any failure (older server, network) — then do not resume. */
-export function claimPendingSend(chatId: string): Promise<boolean> {
+ *  Legacy records match only a null generation; older servers without the
+ *  conditional endpoint return false, so a stale flag never claims by chat. */
+export function claimPendingSend(chatId: string, generationId: string | null): Promise<boolean> {
     return chained(chatId, async () => {
-        const res = await fetch(`/api/pending-sends/${encodeURIComponent(chatId)}/claim`, {
+        const res = await fetch(`/api/pending-sends/${encodeURIComponent(chatId)}/generations/claim`, {
             method: 'POST',
-            headers: await authHeader(),
+            headers: { 'content-type': 'application/json', ...await authHeader() },
+            body: JSON.stringify({ generationId }),
         })
         if (!res.ok) return false
         return (await res.json())?.claimed === true
@@ -110,20 +116,33 @@ export async function listPendingSends(): Promise<PendingSendRecord[]> {
     }
 }
 
-export function markResumable(chatId: string, generationId?: string | null): void {
+export function markResumable(chatId: string, generationId?: string | null, createdAt?: number): void {
     resumableSends.update((m) => {
+        const current = m.get(chatId)
+        // Unknown or equal timestamps cannot establish which discovery is newer.
+        if (current && (createdAt === undefined || current.createdAt === undefined || createdAt <= current.createdAt)) return m
         const next = new Map(m)
-        next.set(chatId, { generationId })
+        next.set(chatId, { generationId: generationId ?? null, createdAt })
         return next
     })
 }
 
-/** One-shot consume: returns true exactly once per flagged chat. */
-export function takeResumable(chatId: string): boolean {
-    let taken = false
+/** Restore a deferred flag without replacing a newer discovery. */
+export function restoreResumable(chatId: string, flag: ResumableSend): void {
     resumableSends.update((m) => {
-        if (!m.has(chatId)) return m
-        taken = true
+        if (m.has(chatId)) return m
+        const next = new Map(m)
+        next.set(chatId, flag)
+        return next
+    })
+}
+
+/** One-shot consume, retaining the exact generation to claim. */
+export function takeResumable(chatId: string): ResumableSend | null {
+    let taken: ResumableSend | null = null
+    resumableSends.update((m) => {
+        taken = m.get(chatId) ?? null
+        if (!taken) return m
         const next = new Map(m)
         next.delete(chatId)
         return next
