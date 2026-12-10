@@ -7,6 +7,7 @@
     import ShDropdownMenuTrigger from "src/lib/UI/GUI/ShDropdownMenuTrigger.svelte";
     import ShDropdownMenuContent from "src/lib/UI/GUI/ShDropdownMenuContent.svelte";
     import { getCharImage } from "src/ts/characters";
+    import { generatingCharacterIds } from "src/ts/process/generationState";
     import { makeAgoText } from "src/ts/util";
     import { DBState } from "src/ts/stores.svelte";
     import { language } from "src/lang";
@@ -53,6 +54,11 @@
             <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50" class:rounded-md={!DBState.db.roundIcons} class:rounded-full={DBState.db.roundIcons}>
                 <ArchiveIcon size={16} class="text-white/90" />
             </div>
+        {:else if $generatingCharacterIds.has(entry.chaId)}
+            <span
+                class="pointer-events-none absolute -top-0.5 -right-0.5 h-3 w-3 rounded-full bg-green-400 ring-2 ring-darkbg animate-pulse"
+                aria-label="Generating"
+            ></span>
         {/if}
     </div>
     <div class="flex-1 min-w-0 flex flex-col">

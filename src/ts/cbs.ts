@@ -1,6 +1,7 @@
-import type { Database, character, loreBook } from './storage/database.svelte';
+import type { Database, character, Chat, loreBook } from './storage/database.svelte';
 import type { CbsConditions } from './parser/parser.svelte';
 import type { RisuModule } from './process/modules';
+import type { ActiveSendContext } from './process/sendContext';
 import type { LLMModel } from './model/modellist';
 import { LLMFlags, LLMFormat } from './model/types';
 import { get } from 'svelte/store';
@@ -35,6 +36,7 @@ export const defaultCBSRegisterArg: CBSRegisterArg = {
     getModuleLorebooks: () => [],
     pickHashRand: () => Math.random(),
     getSelectedCharID: () => 0,
+    getActiveSendContext: () => null,
     callInternalFunction: (args: string[]) => {return ''},
     isNodeServer: false,
     isMobile: false,
@@ -107,6 +109,7 @@ export type CBSRegisterArg = {
     getModuleLorebooks: () => loreBook[],
     pickHashRand: (seed: number, hash: string) => number,
     getSelectedCharID: () => number,
+    getActiveSendContext?: () => ActiveSendContext | null,
     getModelInfo: (model: string) => LLMModel
     callInternalFunction: (args: string[]) => string,
     isNodeServer: boolean,
@@ -141,6 +144,20 @@ export function registerCBS(arg:CBSRegisterArg) {
         callInternalFunction
     } = arg;
 
+    const getCtx = arg.getActiveSendContext ?? (() => null);
+    const resolveTarget = (db: Database): { selchar: character | undefined, chat: Chat | undefined } => {
+        const ctx = getCtx();
+        if (ctx?.chaId) {
+            const selchar = db.characters?.find((c) => c?.chaId === ctx.chaId);
+            const chat = ctx.chatId
+                ? selchar?.chats?.find((ch) => ch?.id === ctx.chatId)
+                : selchar?.chats?.[selchar.chatPage];
+            return { selchar, chat: chat ?? selchar?.chats?.[selchar.chatPage] };
+        }
+        const selchar = db.characters?.[getSelectedCharID()];
+        return { selchar, chat: selchar?.chats?.[selchar.chatPage] };
+    };
+
     // Basic character/user variables
     registerFunction({
         name: 'char',
@@ -149,6 +166,13 @@ export function registerCBS(arg:CBSRegisterArg) {
                 return 'botname'
             }
             const db = getDatabase()
+            const ctx = getCtx()
+            if(ctx?.chaId){
+                const ctxChar = db.characters?.find((c) => c?.chaId === ctx.chaId)
+                if(ctxChar){
+                    return ctxChar.nickname || ctxChar.name
+                }
+            }
             let selectedChar = getSelectedCharID()
             let currentChar = db.characters[selectedChar]
             if(currentChar){
@@ -183,6 +207,10 @@ export function registerCBS(arg:CBSRegisterArg) {
     registerFunction({
         name: 'trigger_id',
         callback: (str, matcherArg, args, vars) => {
+            const ctx = getCtx()
+            if(ctx && ctx.triggerId !== undefined){
+                return ctx.triggerId ?? 'null'
+            }
             const currentTriggerId = get(CurrentTriggerIdStore)
             return currentTriggerId ?? 'null'
         },
@@ -194,8 +222,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'previouscharchat',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { selchar, chat } = resolveTarget(db)
             let pointer = matcherArg.chatID !== -1 ? matcherArg.chatID - 1 : chat.message.length - 1
             while(pointer >= 0){
                 if(chat.message[pointer].role === 'char'){
@@ -215,8 +242,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             const chatID = matcherArg.chatID
             if(chatID !== -1){
                 const db = getDatabase()
-                const selchar = db.characters[getSelectedCharID()]
-                const chat = selchar.chats[selchar.chatPage]
+                const { selchar, chat } = resolveTarget(db)
                 let pointer = chatID - 1
                 while(pointer >= 0){
                     if(chat.message[pointer].role === 'user'){
@@ -238,7 +264,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const argChara = matcherArg.chara
-            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : (db.characters[getSelectedCharID()])
+            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : resolveTarget(db).selchar
             return risuChatParser(achara.personality, matcherArg)
         },
         alias: ['charpersona'],
@@ -250,7 +276,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const argChara = matcherArg.chara
-            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : (db.characters[getSelectedCharID()])
+            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : resolveTarget(db).selchar
             return risuChatParser(achara.desc, matcherArg)
         },
         alias: ['chardesc'],
@@ -262,7 +288,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const argChara = matcherArg.chara
-            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : (db.characters[getSelectedCharID()])
+            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : resolveTarget(db).selchar
             return risuChatParser(achara.scenario, matcherArg)
         },
         alias: [],
@@ -274,7 +300,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const argChara = matcherArg.chara
-            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : (db.characters[getSelectedCharID()])
+            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : resolveTarget(db).selchar
             return risuChatParser(achara.exampleMessage, matcherArg)
         },
         alias: ['examplemessage', 'example_dialogue'],
@@ -295,7 +321,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'mainprompt',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return risuChatParser(db.mainPrompt, matcherArg)
+            const mainPrompt = getCtx()?.presetSnapshot?.mainPrompt ?? db.mainPrompt
+            return risuChatParser(mainPrompt, matcherArg)
         },
         alias: ['systemprompt', 'main_prompt'],
         description: 'Returns the main system prompt that provides instructions to the AI model. The text is processed through the chat parser for variable substitution.\n\nUsage:: {{mainprompt}}',
@@ -306,9 +333,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
             const argChara = matcherArg.chara
-            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : (db.characters[getSelectedCharID()])
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { selchar, chat } = resolveTarget(db)
+            const achara = (argChara && typeof(argChara) !== 'string') ? argChara : selchar
             const characterLore = achara.globalLore ?? []
             const chatLore = chat.localLore ?? []
             const fullLore = characterLore.concat(chatLore.concat(getModuleLorebooks()))
@@ -324,8 +350,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'userhistory',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return makeArray(chat.message.filter((v) => {
                 return v.role === 'user'
             }).map((v) => {
@@ -342,8 +367,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'charhistory',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return makeArray(chat.message.filter((v) => {
                 return v.role === 'char'
             }).map((v) => {
@@ -360,7 +384,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'jb',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return risuChatParser(db.jailbreak, matcherArg)
+            const jailbreak = getCtx()?.presetSnapshot?.jailbreak ?? db.jailbreak
+            return risuChatParser(jailbreak, matcherArg)
         },
         alias: ['jailbreak'],
         description: 'Returns the jailbreak prompt text used to modify AI behavior. The text is processed through the chat parser for variable substitution.\n\nUsage:: {{jb}}',
@@ -370,7 +395,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'globalnote',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return risuChatParser(db.globalNote, matcherArg)
+            const globalNote = getCtx()?.presetSnapshot?.globalNote ?? db.globalNote
+            return risuChatParser(globalNote, matcherArg)
         },
         alias: ['globalnote', 'systemnote', 'ujb'],
         description: 'Returns the global note (also called system note) that is appended to prompts. The text is processed through the chat parser for variable substitution.\n\nUsage:: {{globalnote}}',
@@ -380,12 +406,11 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'authornote',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters?.[getSelectedCharID()]
-            const chat = selchar?.chats?.[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             if(chat?.note){
                 return risuChatParser(chat.note, matcherArg)
             }
-            const template = db.promptTemplate
+            const template = getCtx()?.presetSnapshot?.promptTemplate ?? db.promptTemplate
             if(template){
                 for(const v of template){
                     if(v.type === 'authornote' && v.defaultText){
@@ -412,8 +437,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'firstmsgindex',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return chat.fmIndex.toString()
         },
         alias: ['firstmessageindex', 'first_msg_index'],
@@ -440,8 +464,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             }
 
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             const message = chat.message[matcherArg.chatID]
             if(!message.time){
                 return "[Cannot get time, message was sent in older version]"
@@ -463,8 +486,7 @@ export function registerCBS(arg:CBSRegisterArg) {
                 return "[Cannot get time]"
             }
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             const message = chat.message[matcherArg.chatID]
             if(!message.time){
                 return "[Cannot get time, message was sent in older version]"
@@ -480,8 +502,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'messageunixtimearray',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return makeArray(chat.message.map((f) => {
                 return `${f.time ?? 0}`
             }))
@@ -541,8 +562,7 @@ export function registerCBS(arg:CBSRegisterArg) {
                 return "[Cannot get time]"
             }
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             
             let pointer = matcherArg.chatID
             let pointerMode: 'findLast'|'findSecondLast' = 'findLast'
@@ -595,8 +615,7 @@ export function registerCBS(arg:CBSRegisterArg) {
                 return `00:00:00`
             }
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             const messages = chat.message
             if(messages.length === 0){
                 return `00:00:00`
@@ -638,7 +657,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'model',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return db.aiModel
+            return getCtx()?.presetSnapshot?.aiModel ?? db.aiModel
         },
         alias: [],
         description: 'Returns the ID/name of the currently selected AI model (e.g., "gpt-4", "claude-3-opus").\n\nUsage:: {{model}}',
@@ -648,7 +667,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'axmodel',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return db.subModel
+            return getCtx()?.presetSnapshot?.subModel ?? db.subModel
         },
         alias: [],
         description: 'Returns the currently selected sub/auxiliary model ID. Used for specialized tasks like embedding or secondary processing.\n\nUsage:: {{axmodel}}',
@@ -665,8 +684,8 @@ export function registerCBS(arg:CBSRegisterArg) {
             }
             if (matcherArg.chatID !== -1) {
                 const db = getDatabase()
-                const selchar = db.characters[getSelectedCharID()]
-                return selchar.chats[selchar.chatPage].message[matcherArg.chatID].role;
+                const { chat } = resolveTarget(db)
+                return chat.message[matcherArg.chatID].role;
             }
             return matcherArg.role ?? 'null'
         },
@@ -690,7 +709,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'jbtoggled',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return db.jailbreakToggle ? '1' : '0'
+            return (getCtx()?.presetSnapshot?.jailbreakToggle ?? db.jailbreakToggle) ? '1' : '0'
         },
         alias: [],
         description: 'Returns "1" if the jailbreak prompt is currently enabled/toggled on, "0" if disabled. Reflects the global jailbreak toggle state.\n\nUsage:: {{jbtoggled}}',
@@ -700,7 +719,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'maxcontext',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            return db.maxContext.toString()
+            return (getCtx()?.presetSnapshot?.maxContext ?? db.maxContext).toString()
         },
         alias: [],
         description: 'Returns the maximum context length setting as a string (e.g., "4096", "8192"). This is the token limit for the current model configuration.\n\nUsage:: {{maxcontext}}',
@@ -710,11 +729,10 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'lastmessage',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            if(!selchar){
+            const { selchar, chat } = resolveTarget(db)
+            if(!selchar || !chat){
                 return ''
             }
-            const chat = selchar.chats[selchar.chatPage]
             return chat.message[chat.message.length - 1].data
         },
         alias: [],
@@ -725,11 +743,10 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'lastmessageid',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            if(!selchar){
+            const { selchar, chat } = resolveTarget(db)
+            if(!selchar || !chat){
                 return ''
             }
-            const chat = selchar.chats[selchar.chatPage]
             return (chat.message.length - 1).toString()
         },
         alias: ['lastmessageindex'],
@@ -1135,8 +1152,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'previouschatlog',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar?.chats?.[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return chat?.message[Number(args[0])]?.data ?? 'Out of range'
         },
         alias: ['previous_chat_log'],
@@ -1313,7 +1329,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'emotionlist',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
+            const { selchar } = resolveTarget(db)
             if(!selchar){
                 return ''
             }
@@ -1329,7 +1345,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'assetlist',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
+            const { selchar } = resolveTarget(db)
             if(!selchar){
                 return ''
             }
@@ -1346,11 +1362,12 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'prefillsupported',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const modelInfo = getModelInfo(db.aiModel)
+            const aiModel = getCtx()?.presetSnapshot?.aiModel ?? db.aiModel
+            const modelInfo = getModelInfo(aiModel)
             if(modelInfo.format === LLMFormat.Anthropic || modelInfo.format === LLMFormat.AnthropicLegacy){
                 return modelInfo.flags.includes(LLMFlags.hasPrefill) ? '1' : '0'
             }
-            return db.aiModel.startsWith('claude') ? '1' : '0'
+            return aiModel.startsWith('claude') ? '1' : '0'
         },
         alias: ['prefill_supported', 'prefill'],
         description: 'Returns "1" if the current AI model supports prefill functionality (like Claude models), "0" otherwise. Prefill allows pre-filling the assistant\'s response start.\n\nUsage:: {{prefillsupported}}',
@@ -1481,9 +1498,9 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'chardisplayasset',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
+            const { selchar } = resolveTarget(db)
 
-            if(!selchar.prebuiltAssetCommand){
+            if(!selchar?.prebuiltAssetCommand){
                 return makeArray([])
             }
 
@@ -1508,8 +1525,7 @@ export function registerCBS(arg:CBSRegisterArg) {
 
             if(args.length === 0){
                 const db = getDatabase()
-                const selchar = db.characters[getSelectedCharID()]
-                const chat = selchar.chats[selchar.chatPage]
+                const { selchar, chat } = resolveTarget(db)
                 return makeArray([{
                     role: 'char',
                     data: chat.fmIndex === -1 ? selchar.firstMessage : selchar.alternateGreetings[chat.fmIndex]
@@ -1520,8 +1536,7 @@ export function registerCBS(arg:CBSRegisterArg) {
                 }))
             }
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const chat = selchar.chats[selchar.chatPage]
+            const { chat } = resolveTarget(db)
             return makeArray(chat.message.map((f) => {
                 let data = ''
                 if(args.includes('role')){
@@ -1859,6 +1874,8 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'metadata',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
+            const aiModel = getCtx()?.presetSnapshot?.aiModel ?? db.aiModel
+            const maxContext = getCtx()?.presetSnapshot?.maxContext ?? db.maxContext
             switch(args[0].toLocaleLowerCase()){
                 case 'mobile':{
                     return isMobile ? '1' : '0'
@@ -1888,27 +1905,27 @@ export function registerCBS(arg:CBSRegisterArg) {
                     return navigator.language
                 }
                 case 'modelshortname':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.shortName ?? modelInfo.name ?? modelInfo.id
                 }
                 case 'modelname':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.name ?? modelInfo.id
                 }
                 case 'modelinternalid':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.internalID ?? modelInfo.id
                 }
                 case 'modelformat':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.format.toString()
                 }
                 case 'modelprovider':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.provider.toString()
                 }
                 case 'modeltokenizer':{
-                    const modelInfo = getModelInfo(db.aiModel)
+                    const modelInfo = getModelInfo(aiModel)
                     return modelInfo.tokenizer.toString()
                 }
                 case 'imateapot':{
@@ -1918,7 +1935,7 @@ export function registerCBS(arg:CBSRegisterArg) {
                     return 'node'
                 }
                 case 'maxcontext':{
-                    return db.maxContext.toString()
+                    return maxContext.toString()
                 }
                 default:{
                     return `Error: ${args[0]} is not a valid metadata key.`
@@ -2029,8 +2046,7 @@ export function registerCBS(arg:CBSRegisterArg) {
         name: 'pick',
         callback: (str, matcherArg, args, vars) => {
             const db = getDatabase()
-            const selchar = db.characters[getSelectedCharID()]
-            const selChat = selchar.chats[selchar.chatPage]
+            const { selchar, chat: selChat } = resolveTarget(db)
             const cid = selChat.message.length
             const hashRand = pickHashRand(cid, selchar.chaId + (selChat.id ?? ''))
             return randomPickImpl(str, matcherArg, args, hashRand)
@@ -2090,8 +2106,7 @@ export function registerCBS(arg:CBSRegisterArg) {
             let total = 0
             for(let i = 0; i < num; i++){
                 const db = getDatabase()
-                const selchar = db.characters[getSelectedCharID()]
-                const selChat = selchar.chats[selchar.chatPage]
+                const { selchar, chat: selChat } = resolveTarget(db)
                 const cid = selChat.message.length + (i * 15)
                 const hashRand = pickHashRand(cid, selchar.chaId + (selChat.id ?? ''))
                 total += Math.floor(hashRand * sides) + 1

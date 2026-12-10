@@ -25,6 +25,7 @@
     import PromptBind from "./PromptBind.svelte";
     import ModelBind from "./ModelBind.svelte";
     import { changeChatTo, createChatCopyName, requestImmediateSave } from "src/ts/globalApi.svelte";
+    import { chatGenKey, generationStates } from "src/ts/process/generationState";
     import { reissueMessageIds } from "src/ts/chatClone";
     import MemoryBind from "./MemoryBind.svelte";
 
@@ -264,7 +265,12 @@
                         {#if editMode}
                             <TextInput bind:value={chat.name} className="grow min-w-0" padding={false}/>
                         {:else}
-                            <span>{chat.name}</span>
+                            <span class="flex items-center gap-1.5 min-w-0">
+                                {#if $generationStates.has(chatGenKey(chat.id))}
+                                    <span class="h-2 w-2 shrink-0 rounded-full bg-green-400 animate-pulse" aria-label="Generating"></span>
+                                {/if}
+                                <span class="truncate">{chat.name}</span>
+                            </span>
                         {/if}
                         <div class="grow flex justify-end">
                             <div role="button" tabindex="0" onkeydown={(e) => {
@@ -357,7 +363,12 @@
                 {#if editMode}
                     <TextInput bind:value={chara.chats[i].name} className="grow min-w-0" padding={false}/>
                 {:else}
-                    <span>{chat.name}</span>
+                    <span class="flex items-center gap-1.5 min-w-0">
+                        {#if $generationStates.has(chatGenKey(chat.id))}
+                            <span class="h-2 w-2 shrink-0 rounded-full bg-green-400 animate-pulse" aria-label="Generating"></span>
+                        {/if}
+                        <span class="truncate">{chat.name}</span>
+                    </span>
                 {/if}
                 <div class="grow flex justify-end">
                     <div role="button" tabindex="0" onkeydown={(e) => {

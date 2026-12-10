@@ -1,6 +1,5 @@
 import { get, writable } from "svelte/store"
 import { toast } from "svelte-sonner"
-import { sleep } from "./util"
 import { language } from "../lang"
 import { getDatabase, nodeOnlyVer, type MessageGenerationInfo } from "./storage/database.svelte"
 import { alertStore as alertStoreImported, togglePresetsOpenStore } from "./stores.svelte"
@@ -142,13 +141,24 @@ export function alertError(msg: unknown) {
     })
 }
 
-export async function waitAlert(){
-    while(true){
-        if (get(alertStoreImported).type === 'none'){
-            break
-        }
-        await sleep(10)
+export function waitAlert(): Promise<void> {
+    if (get(alertStoreImported).type === 'none') {
+        return Promise.resolve()
     }
+    return new Promise<void>((resolve) => {
+        let settled = false
+        let unsub: (() => void) | undefined
+        unsub = alertStoreImported.subscribe((v) => {
+            if (v.type === 'none' && !settled) {
+                settled = true
+                unsub?.()
+                resolve()
+            }
+        })
+        if (settled) {
+            unsub()
+        }
+    })
 }
 
 export function alertNormal(msg:string){
@@ -419,12 +429,7 @@ export async function alertModuleSelect(){
         'msg': ''
     })
 
-    while(true){
-        if (get(alertStoreImported).type === 'none'){
-            break
-        }
-        await sleep(20)
-    }
+    await waitAlert()
 
     return get(alertStoreImported).msg
 }

@@ -37,7 +37,7 @@
     import { alertInput, alertConfirm, alertError, alertNormalWait, notifySuccess, RISU_TOS_ACCEPT_RESULT } from "src/ts/alert";
     import { selectSingleFile } from "src/ts/util";
     import { translateStackTrace } from "../../ts/sourcemap";
-    import { getDetailedOSLabel, getFallbackOSLabel, getRisuEnvironmentLabel } from "src/ts/platform";
+    import { getDetailedOSLabel, getFallbackOSLabel, getRisuEnvironmentLabel, isTauriDesktop, openTauriBackendSetup } from "src/ts/platform";
 
     let showDetails = $state(false);
     let translatedStackTrace = $state('');
@@ -711,6 +711,9 @@
     </div>
 
     {#snippet footer()}
+        {#if isTauriDesktop}
+            <ShButton variant="outline" onclick={openTauriBackendSetup}>{language.clientBackendSettingsOpen}</ShButton>
+        {/if}
         <ShButton onclick={() => alertStore.set({ type: 'none', msg: '' })}>{language.confirm}</ShButton>
     {/snippet}
 </ShDialog>
@@ -915,6 +918,9 @@
         {/if}
     </div>
     {#snippet footer()}
+        {#if isTauriDesktop && $alertStore.hideText}
+            <ShButton variant="outline" onclick={openTauriBackendSetup}>{language.clientBackendSettingsOpen}</ShButton>
+        {/if}
         <ShButton variant="outline" onclick={() => alertStore.set({ type: 'none', msg: '' })}>{language.cancel}</ShButton>
         <ShButton onclick={() => alertStore.set({ type: 'none', msg: input })}>{language.confirm}</ShButton>
     {/snippet}

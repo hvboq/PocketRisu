@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // getPersonaPrompt() reads getDatabase() (-> DBState.db) and get(selectedCharID).
 // Mock both sources so we can drive the chat's bindedPersona and the global
@@ -24,7 +24,7 @@ vi.mock(import('./storage/database.svelte'), () => ({
     getDatabase: () => mocks.dbRef.db,
 } as any))
 
-import { getPersonaPrompt } from './util'
+import { getPersonaPrompt, selectFileByDom } from './util'
 
 // Regression guard for the persona-prompt bind bug:
 // when a chat has a bindedPersona, getPersonaPrompt() must return that
@@ -89,5 +89,76 @@ describe('getPersonaPrompt', () => {
     it('returns empty string when global is empty and no persona is bound', () => {
         setup({ globalPersonaPrompt: '' })
         expect(getPersonaPrompt()).toBe('')
+    })
+})
+
+describe('selectFileByDom', () => {
+    afterEach(() => {
+        vi.restoreAllMocks()
+        document.body.innerHTML = ''
+    })
+
+    function spyOnClick() {
+        const clicked: HTMLInputElement[] = []
+        vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: HTMLInputElement) {
+            expect(document.body.contains(this)).toBe(true)
+            expect(this.style.display).not.toBe('none')
+            expect(this.style.position).toBe('fixed')
+            expect(this.style.left).toBe('-9999px')
+            expect(this.tabIndex).toBe(-1)
+            expect(this.getAttribute('aria-hidden')).toBe('true')
+            clicked.push(this)
+        })
+        return clicked
+    }
+
+    it('mounts a hidden input before clicking and resolves filtered files on change', async () => {
+        mocks.dbRef.db = { allowAllExtentionFiles: false }
+        const clicked = spyOnClick()
+
+        const promise = selectFileByDom(['json', 'txt'], 'multiple')
+        expect(clicked).toHaveLength(1)
+        const input = clicked[0]
+        expect(input.accept).toBe('.json,.txt')
+        expect(input.multiple).toBe(true)
+
+        const goodFile = new File(['{}'], 'ok.json')
+        const ignoredFile = new File(['x'], 'skip.png')
+        Object.defineProperty(input, 'files', {
+            configurable: true,
+            value: [goodFile, ignoredFile],
+        })
+        input.dispatchEvent(new Event('change'))
+
+        await expect(promise).resolves.toEqual([goodFile])
+        expect(document.body.contains(input)).toBe(false)
+    })
+
+    it('removes the input and resolves [] when change fires with no files', async () => {
+        mocks.dbRef.db = { allowAllExtentionFiles: false }
+        const clicked = spyOnClick()
+
+        const promise = selectFileByDom(['bin'])
+        const input = clicked[0]
+        Object.defineProperty(input, 'files', {
+            configurable: true,
+            value: [],
+        })
+        input.dispatchEvent(new Event('change'))
+
+        await expect(promise).resolves.toEqual([])
+        expect(document.body.contains(input)).toBe(false)
+    })
+
+    it('removes the input and resolves [] when cancelled', async () => {
+        mocks.dbRef.db = { allowAllExtentionFiles: false }
+        const clicked = spyOnClick()
+
+        const promise = selectFileByDom(['bin'])
+        const input = clicked[0]
+        input.dispatchEvent(new Event('cancel'))
+
+        await expect(promise).resolves.toEqual([])
+        expect(document.body.contains(input)).toBe(false)
     })
 })

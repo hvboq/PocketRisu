@@ -13,8 +13,8 @@
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
     import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import { selectSingleFile } from "src/ts/util";
-    import { endAllGenerations } from "src/ts/process/generationState";
-    import { doingChat, previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
+    import { chatGenKey, generationStates, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
+    import { previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { applyChatTemplate, chatTemplates } from "src/ts/process/templates/chatTemplate";
     import OptionInput from "../UI/GUI/OptionInput.svelte";
@@ -27,13 +27,17 @@
     let instructCustom = $state('')
 
     const preview = async () => {
-        if($doingChat){
+        const previewChar = DBState.db.characters[$selectedCharID]
+        const previewChat = previewChar?.chats?.[previewChar?.chatPage]
+        const previewGenKey = chatGenKey(previewChat?.id)
+        if(isChatGenerating(previewGenKey) || isCharacterGenerating(previewChar?.chaId)){
             return false
         }
         alertWait("Loading...")
         await sendChat(-1, {
             preview: previewJoin !== 'prompt',
-            previewPrompt: previewJoin === 'prompt'
+            previewPrompt: previewJoin === 'prompt',
+            target: previewChar?.chaId && previewChat?.id ? { chaId: previewChar.chaId, chatId: previewChat.id } : undefined,
         })
 
         let md = ''
@@ -47,7 +51,6 @@
         if(previewJoin === 'prompt'){
             md += '### Prompt\n'
             md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
             alertMd(md)
             return
         }
@@ -73,12 +76,12 @@
         if(previewMode === 'instruct'){
             const instructed = applyChatTemplate(formated, {
                 type: instructType,
-                custom: instructCustom
+                custom: instructCustom,
+                char: previewChar,
             })
 
             md += '### Instruction\n'
             md += '```\n' + instructed.replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
             alertMd(md)
             return
         }
@@ -102,7 +105,6 @@
 
             md += '```\n' + formated[i].content.replaceAll('```', '\\`\\`\\`') + '\n```\n'
         }
-        endAllGenerations()
         alertMd(md)
     }
     
@@ -212,36 +214,24 @@
         </button>
     </div>
     <Button className="mt-2" onclick={async () => {
-        if($doingChat){
+        const db = (DBState.db)
+        const startChar = db.characters[$selectedCharID]
+        const startChat = startChar?.chats?.[startChar.chatPage]
+        const genKey = chatGenKey(startChat?.id)
+        if(!startChar || !startChat || isChatGenerating(genKey) || isCharacterGenerating(startChar.chaId)){
             return
         }
+        const target = startChar.chaId && startChat.id ? { chaId: startChar.chaId, chatId: startChat.id } : undefined
         for(let i=0;i<autopilot.length;i++){
-            const db = (DBState.db)
-            let currentChar = db.characters[$selectedCharID]
-            let currentChat = currentChar.chats[currentChar.chatPage]
+            const currentChar = DBState.db.characters.find((c) => c?.chaId === startChar.chaId)
+            const currentChat = currentChar?.chats?.find((ch) => ch?.id === startChat.id)
+            if(!currentChat || isChatGenerating(genKey) || isCharacterGenerating(currentChar.chaId)) return
             currentChat.message.push({
                 role: 'user',
                 data: autopilot[i]
             })
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[$selectedCharID] = currentChar
-            if($doingChat){
-                return
-            }
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[$selectedCharID] = currentChar
-            endAllGenerations()
-            try {
-                await sendChat(i);
-            } catch (error) {
-                // A send that throws must not leave the generation guard held
-                endAllGenerations()
-                throw error
-            }
-            currentChar = db.characters[$selectedCharID]
-            currentChat = currentChar.chats[currentChar.chatPage]
+            if (!await sendChat(i, { target })) return
         }
-        endAllGenerations()
     }}>Run</Button>
 </Accordion>
 

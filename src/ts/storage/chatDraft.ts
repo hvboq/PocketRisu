@@ -79,11 +79,13 @@ async function persistRemove(key: string): Promise<void> {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+let saveTimerKey: string | null = null
 
-function cancelPending() {
-    if (saveTimer) {
+function cancelPending(key?: string) {
+    if (saveTimer && (!key || saveTimerKey === key)) {
         clearTimeout(saveTimer)
         saveTimer = null
+        saveTimerKey = null
     }
 }
 
@@ -111,8 +113,10 @@ export function scheduleSaveChatDraft(chaId: string, chatId: string, draft: Chat
     if (!chaId || !chatId) return
     const key = chatDraftKey(chaId, chatId)
     cancelPending()
+    saveTimerKey = key
     saveTimer = setTimeout(() => {
         saveTimer = null
+        saveTimerKey = null
         enqueue(() => persistSave(key, draft))
     }, DEBOUNCE_MS)
 }
@@ -120,15 +124,17 @@ export function scheduleSaveChatDraft(chaId: string, chatId: string, draft: Chat
 /** Immediate save (blur / chat switch / unmount / page hide). Cancels any pending debounce. */
 export function flushChatDraft(chaId: string, chatId: string, draft: ChatDraft): void {
     if (!chaId || !chatId) return
-    cancelPending()
-    enqueue(() => persistSave(chatDraftKey(chaId, chatId), draft))
+    const key = chatDraftKey(chaId, chatId)
+    cancelPending(key)
+    enqueue(() => persistSave(key, draft))
 }
 
 /** Drop a chat's draft after its message is sent. The chat lives on, so the key stays writable. */
 export function removeChatDraft(chaId: string, chatId: string): void {
     if (!chaId || !chatId) return
-    cancelPending()
-    enqueue(() => persistRemove(chatDraftKey(chaId, chatId)))
+    const key = chatDraftKey(chaId, chatId)
+    cancelPending(key)
+    enqueue(() => persistRemove(key))
 }
 
 /**

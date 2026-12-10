@@ -8,27 +8,30 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "desktop-shell")]
 use crate::bridge::{start_bridge, AssetSource, BridgeHandle, BridgeOptions};
 #[cfg(feature = "desktop-shell")]
-use crate::config::{
-    ENV_BACKEND_URL, ENV_BRIDGE_ADDR_FILE, ENV_BRIDGE_PORT, ENV_CONFIG_DIR, ENV_WEBVIEW_DATA_DIR,
-};
+use crate::config::{ENV_BACKEND_URL, ENV_BRIDGE_ADDR_FILE, ENV_BRIDGE_PORT, ENV_CONFIG_DIR};
+#[cfg(all(feature = "desktop-shell", desktop))]
+use crate::config::ENV_WEBVIEW_DATA_DIR;
 #[cfg(feature = "desktop-shell")]
 use std::sync::Mutex;
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 use tauri::webview::{DownloadEvent, NewWindowResponse};
+#[cfg(all(feature = "desktop-shell", desktop))]
+use tauri::WindowEvent;
 #[cfg(feature = "desktop-shell")]
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 const MENU_OPEN_APP: &str = "desktop_open_app";
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 const MENU_BACKEND_SETUP: &str = "desktop_backend_setup";
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 const MENU_RELOAD: &str = "desktop_reload";
 
 #[cfg(feature = "desktop-shell")]
 struct DesktopBridgeState {
+    #[allow(dead_code)]
     handle: Mutex<BridgeHandle>,
 }
 
@@ -62,7 +65,7 @@ fn resolve_addr_file() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let open_app = MenuItemBuilder::with_id(MENU_OPEN_APP, "Open PocketRisu").build(app)?;
     let backend_setup =
@@ -95,7 +98,7 @@ fn build_desktop_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri
         .build()
 }
 
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 fn navigate_main_window(app: &tauri::AppHandle, target_url: String) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -123,7 +126,7 @@ pub fn is_allowed_external_url(raw: &str) -> bool {
     matches!(parsed.scheme(), "http" | "https" | "mailto")
 }
 
-#[cfg(feature = "desktop-shell")]
+#[cfg(all(feature = "desktop-shell", desktop))]
 fn open_external_url(url: &Url) {
     let raw = url.as_str();
     if !is_allowed_external_url(raw) {
@@ -153,7 +156,7 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
             && matches!(upper.as_bytes()[3], b'1'..=b'9'))
 }
 
-fn sanitize_download_filename(desired_name: &str) -> String {
+pub(crate) fn sanitize_download_filename(desired_name: &str) -> String {
     let leaf = desired_name
         .rsplit(['/', '\\'])
         .next()
@@ -216,90 +219,97 @@ pub fn unique_download_path(dir: &Path, desired_name: &str) -> PathBuf {
 #[cfg(feature = "desktop-shell")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .setup(|app| {
-            let config_dir = resolve_config_dir(app).map_err(std::io::Error::other)?;
-            let env_backend_url = std::env::var(ENV_BACKEND_URL)
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+    let builder = tauri::Builder::default().setup(|app| {
+        let config_dir = resolve_config_dir(app).map_err(std::io::Error::other)?;
+        let env_backend_url = std::env::var(ENV_BACKEND_URL)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
 
-            let asset_source = if tauri::is_dev() {
-                let dev_url = app
-                    .config()
-                    .build
-                    .dev_url
-                    .as_ref()
-                    .map(|u| u.to_string().trim_end_matches('/').to_string())
-                    .unwrap_or_else(|| "http://127.0.0.1:5174".to_string());
-                AssetSource::ViteDevProxy { dev_url }
-            } else {
-                AssetSource::TauriBundled(app.handle().clone())
-            };
+        let asset_source = if tauri::is_dev() {
+            let dev_url = app
+                .config()
+                .build
+                .dev_url
+                .as_ref()
+                .map(|u| u.to_string().trim_end_matches('/').to_string())
+                .unwrap_or_else(|| "http://127.0.0.1:5174".to_string());
+            AssetSource::ViteDevProxy { dev_url }
+        } else {
+            AssetSource::TauriBundled(app.handle().clone())
+        };
 
-            let app_version = app.package_info().version.to_string();
-            let bridge_handle = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
-                fixed_port: resolve_fixed_bridge_port(),
-                config_dir,
-                env_backend_url,
-                asset_source,
-                app_version,
-                addr_file: resolve_addr_file(),
-            }))
-            .map_err(std::io::Error::other)?;
+        let app_version = app.package_info().version.to_string();
+        let bridge_handle = tauri::async_runtime::block_on(start_bridge(BridgeOptions {
+            fixed_port: resolve_fixed_bridge_port(),
+            config_dir,
+            env_backend_url,
+            asset_source,
+            app_version,
+            addr_file: resolve_addr_file(),
+        }))
+        .map_err(std::io::Error::other)?;
 
-            let base_url = bridge_handle.active_base_url();
-            let initial_url = Url::parse(&format!("{base_url}/"))
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        let base_url = bridge_handle.active_base_url();
+        let initial_url = Url::parse(&format!("{base_url}/"))
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
 
-            app.manage(DesktopBridgeState {
-                handle: Mutex::new(bridge_handle),
-            });
+        app.manage(DesktopBridgeState {
+            handle: Mutex::new(bridge_handle),
+        });
 
+        #[cfg(desktop)]
+        {
             let menu = build_desktop_menu(app)?;
             app.set_menu(menu)?;
+        }
 
-            let mut window_builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url))
-                    .title("PocketRisu")
-                    .inner_size(1280.0, 840.0)
-                    .min_inner_size(420.0, 560.0)
-                    .resizable(true)
-                    .on_new_window(|url, _features| {
-                        open_external_url(&url);
-                        NewWindowResponse::Deny
-                    })
-                    .on_download(|webview, event| {
-                        if let DownloadEvent::Requested { destination, .. } = event {
-                            let target_dir = webview
-                                .app_handle()
-                                .path()
-                                .download_dir()
-                                .ok()
-                                .or_else(|| {
-                                    destination
-                                        .parent()
-                                        .filter(|p| !p.as_os_str().is_empty())
-                                        .map(Path::to_path_buf)
-                                })
-                                .unwrap_or_else(|| {
-                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                                });
-                            let abs_dir = if target_dir.is_absolute() {
-                                target_dir
-                            } else {
-                                std::env::current_dir()
-                                    .unwrap_or_else(|_| PathBuf::from("."))
-                                    .join(target_dir)
-                            };
-                            let _ = std::fs::create_dir_all(&abs_dir);
-                            let desired = destination
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("download.bin");
-                            *destination = unique_download_path(&abs_dir, desired);
-                        }
-                        true
-                    });
+        #[allow(unused_mut)]
+        let mut window_builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(initial_url));
+
+        #[cfg(desktop)]
+        {
+            window_builder = window_builder
+                .title("PocketRisu")
+                .inner_size(1280.0, 840.0)
+                .min_inner_size(420.0, 560.0)
+                .resizable(true)
+                .on_new_window(|url, _features| {
+                    open_external_url(&url);
+                    NewWindowResponse::Deny
+                })
+                .on_download(|webview, event| {
+                    if let DownloadEvent::Requested { destination, .. } = event {
+                        let target_dir = webview
+                            .app_handle()
+                            .path()
+                            .download_dir()
+                            .ok()
+                            .or_else(|| {
+                                destination
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .map(Path::to_path_buf)
+                            })
+                            .unwrap_or_else(|| {
+                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                            });
+                        let abs_dir = if target_dir.is_absolute() {
+                            target_dir
+                        } else {
+                            std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .join(target_dir)
+                        };
+                        let _ = std::fs::create_dir_all(&abs_dir);
+                        let desired = destination
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("download.bin");
+                        *destination = unique_download_path(&abs_dir, desired);
+                    }
+                    true
+                });
 
             if let Ok(data_dir) = std::env::var(ENV_WEBVIEW_DATA_DIR) {
                 let trimmed = data_dir.trim();
@@ -307,8 +317,12 @@ pub fn run() {
                     window_builder = window_builder.data_directory(PathBuf::from(trimmed));
                 }
             }
+        }
 
-            let window = window_builder.build()?;
+        let window = window_builder.build()?;
+
+        #[cfg(desktop)]
+        {
             let window_for_close = window.clone();
             window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
@@ -317,37 +331,44 @@ pub fn run() {
                     let _ = window_for_close.destroy();
                 }
             });
+        }
+        #[cfg(not(desktop))]
+        let _ = &window;
 
-            Ok(())
-        })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            MENU_OPEN_APP => {
-                if let Some(state) = app.try_state::<DesktopBridgeState>() {
-                    if let Ok(guard) = state.handle.lock() {
-                        let target = format!("{}/", guard.active_base_url());
-                        drop(guard);
-                        navigate_main_window(app, target);
-                    }
+        Ok(())
+    });
+
+    #[cfg(desktop)]
+    let builder = builder.on_menu_event(|app, event| match event.id().as_ref() {
+        MENU_OPEN_APP => {
+            if let Some(state) = app.try_state::<DesktopBridgeState>() {
+                if let Ok(guard) = state.handle.lock() {
+                    let target = format!("{}/", guard.active_base_url());
+                    drop(guard);
+                    navigate_main_window(app, target);
                 }
             }
-            MENU_BACKEND_SETUP => {
-                if let Some(state) = app.try_state::<DesktopBridgeState>() {
-                    if let Ok(guard) = state.handle.lock() {
-                        let target = format!("{}/__desktop/setup", guard.control_base_url());
-                        drop(guard);
-                        navigate_main_window(app, target);
-                    }
+        }
+        MENU_BACKEND_SETUP => {
+            if let Some(state) = app.try_state::<DesktopBridgeState>() {
+                if let Ok(guard) = state.handle.lock() {
+                    let target = format!("{}/__desktop/setup", guard.control_base_url());
+                    drop(guard);
+                    navigate_main_window(app, target);
                 }
             }
-            MENU_RELOAD => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.eval(
-                        "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.reload();",
-                    );
-                }
+        }
+        MENU_RELOAD => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.eval(
+                    "globalThis.__POCKETRISU_DESKTOP_NAVIGATING__ = true; window.location.reload();",
+                );
             }
-            _ => {}
-        })
+        }
+        _ => {}
+    });
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running PocketRisu Desktop");
 }

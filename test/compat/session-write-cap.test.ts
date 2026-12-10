@@ -135,11 +135,14 @@ describe('long writes and the session lock', () => {
     const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
     expect(claim.status).toBe(503)
     expect(await lockState('home-3')).toBe('active')
-    expect((await write('home-3')).status).toBe(200)
+    // While importInProgress is still true, checkActiveSession passes for home-3
+    // before /api/write returns 409 (a revoked session would get 423).
+    expect((await write('home-3')).status).toBe(409)
 
     done = true
     const res = await importing
     expect(res.status).toBe(200)
     await res.text()
+    expect(await lockState('home-3')).toBe('stale')
   })
 })
