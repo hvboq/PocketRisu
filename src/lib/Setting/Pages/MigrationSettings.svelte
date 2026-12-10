@@ -56,11 +56,7 @@
                 SaveLocalBackupForUpstream();
             }
         })}
-        {@render actionRow(language.migrationLoadUpstreamBackup, undefined, language.settingActionImport, async () => {
-            if ((await alertConfirm(language.backupLoadConfirm)) && (await alertConfirm(language.backupLoadConfirm2))) {
-                LoadLocalBackup();
-            }
-        })}
+        {@render actionRow(language.migrationLoadUpstreamBackup, undefined, language.settingActionImport, LoadLocalBackup)}
     </div>
 
     <!-- Save folder import (collapsed by default) ────────────────────── -->
