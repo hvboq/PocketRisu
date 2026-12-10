@@ -210,7 +210,11 @@ export async function refreshIndex(): Promise<void> {
         await init();
         tombstones = new Set();
         for (const key of [...cache.keys()]) {
-            if (!index.has(key) && !pendingOp(key)) cacheDelete(key);
+            const cached = cache.get(key);
+            if ((!index.has(key) || (cached && index.get(key) !== cached.bytes)) && !pendingOp(key)) {
+                cacheDelete(key);
+                knownHashes.delete(key);
+            }
         }
         for (const key of [...knownHashes.keys()]) {
             if (!index.has(key) && !pendingOp(key)) knownHashes.delete(key);

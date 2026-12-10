@@ -649,3 +649,17 @@ describe('snapshotAll', () => {
         expect(JSON.parse(JSON.stringify(snap))['__proto__']).toEqual({ p: 1 })
     })
 })
+
+describe('refreshIndex cache invalidation', () => {
+    test('invalidates cached key when server index reports changed byte size', async () => {
+        seed('shared', 'v1')
+        await store.init()
+        expect(await store.getItem('shared')).toBe('v1')
+        // Simulate another device overwriting the same key with a different size
+        seed('shared', 'updated-longer-value')
+        calls.length = 0
+        await store.refreshIndex()
+        expect(await store.getItem('shared')).toBe('updated-longer-value')
+        expect(calls.some((c) => c.startsWith('get:'))).toBe(true)
+    })
+})

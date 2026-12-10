@@ -10,6 +10,7 @@ import { alertError, notifySuccess } from "../alert";
 import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
 import { getModuleLorebooks } from "./modules";
+import { getActiveSendContext, resolveSendTarget, withSendContext, type ActiveSendContext } from "./sendContext";
 import { CCardLib } from "@risuai/ccardlib";
 import { v4 } from "uuid";
 
@@ -102,15 +103,17 @@ export function addLorebookFolder(type:number) {
     }
 }
 
-export async function loadLoreBookV3Prompt(){
+export async function loadLoreBookV3Prompt(sendContext?: ActiveSendContext){
+    const ctx = sendContext ?? getActiveSendContext()
+    const target = resolveSendTarget(ctx)
     const selectedID = get(selectedCharID)
-    const char = DBState.db.characters[selectedID]
-    const page = char.chatPage
+    const char = target?.char ?? DBState.db.characters[selectedID]
+    const chat = target?.chat ?? char.chats[char.chatPage]
     const characterLore = char.globalLore ?? []
-    const chatLore = char.chats[page].localLore ?? []
-    const moduleLorebook = getModuleLorebooks()
+    const chatLore = chat.localLore ?? []
+    const moduleLorebook = withSendContext(ctx, () => getModuleLorebooks())
     const fullLore = safeStructuredClone(characterLore.concat(chatLore).concat(moduleLorebook))
-    const currentChat = char.chats[page].message
+    const currentChat = chat.message
     const loreDepth = char.loreSettings?.scanDepth ?? DBState.db.loreBookDepth
     const loreToken = char.loreSettings?.tokenBudget ?? DBState.db.loreBookToken
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
@@ -360,7 +363,7 @@ export async function loadLoreBookV3Prompt(){
                         return
                     }
                     case 'keep_activate_after_match':{
-                        const vara = getChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        const vara = withSendContext(ctx, () => getChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString())))
                         if(vara === 'true'){
                             forceState = 'activate'
                         }
@@ -370,7 +373,7 @@ export async function loadLoreBookV3Prompt(){
                         return false
                     }
                     case 'dont_activate_after_match': {
-                        const vara = getChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        const vara = withSendContext(ctx, () => getChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString())))
                         if(vara === 'true'){
                             forceState = 'deactivate'
                         }
@@ -411,7 +414,7 @@ export async function loadLoreBookV3Prompt(){
                         if(Number.isNaN(int)){
                             return false
                         }
-                        if(((char.chats[page].fmIndex ?? -1) + 1) !== int){
+                        if(((chat.fmIndex ?? -1) + 1) !== int){
                             activated = false
                         }
                         return
@@ -608,7 +611,7 @@ export async function loadLoreBookV3Prompt(){
                     // so cutoff reflects what actually reaches the context, not the unevaluated source.
                     // runVar is left false (matching the output path in index.svelte.ts), so this
                     // evaluation has no side effects like setvar.
-                    tokens: await tokenize(risuChatParser(content, {chara: char})),
+                    tokens: await tokenize(withSendContext(ctx, () => risuChatParser(content, {chara: char}))),
                     priority: priority,
                     source: fullLore[i].comment || `lorebook ${i}`,
                     inject: inject ?? null
@@ -616,10 +619,14 @@ export async function loadLoreBookV3Prompt(){
                 activatedIndexes.push(i)
 
                 if(keepActivateAfterMatch){
-                    setChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    withSendContext(ctx, () => {
+                        setChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    })
                 }
                 if(dontActivateAfterMatch){
-                    setChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    withSendContext(ctx, () => {
+                        setChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                    })
                 }
 
 
