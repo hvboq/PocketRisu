@@ -18,6 +18,7 @@ const https = require('https');
 const os = require('os');
 const nodeCrypto = require('crypto');
 const { once } = require('events');
+const { rateLimit } = require('express-rate-limit');
 const { WebSocketServer } = require('ws');
 const { setTimeout: sleep } = require('timers/promises');
 const { normalizeForwardHeaders } = require('./utils.cjs');
@@ -1021,7 +1022,16 @@ function createModelJobs(opts = {}) {
             res.send(result);
         }));
 
-        app.post('/api/pending-sends', asyncHandler(async (req, res) => {
+        const pendingSendLimiter = rateLimit({
+            windowMs: 30_000,
+            max: 30,
+            skipSuccessfulRequests: true,
+            standardHeaders: true,
+            legacyHeaders: false,
+            validate: { xForwardedForHeader: false },
+            message: { error: 'Too many failed requests. Please try again later.' },
+        });
+        app.post('/api/pending-sends', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
@@ -1034,17 +1044,17 @@ function createModelJobs(opts = {}) {
             res.send(result);
         }));
 
-        app.get('/api/pending-sends', asyncHandler(async (req, res) => {
+        app.get('/api/pending-sends', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send({ pendingSends: listPendingSends() });
         }));
 
-        app.delete('/api/pending-sends/:chatId', asyncHandler(async (req, res) => {
+        app.delete('/api/pending-sends/:chatId', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
         }));
 
-        app.delete('/api/pending-sends/:chatId/generations', asyncHandler(async (req, res) => {
+        app.delete('/api/pending-sends/:chatId/generations', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
                 return res.status(400).send({ error: 'generationId is required' });
@@ -1052,7 +1062,7 @@ function createModelJobs(opts = {}) {
             res.send(clearPendingSendGeneration(req.params.chatId, req.body.generationId));
         }));
 
-        app.post('/api/pending-sends/:chatId/generations/claim', asyncHandler(async (req, res) => {
+        app.post('/api/pending-sends/:chatId/generations/claim', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
                 return res.status(400).send({ error: 'generationId is required' });
@@ -1060,7 +1070,7 @@ function createModelJobs(opts = {}) {
             res.send(claimPendingSend(req.params.chatId, req.body.generationId));
         }));
 
-        app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {
+        app.post('/api/pending-sends/:chatId/claim', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(claimPendingSend(req.params.chatId));
         }));

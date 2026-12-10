@@ -582,6 +582,7 @@ describe('model-jobs', () => {
             method: 'POST', headers, body: '{}',
         })
         expect(invalid.status).toBe(400)
+        expect(invalid.headers.get('ratelimit-limit')).toBe('30')
     })
 
     it('expired pending sends are swept by the cleanup pass', () => {
