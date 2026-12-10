@@ -1251,13 +1251,40 @@ export class NodeStorage{
             // alive during long post-upload work — prevents reverse-proxy 502s.
             xhr.setRequestHeader('accept', 'application/x-ndjson')
 
+            const POST_UPLOAD_IDLE_MS = 90_000
             let uploadComplete = false
+            let settled = false
+            let postUploadTimer: ReturnType<typeof setTimeout> | null = null
+            const clearPostUploadTimer = () => {
+                if (postUploadTimer !== null) {
+                    clearTimeout(postUploadTimer)
+                    postUploadTimer = null
+                }
+            }
+            const fail = (err: Error) => {
+                if (settled) return
+                settled = true
+                clearPostUploadTimer()
+                reject(err)
+            }
+            const armPostUploadWatchdog = () => {
+                if (!uploadComplete || settled) return
+                clearPostUploadTimer()
+                postUploadTimer = setTimeout(() => {
+                    try { xhr.abort() } catch {}
+                    fail(new Error('backup import timed out waiting for server commit'))
+                }, POST_UPLOAD_IDLE_MS)
+            }
+
             xhr.upload.onprogress = (event) => {
                 if (event.lengthComputable) {
                     onProgress?.(event.loaded, event.total)
                 }
             }
-            xhr.upload.onload = () => { uploadComplete = true }
+            xhr.upload.onload = () => {
+                uploadComplete = true
+                armPostUploadWatchdog()
+            }
 
             let parsedIndex = 0
             let leftover = ''
@@ -1290,22 +1317,31 @@ export class NodeStorage{
                 }
             }
 
-            xhr.onprogress = drainNdjson
-            xhr.onerror = () => reject(new Error('backup import request failed'))
+            xhr.onprogress = () => {
+                armPostUploadWatchdog()
+                drainNdjson()
+            }
+            xhr.onerror = () => fail(new Error('backup import request failed'))
+            xhr.onabort = () => fail(new Error('backup import aborted'))
             xhr.onload = () => {
+                if (settled) return
+                clearPostUploadTimer()
                 if (xhr.status < 200 || xhr.status >= 300) {
                     let msg = `backup import error: ${xhr.status}`
                     try {
                         const body = JSON.parse(xhr.responseText)
                         if (body?.error) msg = String(body.error)
                     } catch {}
-                    reject(new Error(msg))
+                    fail(new Error(msg))
                     return
                 }
                 drainNdjson()
-                if (serverErrorMsg) reject(new BackupImportError(serverErrorMsg, serverErrorCode))
-                else if (result) resolve(result)
-                else reject(new Error('backup import: no result received'))
+                if (serverErrorMsg) fail(new BackupImportError(serverErrorMsg, serverErrorCode))
+                else if (result) {
+                    settled = true
+                    resolve(result)
+                }
+                else fail(new Error('backup import: no result received'))
             }
 
             xhr.send(file)

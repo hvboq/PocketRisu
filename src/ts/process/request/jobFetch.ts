@@ -47,6 +47,9 @@ export interface JobFetchOptions {
      *  running main job per chat on it). Aux side requests pass their unique
      *  per-request genId here instead — the guard never applies to them. */
     realChatId: string
+    /** Owning character id, so the server can enforce one active main job per
+     *  character across all of its chats. */
+    characterId?: string
     /** Per-request generationId (idempotency key for Stage 4 slot-in). */
     generationId: string
     adapterKind: string
@@ -68,6 +71,8 @@ export interface JobFetchOptions {
     /** Base delay of the stream-reattach backoff (default 1000ms). Injectable
      *  so tests do not sleep for real. */
     reconnectBaseDelayMs?: number
+    /** Idle timeout (ms) waiting for WebSocket frames or heartbeats (default 45000ms). */
+    wsIdleTimeoutMs?: number
     /** Used when job creation fails for infra reasons (network error / 404 /
      *  5xx — older or misbehaving server): the request transparently falls
      *  back to the direct proxied path. NOT used after the job exists. */
@@ -80,11 +85,17 @@ export interface JobFetchOptions {
 // without it that would loop forever against a still-running job.
 const RECONNECT_MAX_ATTEMPTS = 5
 const RECONNECT_MAX_NO_PROGRESS_CYCLES = 3
+const WS_DEFAULT_IDLE_TIMEOUT_MS = 45_000
 
 // Same auth mechanism the /proxy2 path uses (fetchViaProxy2). Shared with
 // jobRecovery.ts (all /api/model-jobs endpoints expect it).
 export async function authHeader(): Promise<Record<string, string>> {
-    return { 'risu-auth': await forageStorage.createAuth() }
+    const headers: Record<string, string> = { 'risu-auth': await forageStorage.createAuth() }
+    const sessionId = await (forageStorage as unknown as { getSessionId?: () => Promise<string> | string }).getSessionId?.()
+    if (typeof sessionId === 'string' && sessionId) {
+        headers['x-session-id'] = sessionId
+    }
+    return headers
 }
 
 export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
@@ -105,6 +116,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     headers: (init?.headers as Record<string, string>) ?? {},
                     body: typeof init?.body === 'string' ? init.body : undefined,
                     chatId: opts.realChatId,
+                    characterId: opts.characterId,
                     generationId: opts.generationId,
                     adapterKind: opts.adapterKind,
                     model: opts.model,
@@ -124,6 +136,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             return opts.fallbackFetch(input, init)
         }
         let jobId: string
+        let wsStream = false
         if (created.status === 409) {
             // The chat already has a running job. If it is THIS generation's
             // own job (the previous attempt lost its stream before the
@@ -132,19 +145,22 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             // to it instead of failing: the journal replays from byte 0, so
             // the retry resumes the generation in place. A job of another
             // generation is a genuine conflict and must surface (issue #87).
-            let busy: { jobId?: string, generationId?: string } = {}
+            let busy: { jobId?: string, generationId?: string, wsStream?: boolean } = {}
             try { busy = await created.json() } catch { /* body optional */ }
             if (!busy.jobId || busy.generationId !== opts.generationId) {
                 throw new ModelJobBusyError()
             }
             console.warn('[ModelJob] chat busy with this generation\'s own job, reattaching', busy.jobId)
             jobId = busy.jobId
+            wsStream = busy.wsStream === true
         } else if (!created.ok) {
             console.warn('[ModelJob] job creation rejected (', created.status, '), falling back to direct request path')
             return opts.fallbackFetch(input, init)
         } else {
             try {
-                jobId = (await created.json()).jobId
+                const createdData = await created.json() as { jobId: string, wsStream?: boolean }
+                jobId = createdData.jobId
+                wsStream = createdData.wsStream === true
             } catch (err) {
                 // Aborted while the create response was read: the job runs,
                 // but its id never arrived. Find it by this generation's id.
@@ -160,10 +176,11 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
             }
         }
 
-        // Abort propagation: aborting the request DELETEs the job (server
-        // aborts the upstream) and cancels the local stream fetch (same
-        // signal). Fire-and-forget — abort must never hang on cleanup.
+        // Abort propagation: synchronously close any active transport (frees
+        // WS/HTTP connection slots immediately), then fire-and-forget DELETE.
+        let closeActiveTransport: (() => void) | null = null
         const abortJob = () => {
+            try { closeActiveTransport?.() } catch {}
             void (async () => {
                 await fetch(`/api/model-jobs/${jobId}`, { method: 'DELETE', headers: await authHeader() })
             })().catch(() => {})
@@ -174,7 +191,323 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         if (signal?.aborted) abortJob()
         const detach = () => signal?.removeEventListener('abort', abortJob)
 
-        // 2. Attach to the journal stream (replay from byte 0 + live tail).
+        const baseDelay = opts.reconnectBaseDelayMs ?? 1000
+        const abortError = () => new DOMException('The operation was aborted.', 'AbortError')
+        const sleepAbortable = (ms: number) => new Promise<void>((resolve, reject) => {
+            const cleanup = () => {
+                clearTimeout(timer)
+                signal?.removeEventListener('abort', onAbort)
+            }
+            const onAbort = () => { cleanup(); reject(abortError()) }
+            const timer = setTimeout(() => { cleanup(); resolve() }, ms)
+            if (signal?.aborted) { onAbort(); return }
+            signal?.addEventListener('abort', onAbort)
+        })
+
+        const claim = () => {
+            void (async () => {
+                await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
+            })().catch(() => {})
+        }
+
+        const normalizeWsBinary = async (data: unknown): Promise<Uint8Array | null> => {
+            if (data instanceof ArrayBuffer) return new Uint8Array(data)
+            if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            if (typeof Blob !== 'undefined' && data instanceof Blob) {
+                return new Uint8Array(await data.arrayBuffer())
+            }
+            return null
+        }
+
+        type WsEvent =
+            | { type: 'headers', upstreamStatus: number | null, contentType: string }
+            | { type: 'chunk', bytes: Uint8Array }
+            | { type: 'end', status: string, error?: string }
+            | { type: 'closed' }
+
+        const openWsConnection = async (offset: number) => {
+            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+            const auth = await authHeader()
+            const params = new URLSearchParams({
+                'risu-auth': auth['risu-auth'] ?? '',
+                offset: String(offset),
+            })
+            const wsUrl = `${proto}//${location.host}/api/model-jobs/${encodeURIComponent(jobId)}/ws?${params.toString()}`
+            const ws = new WebSocket(wsUrl)
+            ws.binaryType = 'arraybuffer'
+            const events: WsEvent[] = []
+            const waiters: ((ev: WsEvent) => void)[] = []
+            let closed = false
+            let msgChain = Promise.resolve()
+            const wsIdleTimeoutMs = opts.wsIdleTimeoutMs ?? WS_DEFAULT_IDLE_TIMEOUT_MS
+            let idleTimer: ReturnType<typeof setTimeout> | null = null
+
+            const clearIdleTimer = () => {
+                if (idleTimer !== null) {
+                    clearTimeout(idleTimer)
+                    idleTimer = null
+                }
+            }
+
+            const push = (ev: WsEvent) => {
+                if (waiters.length > 0) {
+                    waiters.shift()!(ev)
+                } else {
+                    events.push(ev)
+                }
+            }
+            const finishClosed = () => {
+                clearIdleTimer()
+                if (!closed) {
+                    closed = true
+                    push({ type: 'closed' })
+                }
+            }
+
+            const resetIdleTimer = () => {
+                clearIdleTimer()
+                if (closed || wsIdleTimeoutMs <= 0) return
+                idleTimer = setTimeout(() => {
+                    idleTimer = null
+                    finishClosed()
+                    try {
+                        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+                            ws.close(4000, 'idle timeout')
+                        }
+                    } catch {}
+                }, wsIdleTimeoutMs)
+            }
+
+            resetIdleTimer()
+            ws.onopen = () => {
+                resetIdleTimer()
+            }
+
+            ws.onmessage = (ev: MessageEvent) => {
+                resetIdleTimer()
+                msgChain = msgChain.then(async () => {
+                    if (typeof ev.data === 'string') {
+                        try {
+                            const parsed = JSON.parse(ev.data) as {
+                                type?: string
+                                upstreamStatus?: number | null
+                                contentType?: string
+                                status?: string
+                                error?: string
+                            }
+                            if (parsed?.type === 'ping') {
+                                return
+                            }
+                            if (parsed?.type === 'headers') {
+                                push({
+                                    type: 'headers',
+                                    upstreamStatus: parsed.upstreamStatus ?? null,
+                                    contentType: parsed.contentType || 'application/octet-stream',
+                                })
+                            } else if (parsed?.type === 'end') {
+                                push({
+                                    type: 'end',
+                                    status: parsed.status ?? 'done',
+                                    error: parsed.error,
+                                })
+                            }
+                        } catch { /* ignore malformed frame */ }
+                    } else {
+                        const bytes = await normalizeWsBinary(ev.data)
+                        if (bytes && bytes.length > 0) {
+                            push({ type: 'chunk', bytes })
+                        }
+                    }
+                })
+            }
+            ws.onerror = () => {
+                msgChain = msgChain.then(() => {
+                    // Some mock WebSockets only fire error without close.
+                    if (ws.readyState >= WebSocket.CLOSING) {
+                        finishClosed()
+                    }
+                })
+            }
+            ws.onclose = () => {
+                msgChain = msgChain.then(finishClosed)
+            }
+
+            const close = () => {
+                finishClosed()
+                try {
+                    if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+                        ws.close(1000, 'closed')
+                    }
+                } catch {}
+            }
+
+            const next = (): Promise<WsEvent> => {
+                if (events.length > 0) {
+                    return Promise.resolve(events.shift()!)
+                }
+                if (closed) {
+                    return Promise.resolve({ type: 'closed' })
+                }
+                return new Promise<WsEvent>((resolve) => {
+                    waiters.push(resolve)
+                })
+            }
+
+            closeActiveTransport = close
+            return { next, close }
+        }
+
+        const raceAbort = <T>(p: Promise<T>): Promise<T> => {
+            if (!signal) return p
+            if (signal.aborted) return Promise.reject(abortError())
+            return new Promise<T>((resolve, reject) => {
+                const onAbort = () => reject(abortError())
+                signal.addEventListener('abort', onAbort, { once: true })
+                p.then(
+                    (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
+                    (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+                )
+            })
+        }
+
+        const canUseWs = wsStream
+            && typeof WebSocket === 'function'
+            && typeof location !== 'undefined'
+            && (location.protocol === 'http:' || location.protocol === 'https:')
+
+        if (canUseWs) {
+            let wsConn = await openWsConnection(0)
+            let initialEvent: WsEvent
+            try {
+                initialEvent = await raceAbort(wsConn.next())
+            } catch (err) {
+                wsConn.close()
+                closeActiveTransport = null
+                detach()
+                throw err
+            }
+            if (initialEvent.type === 'headers') {
+                if (initialEvent.upstreamStatus == null) {
+                    wsConn.close()
+                    closeActiveTransport = null
+                    detach()
+                    throw new TypeError('model job upstream connection failed')
+                }
+                let bytesDelivered = 0
+                let progressSinceAttach = true
+                let noProgressCycles = 0
+                let cancelled = false
+
+                const tryWsReattach = async (): Promise<boolean> => {
+                    if (progressSinceAttach) {
+                        noProgressCycles = 0
+                    } else if (++noProgressCycles >= RECONNECT_MAX_NO_PROGRESS_CYCLES) {
+                        return false
+                    }
+                    for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
+                        try {
+                            await sleepAbortable(baseDelay * 2 ** attempt)
+                            const nextConn = await openWsConnection(bytesDelivered)
+                            const ev0 = await raceAbort(nextConn.next())
+                            if (ev0.type === 'headers' && ev0.upstreamStatus != null) {
+                                wsConn = nextConn
+                                progressSinceAttach = false
+                                return true
+                            }
+                            nextConn.close()
+                        } catch {
+                            if (signal?.aborted) return false
+                        }
+                    }
+                    return false
+                }
+
+                const wsWrapped = new ReadableStream<Uint8Array>({
+                    async pull(controller) {
+                        while (true) {
+                            let ev: WsEvent
+                            try {
+                                ev = await raceAbort(wsConn.next())
+                            } catch (err) {
+                                wsConn.close()
+                                closeActiveTransport = null
+                                detach()
+                                throw err
+                            }
+                            if (ev.type === 'chunk') {
+                                bytesDelivered += ev.bytes.length
+                                progressSinceAttach = true
+                                controller.enqueue(ev.bytes)
+                                return
+                            }
+                            if (ev.type === 'end') {
+                                wsConn.close()
+                                closeActiveTransport = null
+                                detach()
+                                if (ev.status === 'done') {
+                                    claim()
+                                    controller.close()
+                                    return
+                                }
+                                if (ev.status === 'failed') {
+                                    claim()
+                                }
+                                controller.error(new Error(ev.error ?? `model job ${ev.status}`))
+                                return
+                            }
+                            // WS closed unexpectedly before 'end'.
+                            closeActiveTransport = null
+                            if (signal?.aborted || cancelled) {
+                                detach()
+                                throw abortError()
+                            }
+                            let job: { status?: string, error?: string, bytes?: number, bytesWritten?: number } | null = null
+                            try {
+                                const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
+                                if (res.ok) job = await res.json()
+                            } catch {}
+                            const totalBytes = typeof job?.bytes === 'number'
+                                ? job.bytes
+                                : typeof job?.bytesWritten === 'number'
+                                    ? job.bytesWritten
+                                    : null
+                            if (job?.status === 'done' && totalBytes !== null && totalBytes <= bytesDelivered) {
+                                detach()
+                                claim()
+                                controller.close()
+                                return
+                            }
+                            if (job?.status === 'failed' || job?.status === 'aborted') {
+                                detach()
+                                if (job.status === 'failed') claim()
+                                controller.error(new Error(job.error ?? `model job ${job.status}`))
+                                return
+                            }
+                            if (await tryWsReattach()) continue
+                            detach()
+                            if (signal?.aborted) throw abortError()
+                            controller.error(new ModelJobConnectionLostError())
+                            return
+                        }
+                    },
+                    cancel() {
+                        cancelled = true
+                        closeActiveTransport = null
+                        detach()
+                        wsConn.close()
+                    },
+                })
+                return new Response(wsWrapped, {
+                    status: Number(initialEvent.upstreamStatus),
+                    headers: { 'content-type': initialEvent.contentType },
+                })
+            }
+            // WS failed before 'headers' arrived: fall through to HTTP /stream.
+            wsConn.close()
+            closeActiveTransport = null
+        }
+
+        // 2. Attach to the journal stream over HTTP (replay from byte 0 + live tail).
         //
         // Retried with the same backoff policy as mid-stream reattach: the
         // dominant mobile pattern is "send, then background the tab" — the tab
@@ -192,18 +525,6 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         // connection, not a lost generation — surface the same
         // ModelJobConnectionLostError the mid-stream path uses (recovery picks
         // the job up at the next return), never the raw TypeError.
-        const baseDelay = opts.reconnectBaseDelayMs ?? 1000
-        const abortError = () => new DOMException('The operation was aborted.', 'AbortError')
-        const sleepAbortable = (ms: number) => new Promise<void>((resolve, reject) => {
-            const cleanup = () => {
-                clearTimeout(timer)
-                signal?.removeEventListener('abort', onAbort)
-            }
-            const onAbort = () => { cleanup(); reject(abortError()) }
-            const timer = setTimeout(() => { cleanup(); resolve() }, ms)
-            if (signal?.aborted) { onAbort(); return }
-            signal?.addEventListener('abort', onAbort)
-        })
 
         let streamRes: Response | null = null
         for (let attempt = 0; attempt < RECONNECT_MAX_ATTEMPTS; attempt++) {
@@ -255,6 +576,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
         //    ModelJobConnectionLostError (recovery then takes over at the next
         //    return/boot for main jobs).
         let reader = streamRes.body.getReader()
+        closeActiveTransport = () => { void reader.cancel().catch(() => {}) }
         let bytesDelivered = 0
         let skipRemaining = 0
         let progressSinceAttach = true // first attach counts as progress
@@ -276,6 +598,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     if (res.status === 404) return false // job rotated/deleted
                     if (!res.ok || !res.body) continue
                     reader = res.body.getReader()
+                    closeActiveTransport = () => { void reader.cancel().catch(() => {}) }
                     skipRemaining = bytesDelivered
                     progressSinceAttach = false
                     return true
@@ -284,12 +607,6 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 }
             }
             return false
-        }
-
-        const claim = () => {
-            void (async () => {
-                await fetch(`/api/model-jobs/${jobId}/claim`, { method: 'POST', headers: await authHeader() })
-            })().catch(() => {})
         }
 
         const wrapped = new ReadableStream<Uint8Array>({
@@ -368,6 +685,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 }
             },
             cancel(reason) {
+                closeActiveTransport = null
                 detach()
                 return reader.cancel(reason)
             },

@@ -157,6 +157,11 @@ fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), Strin
             config_dir.display()
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let serialized = serde_json::to_string_pretty(cfg)
         .map_err(|err| format!("Failed to serialize backend config: {err}"))?;
@@ -170,7 +175,14 @@ fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), Strin
     ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())

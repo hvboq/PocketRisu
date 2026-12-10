@@ -51,22 +51,44 @@ struct HealthzPayload {
     status: Option<String>,
 }
 
-pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> {
+#[derive(Clone, Debug)]
+pub struct CustomCaBundle {
+    pub pem: Vec<u8>,
+    pub reqwest_certs: Vec<reqwest::Certificate>,
+}
+
+pub fn load_custom_ca_bundle(path: &Path) -> Result<CustomCaBundle, String> {
     let pem = std::fs::read(path).map_err(|err| {
         format!(
             "Failed to read custom CA certificate '{}': {err}",
             path.display()
         )
     })?;
-    reqwest::Certificate::from_pem(&pem).map_err(|err| {
+    let reqwest_certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
         format!(
             "Failed to parse PEM CA certificate '{}': {err}",
             path.display()
         )
-    })
+    })?;
+    if reqwest_certs.is_empty() {
+        return Err(format!(
+            "Failed to parse PEM CA certificate '{}': no PEM certificates found",
+            path.display()
+        ));
+    }
+    Ok(CustomCaBundle { pem, reqwest_certs })
 }
 
-pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
+pub fn load_custom_ca_certs(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
+    Ok(load_custom_ca_bundle(path)?.reqwest_certs)
+}
+
+pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> {
+    let mut certs = load_custom_ca_certs(path)?;
+    Ok(certs.remove(0))
+}
+
+pub fn load_custom_ca_bundle_from_env() -> Result<Option<CustomCaBundle>, String> {
     let Ok(raw) = std::env::var(ENV_BACKEND_CA_CERT) else {
         return Ok(None);
     };
@@ -74,28 +96,45 @@ pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, St
     if trimmed.is_empty() {
         return Ok(None);
     }
-    load_custom_ca_cert(Path::new(trimmed)).map(Some)
+    load_custom_ca_bundle(Path::new(trimmed)).map(Some)
 }
 
-pub fn build_probe_client_with_ca(
+pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
+    Ok(load_custom_ca_bundle_from_env()?.map(|mut bundle| bundle.reqwest_certs.remove(0)))
+}
+
+pub fn build_probe_client_with_ca_list(
     timeout: Duration,
-    ca_cert: Option<reqwest::Certificate>,
+    ca_certs: &[reqwest::Certificate],
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(timeout)
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(cert) = ca_cert {
-        builder = builder.add_root_certificate(cert);
+    for cert in ca_certs {
+        builder = builder.add_root_certificate(cert.clone());
     }
     builder
         .build()
         .map_err(|err| format!("Failed to construct HTTP probe client: {err}"))
 }
 
+pub fn build_probe_client_with_ca(
+    timeout: Duration,
+    ca_cert: Option<reqwest::Certificate>,
+) -> Result<reqwest::Client, String> {
+    match ca_cert {
+        Some(cert) => build_probe_client_with_ca_list(timeout, &[cert]),
+        None => build_probe_client_with_ca_list(timeout, &[]),
+    }
+}
+
 pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    let ca_cert = load_custom_ca_cert_from_env()?;
-    build_probe_client_with_ca(timeout, ca_cert)
+    let certs = load_custom_ca_bundle_from_env()?
+        .map(|bundle| bundle.reqwest_certs)
+        .unwrap_or_default();
+    build_probe_client_with_ca_list(timeout, &certs)
 }
 
 pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOutcome {
@@ -246,6 +285,13 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
         let cert = load_custom_ca_cert(&valid_path).expect("valid PEM should parse");
         build_probe_client_with_ca(Duration::from_secs(4), Some(cert))
             .expect("client with custom CA should build");
+
+        let bundle_path = dir.path().join("bundle.pem");
+        fs::write(&bundle_path, format!("{TEST_CA_PEM}\n{TEST_CA_PEM}")).unwrap();
+        let bundle = load_custom_ca_bundle(&bundle_path).expect("multi-cert bundle should parse");
+        assert_eq!(bundle.reqwest_certs.len(), 2);
+        build_probe_client_with_ca_list(Duration::from_secs(4), &bundle.reqwest_certs)
+            .expect("client with custom CA bundle should build");
 
         let missing_err = load_custom_ca_cert(&dir.path().join("missing.pem")).unwrap_err();
         assert!(missing_err.contains("Failed to read custom CA certificate"));

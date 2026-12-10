@@ -384,4 +384,61 @@ describe('security and durability hardening regressions', () => {
       clearTimeout(timer)
     }
   })
+
+  it('serves 304 for matching db ETag, reuses valid session cookie, and rejects cross-origin db flush', async () => {
+    const srv = await startServer()
+    const dbKey = hex('database/database.bin')
+    const initialDb = {
+      characters: [{ chaId: 'c1', name: 'One', chats: [], customscript: [], triggerscript: [] }],
+      modules: [],
+      personas: [],
+    }
+
+    const writeRes = await fetch(`${srv.baseUrl}/api/write`, {
+      method: 'POST',
+      headers: {
+        'risu-auth': srv.jwt,
+        'cookie': srv.sessionCookie,
+        'file-path': dbKey,
+        'content-type': 'application/octet-stream',
+      },
+      body: Buffer.from(utils.encodeRisuSaveLegacy(initialDb)),
+    })
+    expect(writeRes.status).toBe(200)
+    const writeJson = await writeRes.json() as { etag: string }
+    expect(typeof writeJson.etag).toBe('string')
+
+    const read1 = await fetch(`${srv.baseUrl}/api/read`, {
+      headers: { 'risu-auth': srv.jwt, 'file-path': dbKey },
+    })
+    expect(read1.status).toBe(200)
+    const etag1 = read1.headers.get('x-db-etag')
+    expect(etag1).toBe(writeJson.etag)
+
+    const read304 = await fetch(`${srv.baseUrl}/api/read`, {
+      headers: { 'risu-auth': srv.jwt, 'file-path': dbKey, 'if-none-match': etag1! },
+    })
+    expect(read304.status).toBe(304)
+
+    // Existing valid session cookie is reused instead of rotated on /api/session
+    const sessRes = await fetch(`${srv.baseUrl}/api/session`, {
+      method: 'POST',
+      headers: { 'risu-auth': srv.jwt, 'cookie': srv.sessionCookie },
+    })
+    expect(sessRes.status).toBe(200)
+    const setCookieHeader = sessRes.headers.get('set-cookie') || ''
+    const originalToken = srv.sessionCookie.split('risu-session=')[1]?.split(';')[0]
+    expect(setCookieHeader).toContain(`risu-session=${originalToken}`)
+
+    // Cross-origin POST /api/db/flush rejected with 403
+    const evilFlush = await fetch(`${srv.baseUrl}/api/db/flush`, {
+      method: 'POST',
+      headers: {
+        'cookie': srv.sessionCookie,
+        'origin': 'https://evil.example',
+        'sec-fetch-site': 'cross-site',
+      },
+    })
+    expect(evilFlush.status).toBe(403)
+  })
 })

@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
+use axum::extract::Path as AxumPath;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -1206,4 +1207,603 @@ async fn rejects_missing_or_mismatched_host_header_on_bridge() {
             "expected 403 for bad Host, got: {resp}"
         );
     }
+}
+
+#[tokio::test]
+async fn proxies_multiple_concurrent_sse_streams_and_isolates_abort() {
+    use tokio::sync::{oneshot, watch, Barrier};
+
+    struct DropNotifier(Option<oneshot::Sender<()>>);
+    impl Drop for DropNotifier {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(3));
+    let (release_tx, release_rx) = watch::channel(false);
+    let (abort_tx, abort_rx) = oneshot::channel::<()>();
+    let abort_tx = Arc::new(std::sync::Mutex::new(Some(abort_tx)));
+
+    let sse_router = Router::new().route(
+        "/api/model-jobs/{id}/stream",
+        get({
+            let barrier = Arc::clone(&barrier);
+            let release_rx = release_rx.clone();
+            let abort_tx = Arc::clone(&abort_tx);
+            move |AxumPath(id): AxumPath<String>| {
+                let barrier = Arc::clone(&barrier);
+                let mut rx = release_rx.clone();
+                let abort_tx = Arc::clone(&abort_tx);
+                async move {
+                    let drop_guard = if id == "s1" {
+                        abort_tx.lock().unwrap().take().map(|tx| DropNotifier(Some(tx)))
+                    } else {
+                        None
+                    };
+                    let stream = async_stream_body(id, barrier, &mut rx, drop_guard);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header("x-model-job-upstream-status", "200")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+
+    fn async_stream_body(
+        id: String,
+        barrier: Arc<Barrier>,
+        rx: &mut watch::Receiver<bool>,
+        drop_guard: Option<DropNotifier>,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static
+    {
+        let rx = rx.clone();
+        futures_util::stream::unfold(
+            Some((0u8, id, barrier, rx, drop_guard)),
+            |state| async move {
+                let (step, id, barrier, mut rx, drop_guard) = state?;
+                match step {
+                    0 => {
+                        barrier.wait().await;
+                        let chunk = axum::body::Bytes::from(format!("data: {id}-part1\n\n"));
+                        Some((Ok(chunk), Some((1, id, barrier, rx, drop_guard))))
+                    }
+                    1 => {
+                        if id == "s1" {
+                            // Hold open until the client aborts/drops the stream;
+                            // dropping this future triggers `drop_guard`.
+                            let _hold = drop_guard;
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        while !*rx.borrow() {
+                            if rx.changed().await.is_err() {
+                                return None;
+                            }
+                        }
+                        let chunk = axum::body::Bytes::from(format!("data: {id}-part2\n\n"));
+                        Some((Ok(chunk), None))
+                    }
+                    _ => None,
+                }
+            },
+        )
+    }
+
+    let backend_addr = spawn_mock_server(sse_router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let mut resp1 = client
+        .get(format!("{}/api/model-jobs/s1/stream", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    let mut resp2 = client
+        .get(format!("{}/api/model-jobs/s2/stream", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    let mut resp3 = client
+        .get(format!("{}/api/model-jobs/s3/stream", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+
+    // All three receive chunk 1 simultaneously.
+    let c1 = resp1.chunk().await.unwrap().unwrap();
+    let c2 = resp2.chunk().await.unwrap().unwrap();
+    let c3 = resp3.chunk().await.unwrap().unwrap();
+    assert_eq!(c1, "data: s1-part1\n\n");
+    assert_eq!(c2, "data: s2-part1\n\n");
+    assert_eq!(c3, "data: s3-part1\n\n");
+
+    // Abort only s1 by dropping its HTTP response; upstream must see disconnect.
+    drop(resp1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), abort_rx)
+        .await
+        .expect("upstream s1 should observe abort within 3s")
+        .unwrap();
+
+    // Release s2 and s3 to finish.
+    let _ = release_tx.send(true);
+    let body2 = resp2.text().await.unwrap();
+    let body3 = resp3.text().await.unwrap();
+    assert_eq!(body2, "data: s2-part2\n\n");
+    assert_eq!(body3, "data: s3-part2\n\n");
+}
+
+#[tokio::test]
+async fn proxies_eight_concurrent_model_job_websockets_and_isolates_close() {
+    use tokio::sync::Barrier;
+
+    let barrier = Arc::new(Barrier::new(8));
+    let ws_router = Router::new()
+        .route(
+            "/api/patch",
+            post(|| async { Json(json!({ "ok": true })) }),
+        )
+        .route(
+            "/api/model-jobs/{id}/ws",
+            get({
+                let barrier = Arc::clone(&barrier);
+                move |AxumPath(id): AxumPath<String>, ws: WebSocketUpgrade| {
+                    let barrier = Arc::clone(&barrier);
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let header_json = json!({
+                                "type": "headers",
+                                "jobId": id,
+                                "status": "running",
+                                "upstreamStatus": 200,
+                                "contentType": "text/event-stream",
+                            })
+                            .to_string();
+                            let _ = socket.send(Message::Text(header_json.into())).await;
+                            barrier.wait().await;
+                            let _ = socket
+                                .send(Message::Binary(format!("data: {id}-1\n\n").into()))
+                                .await;
+                            if id == "job-0" {
+                                while let Some(Ok(_)) = socket.next().await {}
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            let _ = socket
+                                .send(Message::Binary(format!("data: {id}-2\n\n").into()))
+                                .await;
+                            let _ = socket
+                                .send(Message::Text(r#"{"type":"end","status":"done"}"#.into()))
+                                .await;
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1000,
+                                    reason: "done".into(),
+                                })))
+                                .await;
+                        })
+                    }
+                }
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(ws_router).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    // Connect 8 concurrent WebSocket streams (> HTTP/1.1 6-connection browser cap).
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let ws_url = format!(
+            "ws://127.0.0.1:{}/api/model-jobs/job-{i}/ws?risu-auth=tok",
+            bridge.addr.port()
+        );
+        handles.push(tokio::spawn(async move {
+            let (mut stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            let hdr: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            assert_eq!(hdr["type"], "headers");
+            assert_eq!(hdr["jobId"], format!("job-{i}"));
+
+            let chunk1 = stream.next().await.unwrap().unwrap();
+            let mut bytes = chunk1.into_data().to_vec();
+            if i == 0 {
+                // Close job-0 early without disturbing jobs 1..7
+                let _ = stream.close(None).await;
+                return (i, bytes, None);
+            }
+
+            let mut end_status = None;
+            while let Some(Ok(msg)) = stream.next().await {
+                match msg {
+                    TungsteniteMsg::Binary(b) => bytes.extend_from_slice(&b),
+                    TungsteniteMsg::Text(t) => {
+                        let v: Value = serde_json::from_str(&t).unwrap();
+                        if v["type"] == "end" {
+                            end_status = v["status"].as_str().map(str::to_string);
+                            break;
+                        }
+                    }
+                    TungsteniteMsg::Close(_) => break,
+                    _ => {}
+                }
+            }
+            (i, bytes, end_status)
+        }));
+    }
+
+    // While the 8 WebSockets are running, an HTTP /api/patch through the bridge succeeds promptly.
+    let http_client = reqwest::Client::new();
+    let patch_resp = http_client
+        .post(format!("{}/api/patch", bridge.base_url))
+        .json(&json!({ "ops": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    for handle in handles {
+        let (i, bytes, end_status) = handle.await.unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        if i == 0 {
+            assert_eq!(text, "data: job-0-1\n\n");
+            assert_eq!(end_status, None);
+        } else {
+            assert_eq!(text, format!("data: job-{i}-1\n\ndata: job-{i}-2\n\n"));
+            assert_eq!(end_status.as_deref(), Some("done"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_setup_query_redirects_only_for_top_level_navigation() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-open-setup")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Non-navigation fetch must be rejected and must not reveal control_base_url
+    let fetch_resp = client
+        .get(format!("{}/?open_setup=1", bridge.base_url))
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-dest", "empty")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetch_resp.status(), StatusCode::FORBIDDEN);
+    assert!(fetch_resp.headers().get(header::LOCATION).is_none());
+
+    // Top-level document navigation redirects to control origin setup page
+    let nav_resp = client
+        .get(format!("{}/?open_setup=1", bridge.base_url))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        nav_resp.headers().get(header::LOCATION).unwrap(),
+        &format!("{}/__desktop/setup", bridge.control_base_url)
+    );
+
+    // App origin continues returning 404 for /__desktop/*
+    let app_setup_resp = client
+        .get(format!("{}/__desktop/setup", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app_setup_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn stages_one_time_loopback_downloads_with_origin_and_filename_sanitization() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-dl")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // Missing Origin or cross-origin POST is rejected
+    let missing_origin = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+    let bad_origin = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, "https://evil.example")
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // Bad Host header is rejected
+    let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+    sock.write_all(
+        b"POST /__client/download HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+    )
+    .await
+    .unwrap();
+    let mut raw_buf = Vec::new();
+    sock.read_to_end(&mut raw_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw_buf).starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Valid same-origin stage succeeds and sanitizes filename
+    let payload = b"PK\x03\x04charx-bytes".to_vec();
+    let stage_resp = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-download-filename", "../../%EC%BA%90%EB%A6%AD%ED%84%B0:card?.charx")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_resp.status(), StatusCode::OK);
+    let staged: Value = stage_resp.json().await.unwrap();
+    assert_eq!(staged["filename"], "캐릭터_card_.charx");
+    let dl_path = staged["url"].as_str().unwrap().to_string();
+    assert!(dl_path.starts_with("/__client/download/"));
+
+    // GET delivers bytes + RFC 5987 Content-Disposition and consumes the token
+    let dl_resp = client
+        .get(format!("{}{}", bridge.base_url, dl_path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let cd = dl_resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cd.contains("attachment;"));
+    assert!(cd.contains("filename*=UTF-8''%EC%BA%90%EB%A6%AD%ED%84%B0_card_.charx"));
+    assert_eq!(dl_resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Second GET returns 404 (one-time consumption)
+    let second_resp = client
+        .get(format!("{}{}", bridge.base_url, dl_path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn supports_android_two_phase_download_probe_then_consume() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-android-dl")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let payload = b"android-backup-bytes".to_vec();
+    let stage_resp = client
+        .post(format!("{}/__client/download", bridge.base_url))
+        .header(header::ORIGIN, &bridge.base_url)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-download-filename", "backup.risubackup")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_resp.status(), StatusCode::OK);
+    let staged: Value = stage_resp.json().await.unwrap();
+    let dl_path = staged["url"].as_str().unwrap().to_string();
+
+    // Phase 1: Chromium WebView navigation probe keeps the token once
+    let nav_probe_resp = client
+        .get(format!("{}{}", bridge.base_url, dl_path))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "navigate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_probe_resp.status(), StatusCode::OK);
+    assert_eq!(nav_probe_resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Phase 2: Native DownloadListener consumes the staged payload with X-PocketRisu-Consume: 1
+    let consume_resp = client
+        .get(format!("{}{}", bridge.base_url, dl_path))
+        .header("x-pocketrisu-consume", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_resp.status(), StatusCode::OK);
+    assert_eq!(consume_resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Subsequent fetch is gone
+    let gone_resp = client
+        .get(format!("{}{}", bridge.base_url, dl_path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn isolates_loopback_ports_and_emits_csp_nonce_and_asset_etag() {
+    let backend_addr = spawn_mock_server(build_mock_pocketrisu_backend("sess-iso")).await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(format!("http://{backend_addr}")),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Cross-port (same-site) requests to API, open_setup, and WS upgrade must be rejected.
+    let same_site_api = client
+        .get(format!("{}/api/test_auth", bridge.base_url))
+        .header("sec-fetch-site", "same-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site_api.status(), StatusCode::FORBIDDEN);
+
+    let same_site_open_setup = client
+        .get(format!("{}/?open_setup=1", bridge.base_url))
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site_open_setup.status(), StatusCode::FORBIDDEN);
+
+    let same_site_ws = client
+        .get(format!("{}/api/model-jobs/job-1/ws", bridge.base_url))
+        .header("sec-fetch-site", "same-site")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site_ws.status(), StatusCode::FORBIDDEN);
+
+    // Top-level same-site navigation to `/` (e.g. from control setup origin) is allowed.
+    let same_site_root_nav = client
+        .get(format!("{}/?force_app=1", bridge.base_url))
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_site_root_nav.status(), StatusCode::OK);
+
+    // Static assets support ETag + 304 Not Modified.
+    let asset_resp = client
+        .get(format!("{}/assets/app.js", bridge.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    let etag = asset_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let cached_resp = client
+        .get(format!("{}/assets/app.js", bridge.base_url))
+        .header(header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached_resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Control setup page emits a fresh per-request CSP nonce matching the inline script.
+    let setup_resp = client
+        .get(format!("{}/__desktop/setup", bridge.control_base_url))
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let csp = setup_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("'nonce-"));
+    assert!(!csp.contains("script-src 'unsafe-inline'"));
+    let body = setup_resp.text().await.unwrap();
+    let nonce = csp
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|s| s.split('\'').next())
+        .unwrap();
+    assert!(body.contains(&format!("<script nonce=\"{nonce}\">")));
+
+    // Control status API rejects cross-port same-site reads.
+    let status_same_site = client
+        .get(format!("{}/__desktop/api/status", bridge.control_base_url))
+        .header("sec-fetch-site", "same-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_same_site.status(), StatusCode::FORBIDDEN);
 }

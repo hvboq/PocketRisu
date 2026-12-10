@@ -5,10 +5,10 @@ use crate::config::{
     STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
 use crate::probe::{
-    build_probe_client_with_ca, load_custom_ca_cert_from_env, probe_backend, ProbeOutcome,
+    build_probe_client_with_ca_list, load_custom_ca_bundle_from_env, probe_backend, ProbeOutcome,
 };
 use crate::setup_page::render_setup_page;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     CloseFrame as AxumCloseFrame, Message as AxumWsMessage, WebSocket, WebSocketUpgrade,
 };
@@ -16,10 +16,12 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -31,12 +33,22 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame as TungsteniteCloseFrame;
 use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message as TungsteniteMessage};
+use tokio_tungstenite::Connector as WsConnector;
 use url::Url;
 use uuid::Uuid;
 
 pub const DESKTOP_TOKEN_HEADER: &str = "x-desktop-token";
 const CONTROL_LISTENER_KEY: &str = "__control__";
-const SETUP_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(60);
+const MAX_STAGED_DOWNLOADS: usize = 4;
+const MAX_STAGED_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TOTAL_STAGED_BYTES: usize = 256 * 1024 * 1024;
+
+fn setup_page_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+}
 
 #[derive(Clone)]
 pub enum AssetSource {
@@ -72,6 +84,14 @@ struct ManagedListener {
     task: JoinHandle<()>,
 }
 
+#[derive(Clone)]
+struct StagedDownload {
+    filename: String,
+    bytes: Bytes,
+    created_at: std::time::Instant,
+    nav_probed: bool,
+}
+
 struct SharedBridgeCore {
     fixed_port: Option<u16>,
     config_dir: PathBuf,
@@ -82,12 +102,14 @@ struct SharedBridgeCore {
     asset_source: AssetSource,
     proxy_client: reqwest::Client,
     probe_client: reqwest::Client,
+    ws_connector: Option<WsConnector>,
     desktop_token: String,
     app_version: String,
     addr_file: Option<PathBuf>,
     active: StdRwLock<ActiveSelection>,
     shutdown_senders: StdMutex<HashMap<String, oneshot::Sender<()>>>,
     listeners: TokioMutex<HashMap<String, ManagedListener>>,
+    staged_downloads: StdMutex<HashMap<String, StagedDownload>>,
 }
 
 #[derive(Clone)]
@@ -221,6 +243,77 @@ async fn bind_control_listener(
     Err("Failed to bind local desktop control listener.".to_string())
 }
 
+#[cfg(windows)]
+fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, String> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(pem_bytes) = ca_pem {
+        let pem_str = std::str::from_utf8(pem_bytes)
+            .map_err(|err| format!("Custom CA PEM is not valid UTF-8: {err}"))?;
+        let begin_marker = "-----BEGIN CERTIFICATE-----";
+        let end_marker = "-----END CERTIFICATE-----";
+        let mut cursor = 0usize;
+        let mut parsed_count = 0usize;
+        while let Some(begin_rel) = pem_str[cursor..].find(begin_marker) {
+            let begin_idx = cursor + begin_rel;
+            let Some(end_rel) = pem_str[begin_idx..].find(end_marker) else {
+                return Err("Custom CA PEM contains truncated certificate block".to_string());
+            };
+            let end_idx = begin_idx + end_rel + end_marker.len();
+            let cert = native_tls::Certificate::from_pem(pem_str[begin_idx..end_idx].as_bytes())
+                .map_err(|err| format!("Failed to parse custom CA certificate for WebSocket TLS: {err}"))?;
+            builder.add_root_certificate(cert);
+            parsed_count += 1;
+            cursor = end_idx;
+        }
+        if parsed_count == 0 {
+            return Err("No PEM certificates found in custom CA bundle for WebSocket TLS".to_string());
+        }
+    }
+    let tls = builder
+        .build()
+        .map_err(|err| format!("Failed to construct WebSocket TLS connector: {err}"))?;
+    Ok(Some(WsConnector::NativeTls(tls)))
+}
+
+#[cfg(not(windows))]
+fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::CertificateDer;
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let native = rustls_native_certs::load_native_certs();
+        if !native.certs.is_empty() {
+            root_store.add_parsable_certificates(native.certs);
+        }
+    }
+    if let Some(pem_bytes) = ca_pem {
+        let mut parsed_count = 0usize;
+        for item in CertificateDer::pem_slice_iter(pem_bytes) {
+            let cert = item.map_err(|err| {
+                format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
+            })?;
+            root_store.add(cert).map_err(|err| {
+                format!("Failed to add custom CA certificate for WebSocket TLS: {err}")
+            })?;
+            parsed_count += 1;
+        }
+        if parsed_count == 0 {
+            return Err("No PEM certificates found in custom CA bundle for WebSocket TLS".to_string());
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| format!("Failed to configure WebSocket TLS protocol versions: {err}"))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    Ok(Some(WsConnector::Rustls(Arc::new(config))))
+}
+
 pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String> {
     let resolved = resolve_backend_config(
         &options.config_dir,
@@ -237,21 +330,30 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
     let (control_tcp, control_addr, control_origin) =
         bind_control_listener(fixed_port, &reserved_for_control).await?;
 
-    let ca_cert = load_custom_ca_cert_from_env()?;
+    let ca_bundle = load_custom_ca_bundle_from_env()?;
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .pool_max_idle_per_host(16)
         .no_gzip()
         .no_brotli()
         .no_deflate()
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(ref cert) = ca_cert {
+    let ca_certs = ca_bundle
+        .as_ref()
+        .map(|b| b.reqwest_certs.as_slice())
+        .unwrap_or(&[]);
+    for cert in ca_certs {
         client_builder = client_builder.add_root_certificate(cert.clone());
     }
     let proxy_client = client_builder
         .build()
         .map_err(|err| format!("Failed to construct HTTP proxy client: {err}"))?;
 
-    let probe_client = build_probe_client_with_ca(Duration::from_secs(4), ca_cert)?;
+    let probe_client = build_probe_client_with_ca_list(Duration::from_secs(4), ca_certs)?;
+    let ws_connector = build_ws_connector(ca_bundle.as_ref().map(|b| b.pem.as_slice()))?;
     let desktop_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     let core = Arc::new(SharedBridgeCore {
@@ -264,6 +366,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         asset_source: options.asset_source,
         proxy_client,
         probe_client,
+        ws_connector,
         desktop_token: desktop_token.clone(),
         app_version: options.app_version,
         addr_file: options.addr_file,
@@ -275,6 +378,25 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         }),
         shutdown_senders: StdMutex::new(HashMap::new()),
         listeners: TokioMutex::new(HashMap::new()),
+        staged_downloads: StdMutex::new(HashMap::new()),
+    });
+
+    let weak_core = Arc::downgrade(&core);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(strong_core) = weak_core.upgrade() else {
+                break;
+            };
+            let mut guard = strong_core
+                .staged_downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            purge_expired_staged_downloads(&mut guard);
+        }
     });
 
     let (addr, origin) = switch_backend_listener(
@@ -297,7 +419,10 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         .unwrap_or_else(|p| p.into_inner())
         .insert(CONTROL_LISTENER_KEY.to_string(), ctrl_shutdown_tx);
     tokio::spawn(async move {
-        let server = axum::serve(control_tcp, control_app).with_graceful_shutdown(async {
+        let control_listener = control_tcp.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
+        let server = axum::serve(control_listener, control_app).with_graceful_shutdown(async {
             let _ = ctrl_shutdown_rx.await;
         });
         if let Err(err) = server.await {
@@ -526,7 +651,10 @@ async fn switch_backend_listener(
             .insert(listener_key.clone(), shutdown_tx);
 
         let task = tokio::spawn(async move {
-            let server = axum::serve(tcp, app).with_graceful_shutdown(async {
+            let listener = tcp.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            });
+            let server = axum::serve(listener, app).with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {
@@ -606,7 +734,20 @@ fn write_addr_file_atomic(addr_file: &Path, origin: &str) -> std::io::Result<()>
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
-    if let Err(err) = std::fs::write(&tmp_path, format!("{origin}\n")) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(format!("{origin}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -665,9 +806,14 @@ pub fn is_remote_insecure_http(backend_url: &str) -> bool {
     }
 }
 
-pub fn inject_desktop_globals(html: &str, backend_insecure: bool) -> String {
+pub fn inject_client_globals(html: &str, backend_insecure: bool, is_android: bool) -> String {
+    let android_global = if is_android {
+        " globalThis.__POCKETRISU_ANDROID__ = true;"
+    } else {
+        ""
+    };
     let snippet = format!(
-        "<script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true; globalThis.__POCKETRISU_DESKTOP_BACKEND_INSECURE__ = {backend_insecure};</script>"
+        "<script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true; globalThis.__POCKETRISU_DESKTOP_BACKEND_INSECURE__ = {backend_insecure};{android_global}</script>"
     );
 
     let lower = html.to_ascii_lowercase();
@@ -683,6 +829,10 @@ pub fn inject_desktop_globals(html: &str, backend_insecure: bool) -> String {
     }
 
     format!("{snippet}{html}")
+}
+
+pub fn inject_desktop_globals(html: &str, backend_insecure: bool) -> String {
+    inject_client_globals(html, backend_insecure, cfg!(target_os = "android"))
 }
 
 fn extract_backend_base_path(target_base: &str) -> String {
@@ -721,7 +871,7 @@ pub fn rewrite_set_cookie_for_backend(
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("secure") {
+        if trimmed.eq_ignore_ascii_case("secure") || trimmed.eq_ignore_ascii_case("partitioned") {
             continue;
         }
         if let Some((attr_name, attr_val)) = trimmed.split_once('=') {
@@ -826,6 +976,15 @@ fn is_loopback_host(headers: &HeaderMap, expected_port: u16) -> bool {
             && (host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost")))
 }
 
+fn collapse_leading_slashes(path: &str) -> String {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
 fn rewrite_backend_redirect_location(
     loc: &str,
     target_base: &str,
@@ -837,7 +996,7 @@ fn rewrite_backend_redirect_location(
             return Some("/".to_string());
         }
         if rest.starts_with('/') {
-            return Some(rest.to_string());
+            return Some(collapse_leading_slashes(rest));
         }
         if rest.starts_with('?') || rest.starts_with('#') {
             return Some(format!("/{rest}"));
@@ -851,7 +1010,7 @@ fn rewrite_backend_redirect_location(
                 return Some("/".to_string());
             }
             if rest.starts_with('/') {
-                return Some(rest.to_string());
+                return Some(collapse_leading_slashes(rest));
             }
             if rest.starts_with('?') || rest.starts_with('#') {
                 return Some(format!("/{rest}"));
@@ -873,6 +1032,133 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn verify_same_origin_headers(
+    headers: &HeaderMap,
+    listen_port: u16,
+    context: &str,
+) -> Result<(), Response> {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            format!("Missing Origin header on {context} request"),
+        ));
+    };
+
+    let expected_origin = format!("http://127.0.0.1:{listen_port}");
+    let expected_localhost = format!("http://localhost:{listen_port}");
+    if !origin.eq_ignore_ascii_case(&expected_origin)
+        && !origin.eq_ignore_ascii_case(&expected_localhost)
+    {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            format!("Cross-origin {context} request rejected"),
+        ));
+    }
+
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if site != "same-origin" {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                format!("Cross-site {context} request rejected"),
+            ));
+        }
+    }
+
+    if let Some(mode) = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+    {
+        if mode.eq_ignore_ascii_case("navigate") {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                format!("Navigation {context} request rejected"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_allowed_loopback_origin(origin: &str, listen_port: u16) -> bool {
+    let expected_origin = format!("http://127.0.0.1:{listen_port}");
+    let expected_localhost = format!("http://localhost:{listen_port}");
+    origin.eq_ignore_ascii_case(&expected_origin)
+        || origin.eq_ignore_ascii_case(&expected_localhost)
+}
+
+fn verify_setup_page_isolation(headers: &HeaderMap) -> Result<(), Response> {
+    if !is_top_level_document_navigation(headers) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Top-level navigation required",
+        ));
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !site.eq_ignore_ascii_case("same-origin")
+            && !site.eq_ignore_ascii_case("same-site")
+            && !site.eq_ignore_ascii_case("none")
+        {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Cross-site setup navigation rejected",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_desktop_status_headers(headers: &HeaderMap, listen_port: u16) -> Result<(), Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_loopback_origin(origin, listen_port) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Cross-origin desktop status request rejected",
+            ));
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !site.eq_ignore_ascii_case("same-origin") {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Cross-site desktop status request rejected",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_app_browser_isolation(
+    headers: &HeaderMap,
+    listen_port: u16,
+    allow_same_site_navigation: bool,
+) -> Result<(), Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_loopback_origin(origin, listen_port) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Cross-origin request rejected",
+            ));
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let allowed = site.eq_ignore_ascii_case("same-origin")
+            || site.eq_ignore_ascii_case("none")
+            || (allow_same_site_navigation
+                && site.eq_ignore_ascii_case("same-site")
+                && is_top_level_document_navigation(headers));
+        if !allowed {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Cross-site or cross-port loopback request rejected",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_desktop_mutation(state: &ControlState, headers: &HeaderMap) -> Result<(), Response> {
     if !is_loopback_host(headers, state.listen_port) {
         return Err(json_error(StatusCode::FORBIDDEN, "Invalid Host header"));
@@ -892,37 +1178,7 @@ fn verify_desktop_mutation(state: &ControlState, headers: &HeaderMap) -> Result<
         ));
     }
 
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "Missing Origin header on desktop control request",
-        ));
-    };
-
-    let expected_origin = format!("http://127.0.0.1:{}", state.listen_port);
-    let expected_localhost = format!("http://localhost:{}", state.listen_port);
-    if !origin.eq_ignore_ascii_case(&expected_origin)
-        && !origin.eq_ignore_ascii_case(&expected_localhost)
-    {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "Cross-origin desktop control request rejected",
-        ));
-    }
-
-    if let Some(site) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-    {
-        if site != "same-origin" {
-            return Err(json_error(
-                StatusCode::FORBIDDEN,
-                "Cross-site desktop control request rejected",
-            ));
-        }
-    }
-
-    Ok(())
+    verify_same_origin_headers(headers, state.listen_port, "desktop control")
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -960,8 +1216,13 @@ async fn handle_setup_page(
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
     }
+    if let Err(resp) = verify_setup_page_isolation(&headers) {
+        return resp;
+    }
 
-    let html = render_setup_page(&state.core.desktop_token, &state.core.app_version);
+    let csp_nonce = Uuid::new_v4().simple().to_string();
+    let html = render_setup_page(&state.core.desktop_token, &state.core.app_version, &csp_nonce);
+    let csp_value = setup_page_csp(&csp_nonce);
     let mut res = Html(html).into_response();
     let res_headers = res.headers_mut();
     res_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -974,10 +1235,9 @@ async fn handle_setup_page(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    res_headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SETUP_PAGE_CSP),
-    );
+    if let Ok(hv) = HeaderValue::from_str(&csp_value) {
+        res_headers.insert(header::CONTENT_SECURITY_POLICY, hv);
+    }
     res
 }
 
@@ -987,6 +1247,9 @@ async fn handle_desktop_status(
 ) -> Response {
     if !is_loopback_host(&headers, state.listen_port) {
         return json_error(StatusCode::FORBIDDEN, "Invalid Host header");
+    }
+    if let Err(resp) = verify_desktop_status_headers(&headers, state.listen_port) {
+        return resp;
     }
 
     let active = state
@@ -1119,6 +1382,204 @@ async fn handle_desktop_reset(
     })
 }
 
+fn is_top_level_document_navigation(headers: &HeaderMap) -> bool {
+    if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
+        if !mode.eq_ignore_ascii_case("navigate") {
+            return false;
+        }
+    }
+    if let Some(dest) = headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
+        if !dest.eq_ignore_ascii_case("document") {
+            return false;
+        }
+    }
+    true
+}
+
+fn percent_encode_rfc5987(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let is_attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'&'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        if is_attr_char {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0').to_ascii_uppercase());
+            out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0').to_ascii_uppercase());
+        }
+    }
+    out
+}
+
+fn format_content_disposition_attachment(filename: &str) -> String {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\' && c != ';' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_fallback = if ascii_fallback.trim().is_empty() {
+        "download.bin".to_string()
+    } else {
+        ascii_fallback
+    };
+    let encoded = percent_encode_rfc5987(filename);
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+fn purge_expired_staged_downloads(map: &mut HashMap<String, StagedDownload>) {
+    map.retain(|_, item| item.created_at.elapsed() <= STAGED_DOWNLOAD_TTL);
+}
+
+async fn handle_stage_client_download(state: ListenerState, req: Request) -> Response {
+    if let Err(resp) = verify_same_origin_headers(req.headers(), state.listen_port, "client download") {
+        return resp;
+    }
+
+    let raw_filename = req
+        .headers()
+        .get("x-download-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| percent_decode_utf8(raw).unwrap_or_else(|| raw.to_string()))
+        .unwrap_or_else(|| "download.bin".to_string());
+    let filename = crate::sanitize_download_filename(&raw_filename);
+
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_STAGED_DOWNLOAD_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Download payload exceeds size limit",
+            );
+        }
+    };
+
+    let id = Uuid::new_v4().simple().to_string();
+    {
+        let incoming_len = bytes.len();
+        let mut guard = state
+            .core
+            .staged_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        purge_expired_staged_downloads(&mut guard);
+        let mut total_bytes: usize = guard.values().map(|v| v.bytes.len()).sum();
+        while (guard.len() >= MAX_STAGED_DOWNLOADS
+            || total_bytes.saturating_add(incoming_len) > MAX_TOTAL_STAGED_BYTES)
+            && !guard.is_empty()
+        {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = guard.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        guard.insert(
+            id.clone(),
+            StagedDownload {
+                filename: filename.clone(),
+                bytes,
+                created_at: std::time::Instant::now(),
+                nav_probed: false,
+            },
+        );
+    }
+
+    json_no_store(serde_json::json!({
+        "url": format!("/__client/download/{id}"),
+        "filename": filename,
+    }))
+}
+
+fn handle_fetch_staged_download(
+    state: ListenerState,
+    id: &str,
+    headers: &HeaderMap,
+    is_head: bool,
+) -> Response {
+    if id.is_empty() || id.contains('/') || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let consume_now = headers
+        .get("x-pocketrisu-consume")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let is_nav_probe = !is_head
+        && !consume_now
+        && headers
+            .get("sec-fetch-mode")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("navigate"))
+            .unwrap_or(false);
+
+    let entry = {
+        let mut guard = state
+            .core
+            .staged_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        purge_expired_staged_downloads(&mut guard);
+        if is_head {
+            guard.get(id).cloned()
+        } else if is_nav_probe {
+            match guard.get_mut(id) {
+                Some(item) if !item.nav_probed => {
+                    item.nav_probed = true;
+                    Some(item.clone())
+                }
+                Some(_) => guard.remove(id),
+                None => None,
+            }
+        } else {
+            guard.remove(id)
+        }
+    };
+
+    let Some(entry) = entry else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let disposition = format_content_disposition_attachment(&entry.filename);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_LENGTH, entry.bytes.len())
+        .body(if is_head {
+            Body::empty()
+        } else {
+            Body::from(entry.bytes)
+        })
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn handle_fallback(
     State(state): State<ListenerState>,
     req: Request,
@@ -1132,7 +1593,44 @@ async fn handle_fallback(
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    if path == "/__client/download" && *req.method() == Method::POST {
+        return handle_stage_client_download(state, req).await;
+    }
+    if let Some(id) = path.strip_prefix("/__client/download/") {
+        if matches!(*req.method(), Method::GET | Method::HEAD) {
+            if let Err(resp) = verify_app_browser_isolation(req.headers(), state.listen_port, false) {
+                return resp;
+            }
+            return handle_fetch_staged_download(
+                state,
+                id,
+                req.headers(),
+                *req.method() == Method::HEAD,
+            );
+        }
+    }
+    if matches_segment(&path, "/__client") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let is_ws = is_websocket_upgrade(req.headers());
+    let is_root_document = !is_ws
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && (path == "/" || path == "/index.html");
+    let open_setup = is_root_document
+        && req
+            .uri()
+            .query()
+            .map(|q| q.split('&').any(|pair| pair == "open_setup=1"))
+            .unwrap_or(false);
+
+    if let Err(resp) = verify_app_browser_isolation(
+        req.headers(),
+        state.listen_port,
+        is_root_document && !open_setup,
+    ) {
+        return resp;
+    }
 
     if is_ws {
         return handle_websocket_proxy(state, req).await;
@@ -1150,10 +1648,20 @@ async fn handle_fallback(
         .await;
     }
 
-    let is_root_document = matches!(*req.method(), Method::GET | Method::HEAD)
-        && (path == "/" || path == "/index.html");
-
     if is_root_document {
+        if open_setup {
+            if !is_top_level_document_navigation(req.headers()) {
+                return json_error(StatusCode::FORBIDDEN, "Top-level navigation required");
+            }
+            let setup_url = format!("{}/__desktop/setup", state.core.control_origin);
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, setup_url)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::FOUND.into_response());
+        }
+
         let force_app = req
             .uri()
             .query()
@@ -1267,6 +1775,7 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         Err(rejection) => return rejection.into_response(),
     };
 
+    let is_wss = upstream_ws_url.starts_with("wss://");
     let mut upstream_req = match upstream_ws_url.into_client_request() {
         Ok(r) => r,
         Err(err) => {
@@ -1305,9 +1814,14 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
         }
     }
 
+    let connector = if is_wss {
+        state.core.ws_connector.clone()
+    } else {
+        None
+    };
     let connect_res = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio_tungstenite::connect_async(upstream_req),
+        tokio_tungstenite::connect_async_tls_with_config(upstream_req, None, true, connector),
     )
     .await;
     let (upstream_stream, upstream_resp) = match connect_res {
@@ -1365,10 +1879,16 @@ where
     let client_to_upstream = async {
         while let Some(Ok(msg)) = client_rx.next().await {
             let mapped = match msg {
-                AxumWsMessage::Text(text) => TungsteniteMessage::Text(text.to_string().into()),
-                AxumWsMessage::Binary(bin) => TungsteniteMessage::Binary(bin.to_vec().into()),
-                AxumWsMessage::Ping(payload) => TungsteniteMessage::Ping(payload.to_vec().into()),
-                AxumWsMessage::Pong(payload) => TungsteniteMessage::Pong(payload.to_vec().into()),
+                AxumWsMessage::Text(text) => {
+                    let bytes: Bytes = text.into();
+                    let Ok(utf8) = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(bytes) else {
+                        break;
+                    };
+                    TungsteniteMessage::Text(utf8)
+                }
+                AxumWsMessage::Binary(bin) => TungsteniteMessage::Binary(bin),
+                AxumWsMessage::Ping(payload) => TungsteniteMessage::Ping(payload),
+                AxumWsMessage::Pong(payload) => TungsteniteMessage::Pong(payload),
                 AxumWsMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         is_wire_close_code(cf.code).then(|| TungsteniteCloseFrame {
@@ -1390,11 +1910,15 @@ where
         while let Some(Ok(msg)) = upstream_rx.next().await {
             let mapped = match msg {
                 TungsteniteMessage::Text(text) => {
-                    AxumWsMessage::Text(text.as_str().to_owned().into())
+                    let bytes: Bytes = text.into();
+                    let Ok(utf8) = axum::extract::ws::Utf8Bytes::try_from(bytes) else {
+                        break;
+                    };
+                    AxumWsMessage::Text(utf8)
                 }
-                TungsteniteMessage::Binary(bin) => AxumWsMessage::Binary(bin.to_vec().into()),
-                TungsteniteMessage::Ping(payload) => AxumWsMessage::Ping(payload.to_vec().into()),
-                TungsteniteMessage::Pong(payload) => AxumWsMessage::Pong(payload.to_vec().into()),
+                TungsteniteMessage::Binary(bin) => AxumWsMessage::Binary(bin),
+                TungsteniteMessage::Ping(payload) => AxumWsMessage::Ping(payload),
+                TungsteniteMessage::Pong(payload) => AxumWsMessage::Pong(payload),
                 TungsteniteMessage::Close(frame) => {
                     let mapped_frame = frame.and_then(|cf| {
                         let code: u16 = cf.code.into();
@@ -1611,7 +2135,10 @@ async fn proxy_http_request(
     if let Some(headers_mut) = builder.headers_mut() {
         for (name, value) in upstream_resp.headers() {
             let lower_name = name.as_str().to_ascii_lowercase();
-            if is_hop_by_hop_header(name) || resp_conn_tokens.contains(&lower_name) {
+            if is_hop_by_hop_header(name)
+                || resp_conn_tokens.contains(&lower_name)
+                || (is_backend && lower_name == "clear-site-data")
+            {
                 continue;
             }
             if name == header::SET_COOKIE {
@@ -1639,6 +2166,13 @@ async fn proxy_http_request(
                             headers_mut.append(header::LOCATION, hv);
                             continue;
                         }
+                    }
+                    if raw_loc.trim_start().starts_with("//") {
+                        let safe_loc = collapse_leading_slashes(raw_loc.trim_start());
+                        if let Ok(hv) = HeaderValue::from_str(&safe_loc) {
+                            headers_mut.append(header::LOCATION, hv);
+                        }
+                        continue;
                     }
                 }
             }
@@ -1695,6 +2229,11 @@ async fn serve_frontend(
             let Some(asset) = app_handle.asset_resolver().get(asset_path.clone()) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
+            let if_none_match = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
 
             build_static_asset_response(
                 asset.bytes,
@@ -1703,6 +2242,7 @@ async fn serve_frontend(
                 inject_globals,
                 backend_insecure,
                 *req.method() == Method::HEAD,
+                if_none_match.as_deref(),
             )
         }
         AssetSource::Directory(root_dir) => {
@@ -1722,6 +2262,11 @@ async fn serve_frontend(
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string();
+            let if_none_match = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
 
             build_static_asset_response(
                 bytes,
@@ -1730,6 +2275,7 @@ async fn serve_frontend(
                 inject_globals,
                 backend_insecure,
                 *req.method() == Method::HEAD,
+                if_none_match.as_deref(),
             )
         }
     }
@@ -1843,6 +2389,28 @@ fn resolve_safe_file(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn compute_static_asset_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{:x}-{hash:016x}\"", bytes.len())
+}
+
+fn normalize_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+}
+
+fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
+    let target = normalize_etag(etag);
+    header_val.split(',').any(|candidate| {
+        let c = candidate.trim();
+        c == "*" || normalize_etag(c) == target
+    })
+}
+
 fn build_static_asset_response(
     bytes: Vec<u8>,
     mime: &str,
@@ -1850,6 +2418,7 @@ fn build_static_asset_response(
     inject_globals: bool,
     backend_insecure: bool,
     is_head: bool,
+    if_none_match: Option<&str>,
 ) -> Response {
     let (final_bytes, content_type, cache_control) = if inject_globals {
         let html = String::from_utf8_lossy(&bytes);
@@ -1861,10 +2430,35 @@ fn build_static_asset_response(
         (bytes, mime, "no-cache")
     };
 
+    if inject_globals {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::CONTENT_LENGTH, final_bytes.len())
+            .body(if is_head {
+                Body::empty()
+            } else {
+                Body::from(final_bytes)
+            })
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let etag = compute_static_asset_etag(&final_bytes);
+    if if_none_match.is_some_and(|hdr| if_none_match_matches(hdr, &etag)) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
+        .header(header::ETAG, etag)
         .header(header::CONTENT_LENGTH, final_bytes.len())
         .body(if is_head {
             Body::empty()
@@ -1897,10 +2491,24 @@ mod tests {
     #[test]
     fn injects_globals_inside_head() {
         let input = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"></head><body></body></html>";
-        let out = inject_desktop_globals(input, false);
+        let out = inject_client_globals(input, false, false);
         assert!(out.starts_with("<!DOCTYPE html><html><head><script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true; globalThis.__POCKETRISU_DESKTOP_BACKEND_INSECURE__ = false;</script><meta"));
-        let insecure_out = inject_desktop_globals(input, true);
+        let insecure_out = inject_client_globals(input, true, false);
         assert!(insecure_out.contains("globalThis.__POCKETRISU_DESKTOP_BACKEND_INSECURE__ = true;"));
+        let android_out = inject_client_globals(input, false, true);
+        assert!(android_out.contains("globalThis.__POCKETRISU_ANDROID__ = true;"));
+    }
+
+    #[test]
+    fn formats_rfc5987_content_disposition() {
+        assert_eq!(
+            format_content_disposition_attachment("backup.bin"),
+            "attachment; filename=\"backup.bin\"; filename*=UTF-8''backup.bin"
+        );
+        assert_eq!(
+            format_content_disposition_attachment("캐릭터.charx"),
+            "attachment; filename=\"___.charx\"; filename*=UTF-8''%EC%BA%90%EB%A6%AD%ED%84%B0.charx"
+        );
     }
 
     #[test]
@@ -2056,6 +2664,38 @@ mod tests {
                 "/subpath",
             ),
             None
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "https://risu.example.com//evil.example/phish",
+                "https://risu.example.com",
+                "",
+            )
+            .as_deref(),
+            Some("/evil.example/phish")
+        );
+        assert_eq!(
+            rewrite_backend_redirect_location(
+                "/subpath///evil.example/phish",
+                "https://risu.example.com/subpath",
+                "/subpath",
+            )
+            .as_deref(),
+            Some("/evil.example/phish")
+        );
+    }
+
+    #[test]
+    fn strips_partitioned_attribute_from_rewritten_loopback_cookies() {
+        let prefix = backend_cookie_prefix("https://risu.example.com");
+        assert_eq!(
+            rewrite_set_cookie_for_backend(
+                "sid=abc; Secure; HttpOnly; Partitioned; SameSite=None; Path=/",
+                &prefix,
+                "",
+            )
+            .as_deref(),
+            Some(format!("{prefix}sid=abc; HttpOnly; SameSite=Lax; Path=/").as_str())
         );
     }
 }
