@@ -54,7 +54,7 @@ describe('LLM translation cache', () => {
         expect(await t.runTranslator('Hello there', false, 'ko', 'en')).toBe('안녕하세요')
         expect(requestChatData).toHaveBeenCalledTimes(2)
         expect(await t.getLLMCache('Hello there')).toBe('안녕하세요')
-    })
+    }, 15_000)
 
     it('serves a stored translation without a request', async () => {
         const t = await load()

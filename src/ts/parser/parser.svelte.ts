@@ -21,6 +21,7 @@ import { language } from 'src/lang';
 import katex from 'katex'
 import { getModelInfo } from '../model/modellist';
 import { registerCBS, type matcherArg, type RegisterCallback } from '../cbs';
+import { getActiveSendContext, resolveSendTarget } from '../process/sendContext';
 import cssSelectorParser from 'postcss-selector-parser'
 import { Sha256 } from '@aws-crypto/sha256-js'
 
@@ -453,12 +454,8 @@ type AssetPaths = {[key:string]:{
     ext?:string
 }}
 
-let assetsCache: AssetPaths | null = null
-let emoAssetsCache: AssetPaths | null = null
-// Cache owner guard: parsing a character other than the one the cache was built
-// for (group members, previews, parses racing a selection switch) must rebuild
-// instead of reusing the previous character's assets.
-let assetsCacheCharacterId = ''
+const ASSETS_CACHE_MAX = 16
+const assetsCacheMap = new Map<string, { assetPaths: AssetPaths, emoPaths: AssetPaths }>()
 
 export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], moduleAssets: string[][], characterId = '') {
     const assetPaths: AssetPaths = {}
@@ -468,9 +465,13 @@ export function resetAssetsCache(charAssets: string[][], emoAssets: string[][], 
     getAssetSrc(moduleAssets, assetPaths)
     getEmoSrc(emoAssets, charEmoPaths)
 
-    assetsCache = assetPaths
-    emoAssetsCache = charEmoPaths
-    assetsCacheCharacterId = characterId
+    if (assetsCacheMap.size >= ASSETS_CACHE_MAX && !assetsCacheMap.has(characterId)) {
+        const oldest = assetsCacheMap.keys().next().value
+        if (oldest !== undefined) assetsCacheMap.delete(oldest)
+    }
+    const entry = { assetPaths, emoPaths: charEmoPaths }
+    assetsCacheMap.set(characterId, entry)
+    return entry
 }
 
 $effect.root(() => {
@@ -503,17 +504,23 @@ const videoExtensions = ['mp4', 'webm', 'avi', 'm4p', 'm4v']
 
 async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|character, mode:'normal'|'back', arg:{ch:number}){
     const assetWidthString = (DBState.db.assetWidth && DBState.db.assetWidth !== -1 || DBState.db.assetWidth === 0) ? `max-width:${DBState.db.assetWidth}rem;` : ''
+    const activeCtxTarget = resolveSendTarget(getActiveSendContext())
+    const activeTargetChar = activeCtxTarget?.char ?? (char.type === 'character' ? char : getCurrentCharacter())
+    const activeTargetChat = activeCtxTarget?.chat
+    const charKey = char.chaId ?? ''
 
     // Both the full-character path and the chat-render path (simple objects from
     // createSimpleCharacter) carry chaId + asset lists, so both enforce cache
-    // ownership; group members and selection races rebuild instead of reusing
-    // the previous character's assets.
-    if ((char.type === 'character' || char.type === 'simple') && (!assetsCache || !emoAssetsCache || assetsCacheCharacterId !== char.chaId)) {
-        resetAssetsCache(char.additionalAssets ?? [], char.emotionImages ?? [], getModuleAssets(), char.chaId)
+    // ownership; per-character map keeps concurrent characters from thrashing.
+    let cachedEntry = (char.type === 'character' || char.type === 'simple')
+        ? assetsCacheMap.get(charKey)
+        : undefined
+    if ((char.type === 'character' || char.type === 'simple') && !cachedEntry) {
+        cachedEntry = resetAssetsCache(char.additionalAssets ?? [], char.emotionImages ?? [], getModuleAssets(), charKey)
     }
 
-    const assetPaths = assetsCache ?? {}
-    const emoPaths = emoAssetsCache ?? {}
+    const assetPaths = cachedEntry?.assetPaths ?? {}
+    const emoPaths = cachedEntry?.emoPaths ?? {}
 
     const moduleManifests = getModules()
         .map((module) => module?.assetManifest)
@@ -634,14 +641,15 @@ async function parseAdditionalAssets(data:string, char:simpleCharacterArgument|c
     })
 
     if(needsSourceAccess){
-        const chara = getCurrentCharacter()
-        if(chara.image){}
+        const chara = activeTargetChar
+        const userIcon = getUserIcon(activeTargetChat)
+        if(chara?.image){}
         data = data.replace(/\uE9b4CHAR\uE9b4/g,
-            chara.image ? (await getFileSrc(chara.image)) : ''
+            chara?.image ? (await getFileSrc(chara.image)) : ''
         )
 
         data = data.replace(/\uE9b4USER\uE9b4/g,
-            getUserIcon() ? (await getFileSrc(getUserIcon())) : ''
+            userIcon ? (await getFileSrc(userIcon)) : ''
         )
     }
     
@@ -1388,8 +1396,10 @@ function initMatcher(){
         getModuleLorebooks: getModuleLorebooks,
         pickHashRand: pickHashRand,
         getSelectedCharID: () => {
-            return get(selectedCharID)
+            const target = resolveSendTarget(getActiveSendContext())
+            return target ? target.charIndex : get(selectedCharID)
         },
+        getActiveSendContext: getActiveSendContext,
         getModelInfo: getModelInfo,
         callInternalFunction: function (args: string[]): string {
             return ''

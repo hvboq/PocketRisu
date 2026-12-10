@@ -151,13 +151,18 @@ pub fn load_saved_config(config_dir: &Path) -> Option<BackendConfig> {
 }
 
 fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), String> {
-    fs::create_dir_all(config_dir).map_err(|err| {
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(config_dir).map_err(|err| {
         format!(
             "Failed to create config directory '{}': {err}",
             config_dir.display()
         )
     })?;
-
     let serialized = serde_json::to_string_pretty(cfg)
         .map_err(|err| format!("Failed to serialize backend config: {err}"))?;
     let content = format!("{serialized}\n");
@@ -170,7 +175,14 @@ fn write_config_file(config_dir: &Path, cfg: &BackendConfig) -> Result<(), Strin
     ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -536,5 +548,27 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(files, vec!["backend.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_config_preserves_existing_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        save_config(dir.path(), "http://127.0.0.1:6001").unwrap();
+
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(config_file_path(dir.path())).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let new_dir = dir.path().join("new");
+        save_config(&new_dir, "http://127.0.0.1:6001").unwrap();
+        assert_eq!(fs::metadata(new_dir).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }
