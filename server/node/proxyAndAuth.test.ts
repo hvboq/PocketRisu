@@ -9,7 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const utils = require('./utils.cjs') as {
-    normalizeForwardHeaders: (input: unknown) => Record<string, string>
+    normalizeForwardHeaders: (input: unknown, options?: { crossOrigin: boolean }) => Record<string, string>
     encodeRisuSaveLegacy: (data: unknown) => Uint8Array
     validateOutboundTargetUrl: (url: string, opts?: Record<string, unknown>) => Promise<{ url: URL; addresses: Array<{ address: string; family: number }> }>
     requestSafeUpstreamStream: (url: string, opts?: Record<string, unknown>) => Promise<{ status: number; headers: http.IncomingHttpHeaders; body: http.IncomingMessage }>
@@ -152,6 +152,14 @@ afterAll(async () => {
 })
 
 describe('normalizeForwardHeaders', () => {
+    it('forwards only representation and negotiation headers when the origin changes', () => {
+        const headers = { Accept: 'text/plain', 'Content-Type': 'text/plain', 'X-Provider-Token': 'fixture', 'X-Risu-Tk': 'fixture' }
+        expect(utils.normalizeForwardHeaders(headers, { crossOrigin: true })).toEqual({
+            Accept: 'text/plain',
+            'Content-Type': 'text/plain',
+        })
+    })
+
     it('strips control and hop-by-hop headers case-insensitively while preserving custom headers', () => {
         const cleaned = utils.normalizeForwardHeaders({
             'Risu-Auth': 'secret-jwt',

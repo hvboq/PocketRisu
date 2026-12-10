@@ -339,9 +339,9 @@
         SaveSettingsOnlyBackup()
     }
 
-    async function restoreFromLocalFile() {
-        if (!(await alertConfirm(language.backupLoadConfirm))) return
-        if (!(await alertConfirm(language.backupLoadConfirm2))) return
+    function restoreFromLocalFile() {
+        // Confirmations run inside LoadLocalBackup after the native picker resolves
+        // so WKWebView does not drop transient user activation before .click().
         LoadLocalBackup()
     }
 

@@ -22,6 +22,7 @@
     import { promptActivateCharacter } from "../../ts/characterArchive";
     import { ArchiveIcon } from "@lucide/svelte";
     import { DBState, openCharacterManager, folderSettingsTarget } from 'src/ts/stores.svelte';
+    import { generatingCharacterIds } from "src/ts/process/generationState";
     import { tooltipRight } from "src/ts/gui/tooltip";
     import { folderIconComponent } from "../CharacterManager/folderIcons";
     import BarIcon from "./BarIcon.svelte";
@@ -849,6 +850,7 @@
               rounded={IconRounded} 
               name={char.name}
               chaId={DBState.db.characters[char.index]?.chaId}
+              generating={$generatingCharacterIds.has(DBState.db.characters[char.index]?.chaId ?? '')}
             />
           {:else if char.type === 'archived'}
             <div class="relative">
@@ -867,6 +869,7 @@
             {#key char.color}
             {#key char.name}
               <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.display === 'image' && char.img ? getCharImage(char.img, "plain") : ""}
+              generating={!openFolders.includes(char.id) && char.folder.some((m) => m.type === 'normal' && $generatingCharacterIds.has(DBState.db.characters[m.index]?.chaId ?? ''))}
               oncontextmenu={(e) => {
                 e.preventDefault()
                 // Folder settings dialog (name / color / image), shared with the character manager.
@@ -995,6 +998,7 @@
                     rounded={IconRounded} 
                     name={char2.name}
                     chaId={DBState.db.characters[char2.index]?.chaId}
+                    generating={$generatingCharacterIds.has(DBState.db.characters[char2.index]?.chaId ?? '')}
                   />
                 {/if}
               </div>

@@ -31,6 +31,7 @@ vi.mock('../globalApi.svelte', () => ({
 const {
     loadChatDraft,
     flushChatDraft,
+    scheduleSaveChatDraft,
     removeChatDraft,
     sweepOrphanDrafts,
     chatDraftKey,
@@ -61,6 +62,18 @@ describe('chatDraft write ordering', () => {
         flushChatDraft('ser2', 'c1', { m: 'second', t: '' }) // user types again
         const loaded = await loadChatDraft('ser2', 'c1')
         expect(loaded).toEqual({ m: 'second', t: '' })
+    })
+
+    test('removing the sent chat does not cancel the selected chat’s pending draft', async () => {
+        vi.useFakeTimers()
+        try {
+            scheduleSaveChatDraft('new-chat', 'c1', { m: 'still typing', t: '' })
+            removeChatDraft('sent-chat', 'c1')
+            await vi.advanceTimersByTimeAsync(800)
+            expect(await loadChatDraft('new-chat', 'c1')).toEqual({ m: 'still typing', t: '' })
+        } finally {
+            vi.useRealTimers()
+        }
     })
 
     test('send removes a draft whose save response was lost (server has it, index does not)', async () => {

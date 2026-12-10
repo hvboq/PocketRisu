@@ -132,7 +132,6 @@ describe('long writes and the session lock', () => {
       controller.close()
     })
 
-    let importRes: Response | undefined
     try {
       await sleep(300)
       const claim = await client.fetch('/api/session/claim', { method: 'POST', headers: { 'x-session-id': 'phone-next-3' } })
@@ -145,9 +144,10 @@ describe('long writes and the session lock', () => {
       expect((await write('bystander-3')).status).toBe(423)
     } finally {
       done = true
-      importRes = await importing.catch(() => undefined)
+      const res = await importing
+      expect(res.status).toBe(200)
+      await res.text()
     }
-    expect(importRes?.status).toBe(200)
-    await importRes!.text()
+    expect(await lockState('home-3')).toBe('stale')
   })
 })

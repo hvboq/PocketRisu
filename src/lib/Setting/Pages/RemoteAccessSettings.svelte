@@ -4,11 +4,11 @@
     import { forageStorage } from "src/ts/globalApi.svelte";
     import { alertConfirm } from "src/ts/alert";
     import { isSecureContext } from "src/ts/secureContext";
-    import { isTauriDesktop } from "src/ts/platform";
+    import { isTauriDesktop, openTauriBackendSetup } from "src/ts/platform";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
     import ShInput from "src/lib/UI/GUI/ShInput.svelte";
     import ShAlert from "src/lib/UI/GUI/ShAlert.svelte";
-    import { LoaderCircleIcon, CopyIcon, CheckIcon, DownloadIcon, TriangleAlertIcon, InfoIcon } from "@lucide/svelte";
+    import { LoaderCircleIcon, CopyIcon, CheckIcon, DownloadIcon, TriangleAlertIcon, InfoIcon, ServerIcon } from "@lucide/svelte";
     import QRCode from "qrcode";
 
     let status = $state<'loading' | 'disabled' | 'off' | 'downloading' | 'starting' | 'running' | 'error'>('loading');
@@ -16,6 +16,8 @@
     let tunnelError = $state<string | null>(null);
     let qrDataUrl = $state<string | null>(null);
     let copied = $state(false);
+    let lanUrls = $state<string[]>([]);
+    let copiedLanUrl = $state<string | null>(null);
     let platform = $state<string | null>(null);
     let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -31,6 +33,9 @@
             const data = await res.json();
 
             platform = data.platform ?? null;
+            lanUrls = Array.isArray(data.lanUrls)
+                ? data.lanUrls.filter((u: unknown): u is string => typeof u === 'string' && u.length > 0)
+                : [];
             if (data.disabled) {
                 status = 'disabled';
             } else {
@@ -102,6 +107,16 @@
         } catch {}
     }
 
+    async function copyLanUrl(url: string) {
+        try {
+            await navigator.clipboard.writeText(url);
+            copiedLanUrl = url;
+            setTimeout(() => {
+                if (copiedLanUrl === url) copiedLanUrl = null;
+            }, 2000);
+        } catch {}
+    }
+
     $effect(() => {
         fetchStatus();
         return () => {
@@ -115,10 +130,55 @@
     <p class="text-sm text-textcolor2">{language.remoteAccessDesc}</p>
 
     {#if isTauriDesktop}
+        <div class="flex flex-col gap-3 bg-darkbg rounded-lg p-4 border border-darkborderc">
+            <div class="flex items-start justify-between gap-3 flex-wrap">
+                <div class="flex flex-col gap-1 min-w-0 flex-1">
+                    <div class="flex items-center gap-2 text-sm font-medium text-textcolor">
+                        <ServerIcon size={16} />
+                        <span>{language.clientBackendSettingsTitle}</span>
+                    </div>
+                    <p class="text-xs text-textcolor2">{language.clientBackendSettingsDesc}</p>
+                </div>
+                <ShButton variant="outline" size="sm" onclick={openTauriBackendSetup}>
+                    {language.clientBackendSettingsOpen}
+                </ShButton>
+            </div>
+        </div>
         <ShAlert variant="info">
             {#snippet icon()}<InfoIcon />{/snippet}
             {language.remoteAccessDesktopNotice}
         </ShAlert>
+    {/if}
+
+    {#if lanUrls.length > 0}
+        <div class="flex flex-col gap-2 bg-darkbg rounded-lg p-4 border border-darkborderc">
+            <div class="flex items-center gap-2 text-sm font-medium text-textcolor">
+                <ServerIcon size={16} />
+                <span>{language.remoteAccessLanTitle}</span>
+            </div>
+            <p class="text-xs text-textcolor2">{language.remoteAccessLanDesc}</p>
+            <div class="flex flex-col gap-2 mt-1">
+                {#each lanUrls as lanUrl}
+                    <div class="flex items-center gap-2 w-full max-w-md">
+                        <ShInput
+                            type="text"
+                            readonly
+                            value={lanUrl}
+                            className="flex-1 select-all"
+                        />
+                        {#if isSecureContext}
+                        <ShButton size="icon" onclick={() => copyLanUrl(lanUrl)} aria-label={language.remoteAccessCopyUrl}>
+                            {#if copiedLanUrl === lanUrl}
+                                <CheckIcon size={16} />
+                            {:else}
+                                <CopyIcon size={16} />
+                            {/if}
+                        </ShButton>
+                        {/if}
+                    </div>
+                {/each}
+            </div>
+        </div>
     {/if}
 
     {#if platform === 'android'}

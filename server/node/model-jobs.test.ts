@@ -5,6 +5,7 @@ import express from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import WebSocket from 'ws'
 import pkg from './model-jobs.cjs'
 
 const { createModelJobs, requestUpstreamStream } = pkg as {
@@ -59,6 +60,7 @@ describe('model-jobs', () => {
     let store: any
     let appServer: http.Server
     let base: string
+    const allowedOrigins = new Set<string>()
 
     // Mock upstream SSE server: emits `chunks` with `delayMs` between them.
     // Controlled per-test through the shared `upstream` config object.
@@ -108,15 +110,22 @@ describe('model-jobs', () => {
         upstreamUrl = `http://127.0.0.1:${await listen(upstreamServer)}`
 
         // Mirror server.cjs's trusted server-side Local Network Mode allowlist callback.
+        allowedOrigins.add(new URL(upstreamUrl).origin)
         store = createModelJobs({
             saveDir,
-            getAllowedPrivateOrigins: () => new Set([new URL(upstreamUrl).origin]),
+            getAllowedPrivateOrigins: () => allowedOrigins,
         })
 
         const app = express()
         app.use(express.json({ limit: '10mb' }))
-        store.registerRoutes(app, { auth: stubAuth })
+        store.registerRoutes(app, { auth: stubAuth, wsEnabled: true })
         appServer = http.createServer(app)
+        appServer.on('upgrade', async (req, socket, head) => {
+            const handled = await store.handleWebSocketUpgrade(req, socket, head, {
+                isAuthorized: async (r: { headers: Record<string, string> }) => r.headers['risu-auth'] === AUTH_TOKEN,
+            })
+            if (!handled) socket.destroy()
+        })
         base = `http://127.0.0.1:${await listen(appServer)}`
     })
 
@@ -504,6 +513,26 @@ describe('model-jobs', () => {
         expect(mine).toHaveLength(1)
         expect(mine[0].generationId).toBe('gen-b')
 
+        const stale = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: 'gen-a' }),
+        })
+        expect((await stale.json()).cleared).toBe(false)
+        const current = await fetch(`${base}/api/pending-sends`, { headers: { 'risu-auth': AUTH_TOKEN } })
+        expect((await current.json()).pendingSends.find((p: any) => p.chatId === 'chat-ps-1')?.generationId).toBe('gen-b')
+        const owned = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: 'gen-b' }),
+        })
+        expect((await owned.json()).cleared).toBe(true)
+
+        await fetch(`${base}/api/pending-sends`, {
+            method: 'POST', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' },
+            body: JSON.stringify({ chatId: 'chat-ps-1' }),
+        })
+        const legacy = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: null }),
+        })
+        expect((await legacy.json()).cleared).toBe(true)
+
         const del = await fetch(`${base}/api/pending-sends/chat-ps-1`, {
             method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN },
         })
@@ -536,6 +565,31 @@ describe('model-jobs', () => {
         })
         expect((await first.json()).claimed).toBe(true)
         expect((await second.json()).claimed).toBe(false)
+    })
+
+    it('conditionally claims only the discovered generation, including legacy null', async () => {
+        const headers = { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }
+        const register = (generationId: string | null) => fetch(`${base}/api/pending-sends`, {
+            method: 'POST', headers, body: JSON.stringify({ chatId: 'chat-claim-versioned', generationId }),
+        })
+        const claim = (generationId: string | null) => fetch(`${base}/api/pending-sends/chat-claim-versioned/generations/claim`, {
+            method: 'POST', headers, body: JSON.stringify({ generationId }),
+        })
+        await register('old')
+        await register('new')
+        expect((await (await claim('old')).json()).claimed).toBe(false)
+        expect((await (await claim(null)).json()).claimed).toBe(false)
+        const [first, second] = await Promise.all([claim('new'), claim('new')])
+        const outcomes = await Promise.all([first.json(), second.json()])
+        expect(outcomes.filter((value) => value.claimed)).toHaveLength(1)
+        await register(null)
+        expect((await (await claim('new')).json()).claimed).toBe(false)
+        expect((await (await claim(null)).json()).claimed).toBe(true)
+        const invalid = await fetch(`${base}/api/pending-sends/chat-claim-versioned/generations/claim`, {
+            method: 'POST', headers, body: '{}',
+        })
+        expect(invalid.status).toBe(400)
+        expect(invalid.headers.get('ratelimit-limit')).toBe('30')
     })
 
     it('expired pending sends are swept by the cleanup pass', () => {
@@ -578,6 +632,156 @@ describe('model-jobs', () => {
         })
         const unclaimedJobs = (await unclaimedRes.json()).jobs as { id: string }[]
         expect(unclaimedJobs.some((j) => j.id === aux.json.jobId)).toBe(false)
+    })
+
+    it('enforces one running main job per characterId while allowing concurrent characters and aux jobs', async () => {
+        upstream.chunks = ['data: x\n\n']
+        upstream.delayMs = 20
+        upstream.hang = true
+
+        const charA1 = await createJob({ chatId: 'char-a-chat-1', characterId: 'char-a', generationId: 'gen-a1' })
+        expect(charA1.status).toBe(200)
+        expect(charA1.json.wsStream).toBe(true)
+
+        // Second chat of the same character is blocked with reason='character'.
+        const charA2 = await createJob({ chatId: 'char-a-chat-2', characterId: 'char-a', generationId: 'gen-a2' })
+        expect(charA2.status).toBe(409)
+        expect(charA2.json.reason).toBe('character')
+        expect(charA2.json.chatId).toBe('char-a-chat-1')
+        expect(charA2.json.jobId).toBe(charA1.json.jobId)
+
+        // Different character succeeds concurrently.
+        const charB1 = await createJob({ chatId: 'char-b-chat-1', characterId: 'char-b', generationId: 'gen-b1' })
+        expect(charB1.status).toBe(200)
+
+        // Aux request on char-a also succeeds while char-a main job is running.
+        const charAAux = await createJob({ chatId: 'char-a-chat-1', characterId: 'char-a', kind: 'aux', generationId: 'gen-aux' })
+        expect(charAAux.status).toBe(200)
+
+        for (const id of [charA1.json.jobId, charB1.json.jobId, charAAux.json.jobId]) {
+            await fetch(`${base}/api/model-jobs/${id}`, {
+                method: 'DELETE',
+                headers: { 'risu-auth': AUTH_TOKEN },
+            })
+            await waitForStatus(base, id, ['aborted'])
+        }
+        upstream.hang = false
+
+        // After char-a terminates, its second chat can now start.
+        const charA2After = await createJob({ chatId: 'char-a-chat-2', characterId: 'char-a', generationId: 'gen-a2-retry' })
+        expect(charA2After.status).toBe(200)
+        await waitForStatus(base, charA2After.json.jobId, ['done'])
+    })
+
+    it('handles write-stream backpressure drain without crashing', async () => {
+        // Each 64 KiB chunk exceeds fs.createWriteStream default highWaterMark (16 KiB),
+        // exercising `await once(ws, 'drain', { signal })` in runJob().
+        const bigChunk = 'B'.repeat(64 * 1024)
+        upstream.chunks = Array.from({ length: 8 }, () => bigChunk)
+        upstream.delayMs = 0
+        upstream.hang = false
+
+        const { status, json } = await createJob({ characterId: 'char-drain' })
+        expect(status).toBe(200)
+        const meta = await waitForStatus(base, json.jobId, ['done'])
+        expect(meta.status).toBe('done')
+        expect(meta.bytes).toBe(bigChunk.length * 8)
+    })
+
+    it('streams binary journal over WebSocket with ?offset resume and multi-character concurrency', async () => {
+        const wsBase = base.replace(/^http:/, 'ws:')
+
+        function collectWsStream(url: string): Promise<{ headers: any; data: Buffer; end: any }> {
+            return new Promise((resolve, reject) => {
+                const ws = new WebSocket(url)
+                let headers: any = null
+                let end: any = null
+                const parts: Buffer[] = []
+                ws.on('message', (raw, isBinary) => {
+                    if (isBinary) {
+                        parts.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer))
+                        return
+                    }
+                    const msg = JSON.parse(raw.toString())
+                    if (msg.type === 'headers') headers = msg
+                    else if (msg.type === 'end') end = msg
+                })
+                ws.on('close', () => resolve({ headers, data: Buffer.concat(parts), end }))
+                ws.on('error', reject)
+            })
+        }
+
+        // Auth rejection (401) and missing job (404)
+        await expect(collectWsStream(`${wsBase}/api/model-jobs/missing/ws?risu-auth=bad`)).rejects.toThrow(/401/)
+        await expect(collectWsStream(`${wsBase}/api/model-jobs/missing/ws?risu-auth=${AUTH_TOKEN}`)).rejects.toThrow(/404/)
+
+        // Dedicated mock server so 4 concurrent characters stream distinct payloads
+        // and one character can be aborted mid-stream without disturbing siblings.
+        const multiUpstream = http.createServer(async (req, res) => {
+            const chunks: Buffer[] = []
+            for await (const c of req) chunks.push(c as Buffer)
+            const body = JSON.parse(Buffer.concat(chunks).toString())
+            const tag = body.tag as string
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            if (tag === 'abort-me') {
+                res.write(`data: ${tag}-part1\n\n`)
+                // Hold open until aborted
+                return
+            }
+            res.write(`data: ${tag}-1\n\n`)
+            await sleep(30)
+            res.write(`data: ${tag}-2\n\n`)
+            res.end()
+        })
+        const multiPort = await listen(multiUpstream)
+        const multiUrl = `http://127.0.0.1:${multiPort}`
+        allowedOrigins.add(multiUrl)
+
+        try {
+            const tags = ['char-1', 'char-2', 'char-3', 'abort-me']
+            const created = await Promise.all(tags.map((tag) =>
+                createJob({
+                    targetUrl: multiUrl,
+                    chatId: `ws-${tag}`,
+                    characterId: `ws-${tag}`,
+                    body: JSON.stringify({ tag }),
+                })
+            ))
+            for (const c of created) expect(c.status).toBe(200)
+
+            const wsPromises = created.map((c) =>
+                collectWsStream(`${wsBase}/api/model-jobs/${c.json.jobId}/ws?risu-auth=${AUTH_TOKEN}`)
+            )
+
+            // Abort only 'abort-me' mid-stream
+            await sleep(40)
+            const abortId = created[3].json.jobId
+            await fetch(`${base}/api/model-jobs/${abortId}`, {
+                method: 'DELETE',
+                headers: { 'risu-auth': AUTH_TOKEN },
+            })
+
+            const results = await Promise.all(wsPromises)
+            for (let i = 0; i < 3; i++) {
+                expect(results[i].headers.upstreamStatus).toBe(200)
+                expect(results[i].headers.contentType).toBe('text/event-stream')
+                expect(results[i].end.status).toBe('done')
+                expect(results[i].data.toString('utf-8')).toBe(`data: ${tags[i]}-1\n\ndata: ${tags[i]}-2\n\n`)
+            }
+            expect(results[3].end.status).toBe('aborted')
+
+            // Test ?offset= resume skips initial prefix bytes cleanly
+            const fullText = results[0].data.toString('utf-8')
+            const resumeOffset = 10
+            const resumed = await collectWsStream(
+                `${wsBase}/api/model-jobs/${created[0].json.jobId}/ws?risu-auth=${AUTH_TOKEN}&offset=${resumeOffset}`
+            )
+            expect(resumed.end.status).toBe('done')
+            expect(resumed.data.toString('utf-8')).toBe(fullText.slice(resumeOffset))
+        } finally {
+            allowedOrigins.delete(multiUrl)
+            await new Promise((r) => multiUpstream.close(r))
+        }
     })
 })
 
@@ -816,6 +1020,148 @@ describe('model-jobs SSRF and redirect protection', () => {
             localStore.close()
             await new Promise((r) => redirectSrv.close(r))
             await new Promise((r) => secretSrv.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+})
+
+describe('model-jobs security and WS heartbeat', () => {
+    it('blocks extended cloud metadata and self-SSRF URLs, checks WS Origin, and emits WS ping heartbeats', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-sec-'))
+        let appPort = 0
+        let slowPort = 0
+        const store = createModelJobs({
+            saveDir: dir,
+            wsHeartbeatMs: 250,
+            getExcludedLoopbackPorts: () => new Set([appPort]),
+            getAllowedPrivateOrigins: () => new Set([`http://127.0.0.1:${slowPort}`]),
+        })
+
+        const app = express()
+        app.use(express.json())
+        store.registerRoutes(app, {
+            auth: async (req: express.Request, res: express.Response) => {
+                if (req.headers['risu-auth'] !== 'tok') {
+                    res.status(401).end()
+                    return false
+                }
+                return true
+            },
+            checkSession: (req: express.Request, res: express.Response) => {
+                if (req.headers['x-session-id'] === 'stale-session') {
+                    res.status(423).json({ error: 'Session deactivated' })
+                    return false
+                }
+                return true
+            },
+            wsEnabled: true,
+        })
+        const server = http.createServer(app)
+        server.on('upgrade', async (req, socket, head) => {
+            const handled = await store.handleWebSocketUpgrade(req, socket, head, {
+                isAuthorized: async (r: { headers: Record<string, string> }) => r.headers['risu-auth'] === 'tok',
+                isAllowedWsOrigin: (r: express.Request) => r.headers.origin === `http://127.0.0.1:${appPort}`,
+            })
+            if (!handled) socket.destroy()
+        })
+        appPort = await listen(server)
+        const baseUrl = `http://127.0.0.1:${appPort}`
+        const wsBase = `ws://127.0.0.1:${appPort}`
+
+        // Hold the upstream response until the heartbeat has reached the client.
+        let releaseUpstream!: () => void
+        const waitForHeartbeat = new Promise<void>((resolve) => { releaseUpstream = resolve })
+        const slowUpstream = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' })
+            void waitForHeartbeat.then(() => {
+                res.write('delayed-byte')
+                res.end()
+            })
+        })
+        slowPort = await listen(slowUpstream)
+
+        try {
+            // Extended metadata & self-SSRF checks
+            for (const blockedUrl of [
+                'http://169.254.170.2/v2/credentials',
+                'http://[fd00:ec2::254]/latest/meta-data/',
+                'http://metadata.google.internal/computeMetadata/v1/',
+                'http://[::ffff:100.100.100.200]/',
+                `http://127.0.0.1:${appPort}/api/read`,
+                `http://[::ffff:127.0.0.1]:${appPort}/api/read`,
+                `http://localhost:${appPort}/api/read`,
+            ]) {
+                const res = await fetch(`${baseUrl}/api/model-jobs`, {
+                    method: 'POST',
+                    headers: { 'risu-auth': 'tok', 'content-type': 'application/json' },
+                    body: JSON.stringify({ targetUrl: blockedUrl, chatId: 'c1' }),
+                })
+                expect(res.status, blockedUrl).toBe(400)
+            }
+
+            // Create valid job against slow upstream
+            const createdRes = await fetch(`${baseUrl}/api/model-jobs`, {
+                method: 'POST',
+                headers: { 'risu-auth': 'tok', 'content-type': 'application/json' },
+                body: JSON.stringify({ targetUrl: `http://127.0.0.1:${slowPort}/v1/chat`, chatId: 'c-hb' }),
+            })
+            expect(createdRes.status).toBe(200)
+            const { jobId } = await createdRes.json() as { jobId: string }
+
+            // Foreign Origin rejected on WS upgrade (403)
+            await expect(new Promise<void>((resolve, reject) => {
+                const badWs = new WebSocket(`${wsBase}/api/model-jobs/${jobId}/ws?risu-auth=tok`, {
+                    headers: { Origin: 'https://evil.example' },
+                })
+                badWs.on('unexpected-response', (_req, resp) => {
+                    expect(resp.statusCode).toBe(403)
+                    resolve()
+                })
+                badWs.on('open', () => reject(new Error('Expected 403 rejection')))
+                badWs.on('error', () => {})
+            })).resolves.toBeUndefined()
+
+            // Allowed Origin receives ping heartbeat frame, data, and end
+            const { pings, data, endStatus } = await new Promise<{ pings: number; data: string; endStatus: string | null }>((resolve, reject) => {
+                const ws = new WebSocket(`${wsBase}/api/model-jobs/${jobId}/ws?risu-auth=tok`, {
+                    headers: { Origin: `http://127.0.0.1:${appPort}` },
+                })
+                let pingCount = 0
+                let doneStatus: string | null = null
+                const chunks: Buffer[] = []
+                ws.on('message', (raw, isBinary) => {
+                    if (isBinary) {
+                        chunks.push(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer))
+                        return
+                    }
+                    const msg = JSON.parse(raw.toString())
+                    if (msg.type === 'ping') { pingCount++; releaseUpstream() }
+                    else if (msg.type === 'end') doneStatus = msg.status
+                })
+                ws.on('close', () => resolve({ pings: pingCount, data: Buffer.concat(chunks).toString('utf8'), endStatus: doneStatus }))
+                ws.on('error', reject)
+            })
+            expect(pings).toBeGreaterThanOrEqual(1)
+            expect(endStatus).toBe('done')
+            expect(data).toBe('delayed-byte')
+
+            // Stale session refused on /claim (423), active session allowed (200)
+            const staleClaim = await fetch(`${baseUrl}/api/model-jobs/${jobId}/claim`, {
+                method: 'POST',
+                headers: { 'risu-auth': 'tok', 'x-session-id': 'stale-session' },
+            })
+            expect(staleClaim.status).toBe(423)
+
+            const okClaim = await fetch(`${baseUrl}/api/model-jobs/${jobId}/claim`, {
+                method: 'POST',
+                headers: { 'risu-auth': 'tok', 'x-session-id': 'active-session' },
+            })
+            expect(okClaim.status).toBe(200)
+        } finally {
+            releaseUpstream()
+            store.close()
+            await new Promise((r) => slowUpstream.close(r))
+            await new Promise((r) => server.close(r))
             fs.rmSync(dir, { recursive: true, force: true })
         }
     })

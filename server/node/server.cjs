@@ -11,7 +11,7 @@ const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkS
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
-const rateLimit = require('express-rate-limit')
+const { rateLimit } = require('express-rate-limit')
 const { WebSocketServer } = require('ws')
 const Vips = require('wasm-vips')
 let _vipsPromise = null
@@ -70,7 +70,50 @@ const { Readable, Transform } = require('stream');
 const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 let activeHttpServer = null;
 let activeHttpsMode = false;
+let activeServerPort = Number(process.env.PORT) || 6001;
+let activeBoundHost = process.env.HOST ? process.env.HOST.trim() : '';
 let shuttingDown = false;
+
+function getLocalLanUrls(port, isHttps, boundHost) {
+    const normalizedHost = String(boundHost || '').trim();
+    const scheme = isHttps ? 'https' : 'http';
+    if (
+        normalizedHost === '127.0.0.1' ||
+        normalizedHost === 'localhost' ||
+        normalizedHost === '::1' ||
+        normalizedHost === '::ffff:127.0.0.1'
+    ) {
+        return [];
+    }
+    if (normalizedHost && normalizedHost !== '0.0.0.0' && normalizedHost !== '::') {
+        const formattedHost = normalizedHost.includes(':') && !normalizedHost.startsWith('[')
+            ? `[${normalizedHost}]`
+            : normalizedHost;
+        return [`${scheme}://${formattedHost}:${port}`];
+    }
+    const seen = new Set();
+    const urls = [];
+    let interfaces = {};
+    try {
+        interfaces = os.networkInterfaces() || {};
+    } catch {
+        return [];
+    }
+    for (const entries of Object.values(interfaces)) {
+        if (!Array.isArray(entries)) continue;
+        for (const iface of entries) {
+            if (!iface || iface.internal) continue;
+            if ((iface.family === 'IPv4' || iface.family === 4) && iface.address) {
+                const url = `${scheme}://${iface.address}:${port}`;
+                if (!seen.has(url)) {
+                    seen.add(url);
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    return urls;
+}
 
 // Install process-level error handlers before any other init so early crashes get logged.
 installProcessHandlers();
@@ -111,7 +154,65 @@ function computeBufferEtag(buffer) {
 }
 
 function computeDatabaseEtagFromObject(databaseObject) {
-    return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
+    // Patch hashes can match when nested settings swap values. Full writes
+    // must compare the revision of the serialized client view.
+    return computeBufferEtag(encodeRisuSaveLegacy(databaseObject));
+}
+
+function isLoopbackSocket(req) {
+    const addr = String(req?.socket?.remoteAddress || '');
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function isSameHostBrowserRequest(req) {
+    const site = req.headers?.['sec-fetch-site'];
+    if (typeof site === 'string' && site.toLowerCase() === 'cross-site') {
+        return false;
+    }
+    const origin = req.headers?.origin;
+    if (typeof origin === 'string' && origin.trim() !== '') {
+        const reqHost = String(req.headers?.host || '').toLowerCase();
+        if (!reqHost) return false;
+        try {
+            const parsedOrigin = new URL(origin);
+            if (parsedOrigin.host.toLowerCase() !== reqHost) {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+    }
+    return true;
+}
+
+const longUploadStateByServer = new WeakMap();
+function beginLongUploadTimeout(req) {
+    const httpServer = req?.socket?.server;
+    req.socket?.setTimeout(0);
+    req.socket?.setKeepAlive(true, 30_000);
+    if (httpServer) {
+        let state = longUploadStateByServer.get(httpServer);
+        if (!state) {
+            state = { count: 0, prevRequestTimeout: httpServer.requestTimeout };
+            longUploadStateByServer.set(httpServer, state);
+            httpServer.requestTimeout = 0;
+        }
+        state.count++;
+    }
+    return httpServer;
+}
+
+function endLongUploadTimeout(httpServer) {
+    if (!httpServer) return;
+    const state = longUploadStateByServer.get(httpServer);
+    if (!state) return;
+    state.count = Math.max(0, state.count - 1);
+    if (state.count === 0) {
+        longUploadStateByServer.delete(httpServer);
+        if (state.prevRequestTimeout !== undefined) {
+            httpServer.requestTimeout = state.prevRequestTimeout;
+        }
+    }
 }
 
 // Per-root-key and per-character hashes of a client-view database, in the
@@ -2099,7 +2200,7 @@ async function fetchLatestRelease(lang) {
 // Sessions are persisted to disk so they survive server restarts.
 const SESSION_FILE = path.join(process.cwd(), 'save', '__sessions')
 const sessions = new Map() // token → expiresAt (ms)
-const MAX_SESSIONS = 64
+const MAX_SESSIONS = 256
 
 function loadSessions() {
     try {
@@ -2731,7 +2832,20 @@ function setupProxyStreamWebSocket(server) {
     server.on('upgrade', async (req, socket, head) => {
         try {
             const reqUrl = new URL(req.url || '/', 'http://localhost');
+            if (reqUrl.pathname.startsWith('/api/model-jobs/') && reqUrl.pathname.endsWith('/ws')) {
+                const handled = await modelJobs.handleWebSocketUpgrade(req, socket, head, {
+                    isAuthorized: isAuthorizedProxyRequest,
+                    isAllowedWsOrigin: isSameHostBrowserRequest,
+                });
+                if (!handled) socket.destroy();
+                return;
+            }
             if (!reqUrl.pathname.startsWith('/proxy-stream-jobs/') || !reqUrl.pathname.endsWith('/ws')) {
+                socket.destroy();
+                return;
+            }
+            if (!isSameHostBrowserRequest(req)) {
+                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
                 socket.destroy();
                 return;
             }
@@ -2776,10 +2890,21 @@ function setupProxyStreamWebSocket(server) {
         job.pendingEvents = [];
         job.pendingBytes = 0;
 
+        let isAlive = true;
+        ws.on('pong', () => { isAlive = true; });
         const pingTimer = setInterval(() => {
             if (ws.readyState !== ws.OPEN) return;
-            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            if (!isAlive) {
+                try { ws.terminate(); } catch {}
+                return;
+            }
+            isAlive = false;
+            try {
+                ws.ping();
+                ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            } catch {}
         }, job.heartbeatSec * 1000);
+        pingTimer.unref?.();
 
         ws.on('close', () => {
             clearInterval(pingTimer);
@@ -3647,14 +3772,13 @@ const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    const { url: urlParam, parsed: parsedTargetUrl, error: urlError } = parseProxyTargetUrl(req);
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
     if (urlError) {
         res.status(400).send({
             error: urlError
         });
         return;
     }
-
     // Policy separation:
     // - /proxy always denies loopback/private/local targets (default-deny).
     // - /proxy2 only permits loopback/private targets when the user's persisted
@@ -4038,7 +4162,11 @@ const modelJobs = createModelJobs({
     getAllowedPrivateOrigins: getTrustedLocalNetworkOrigins,
     getExcludedLoopbackPorts: getServerLoopbackPorts,
 });
-modelJobs.registerRoutes(app, { auth: checkProxyAuth });
+modelJobs.registerRoutes(app, {
+    auth: checkProxyAuth,
+    checkSession: (req, res) => checkActiveSession(req, res, { changesData: false }),
+    wsEnabled: true,
+});
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){
@@ -4092,7 +4220,12 @@ app.post('/api/login', loginRouteLimiter, asyncRoute(async (req, res) => {
 // NodeOnly: token refresh endpoint (pairs with server-side JWT)
 app.post('/api/token/refresh', refreshRouteLimiter, asyncRoute(async (req, res) => {
     res.setHeader('cache-control', 'no-store');
-    if (!await checkAuth(req, res, false, {allowExpired: true})) return
+    const sessionToken = parseSessionCookie(req);
+    const hasValidSession = Boolean(sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now());
+    if (!await checkAuth(req, res, false, {
+        allowExpired: true,
+        maxExpiredAgeSec: hasValidSession ? 7 * 24 * 60 * 60 : 15 * 60,
+    })) return
     res.json({ token: createServerJwt() })
 }))
 
@@ -4139,19 +4272,27 @@ app.post('/api/session', asyncRoute(async (req, res) => {
         if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
         console.log('[Session] Session boot registered')
     }
-    const token = nodeCrypto.randomBytes(32).toString('hex')
-    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
     const now = Date.now()
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000
     for (const [t, exp] of sessions) {
         if (exp < now) sessions.delete(t)
     }
-    while (sessions.size >= MAX_SESSIONS) {
-        sessions.delete(sessions.keys().next().value)
+    const existingToken = parseSessionCookie(req)
+    let token = existingToken && (sessions.get(existingToken) ?? 0) > now ? existingToken : null
+    if (token) {
+        sessions.delete(token)
+    } else {
+        token = nodeCrypto.randomBytes(32).toString('hex')
+        while (sessions.size >= MAX_SESSIONS) {
+            sessions.delete(sessions.keys().next().value)
+        }
     }
     sessions.set(token, expiresAt)
     saveSessions()
     const maxAge = 7 * 24 * 60 * 60 // seconds
-    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+    const forwardedHttps = isLoopbackSocket(req)
+        && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+    const isHttps = req.secure || activeHttpsMode || forwardedHttps
     const secureFlag = isHttps ? '; Secure' : ''
     res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict${secureFlag}; Max-Age=${maxAge}; Path=/`)
     res.json({ ok: true })
@@ -4490,10 +4631,13 @@ app.get('/api/read', async (req, res, next) => {
             if (!dbCache[filePath]) {
                 return res.send();
             }
-            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-            dbEtag = computeBufferEtag(value);
-            if (req.headers['if-none-match'] === dbEtag) {
+            if (dbEtag && req.headers['if-none-match'] === dbEtag) {
                 return res.status(304).end();
+            }
+            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+            if (!dbEtag) {
+                dbEtag = computeBufferEtag(value);
+                if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
             }
             res.setHeader('x-db-etag', dbEtag);
             res.setHeader('Content-Type', 'application/octet-stream');
@@ -4754,7 +4898,7 @@ app.post('/api/write', async (req, res, next) => {
                 // not slip through that window, so derive it from the current
                 // client view when the writer sent a precondition.
                 if (ifMatch && !dbEtag && (await loadDbCacheIfMissing())) {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+                    dbEtag = computeDatabaseEtagFromObject(dbCache[DB_HEX_KEY]);
                 }
                 if (ifMatch && dbEtag && ifMatch !== dbEtag) {
                     res.status(409).send({
@@ -4965,6 +5109,9 @@ app.post('/api/write', async (req, res, next) => {
 // device, so gating it on the write lock made a phone going to background
 // steal (or trip over) the lock without any user action.
 app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' });
+    }
     if (importInProgress) {
         return res.status(409).json({ error: 'Another import is already in progress' });
     }
@@ -5061,7 +5208,7 @@ app.post('/api/patch', async (req, res, next) => {
                 );
                 let currentEtag;
                 try {
-                    currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                     dbEtag = currentEtag;
                 } catch {}
                 res.status(409).send({
@@ -5082,7 +5229,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected ${partition.rejected.length} plugin-storage op(s) (client must full-write): ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5116,7 +5263,7 @@ app.post('/api/patch', async (req, res, next) => {
                 if (decodedKey === 'database/database.bin') {
                     // Encode failure must not upgrade this 409 into a 500.
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     try {
@@ -5169,7 +5316,7 @@ app.post('/api/patch', async (req, res, next) => {
             if (Array.isArray(patch) && patch.length === 0) {
                 applyPluginKvOps();
                 if (pluginKvOps.length > 0 && decodedKey === 'database/database.bin') {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    dbEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                 }
                 const emptyPayload = {
                     success: true,
@@ -5222,7 +5369,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${manifestLosses.length} owner(s) would lose their asset manifest: ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5245,7 +5392,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${archiveConflict}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5301,7 +5448,7 @@ app.post('/api/patch', async (req, res, next) => {
             // Update ETag after successful patch (based on stripped version)
             patchStage = 'etag';
             if (decodedKey === 'database/database.bin') {
-                dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                dbEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
             }
             timings.etagMs = lap();
             timings.totalMs = Math.round(performance.now() - patchStartedAt);
@@ -5435,7 +5582,7 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             // The client view changed, so a full write carrying the
             // pre-edit etag must conflict instead of reconciling its stale
             // inline asset list over this manifest revision.
-            dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(nextDatabase)));
+            dbEtag = computeDatabaseEtagFromObject(nextDatabase);
             scheduleDatabasePersist('asset-manifest');
             return enriched;
         });
@@ -5852,6 +5999,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
         res.setHeader('x-risu-backup-assets', namespacedEntries.length);
+        res.flushHeaders();
 
         let closed = false;
         res.once('close', () => { closed = true; });
@@ -5949,11 +6097,7 @@ app.post('/api/backup/import', async (req, res, next) => {
     // when the upload is cut off (client abort, rejection mid-stream) the
     // finally block runs after req.socket was detached, and reading
     // req.socket.server there threw and took the whole process down.
-    const httpServer = req.socket.server;
-    const prevRequestTimeout = httpServer?.requestTimeout;
-    req.socket.setTimeout(0);
-    req.socket.setKeepAlive(true);
-    if (httpServer) httpServer.requestTimeout = 0;
+    const httpServer = beginLongUploadTimeout(req);
 
     // NDJSON streaming keeps the response socket alive during long
     // post-upload work (WAL checkpoint, cold-storage migration). Without it
@@ -6033,9 +6177,7 @@ app.post('/api/backup/import', async (req, res, next) => {
         stall.stop();
         importInProgress = false;
         res.locals.endSessionWrite?.();
-        if (httpServer && prevRequestTimeout !== undefined) {
-            httpServer.requestTimeout = prevRequestTimeout;
-        }
+        endLongUploadTimeout(httpServer);
     }
 });
 
@@ -6992,12 +7134,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     }
     importInProgress = true;
 
-    req.socket.setTimeout(0);
-    req.socket.setKeepAlive(true);
-    // Same as /api/backup/import: req.socket can be detached by the finally block.
-    const httpServer = req.socket.server;
-    const prevRequestTimeout = httpServer?.requestTimeout;
-    if (httpServer) httpServer.requestTimeout = 0;
+    const httpServer = beginLongUploadTimeout(req);
     const stall = watchUploadStall(req);
 
     try {
@@ -7093,9 +7230,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         stall.stop();
         importInProgress = false;
         res.locals.endSessionWrite?.();
-        if (httpServer && prevRequestTimeout !== undefined) {
-            httpServer.requestTimeout = prevRequestTimeout;
-        }
+        endLongUploadTimeout(httpServer);
     }
 });
 
@@ -9068,6 +9203,9 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 let inlayCompressInProgress = false;
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' });
+    }
     if (!checkActiveSession(req, res)) return;
     if (inlayCompressInProgress || importInProgress) {
         return res.status(409).json({ error: 'Inlay compression or import is already in progress' });
@@ -9659,11 +9797,13 @@ app.get('/api/tunnel/status', async (req, res) => {
         url: tunnelUrl,
         error: tunnelError,
         platform: process.platform,
+        lanUrls: getLocalLanUrls(activeServerPort, activeHttpsMode, activeBoundHost),
     });
 });
 
 app.post('/api/tunnel/start', async (req, res) => {
     if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     if (TUNNEL_DISABLED) return res.status(403).json({ error: 'Tunnel is disabled via RISU_TUNNEL_DISABLED' });
     if (tunnelStatus === 'running' || tunnelStatus === 'starting' || tunnelStatus === 'downloading') {
         return res.status(409).json({ error: 'Tunnel is already ' + tunnelStatus });
@@ -9761,6 +9901,7 @@ function startTunnelProcess(cfPath) {
 
 app.post('/api/tunnel/stop', async (req, res) => {
     if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     stopTunnel();
     res.json({ status: 'off' });
 });
@@ -9816,6 +9957,9 @@ async function startServer() {
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;
+        const host = process.env.HOST ? process.env.HOST.trim() : '';
+        activeServerPort = Number(port) || 6001;
+        activeBoundHost = host;
         const httpsOptions = await getHttpsOptions();
         let server;
 
@@ -9823,22 +9967,33 @@ async function startServer() {
             // HTTPS
             activeHttpsMode = true;
             server = https.createServer(httpsOptions, app);
-            activeHttpServer = server;
-            setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
-                console.log("[Server] HTTPS server is running.");
-                console.log(`[Server] https://localhost:${port}/`);
-            });
         } else {
             // HTTP
             activeHttpsMode = false;
             server = http.createServer(app);
-            activeHttpServer = server;
-            setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
-                console.log("[Server] HTTP server is running.");
-                console.log(`[Server] http://localhost:${port}/`);
-            });
+        }
+
+        activeHttpServer = server;
+        setupProxyStreamWebSocket(server);
+
+        const onListening = () => {
+            const addr = server.address();
+            if (addr && typeof addr === 'object' && addr.port) {
+                activeServerPort = addr.port;
+            }
+            const scheme = activeHttpsMode ? 'https' : 'http';
+            console.log(activeHttpsMode ? "[Server] HTTPS server is running." : "[Server] HTTP server is running.");
+            console.log(`[Server] ${scheme}://localhost:${activeServerPort}/`);
+            const lanUrls = getLocalLanUrls(activeServerPort, activeHttpsMode, activeBoundHost);
+            for (const u of lanUrls) {
+                console.log(`[Server] LAN: ${u}/`);
+            }
+        };
+
+        if (host) {
+            server.listen(port, host, onListening);
+        } else {
+            server.listen(port, onListening);
         }
     } catch (error) {
         logger.error('[Server] Failed to start server :', error);

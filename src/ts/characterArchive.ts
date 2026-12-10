@@ -17,6 +17,7 @@ import { get } from "svelte/store"
 import { language } from "src/lang"
 import { alertConfirm, alertError, notifyError, notifySuccess } from "./alert"
 import { changeChar, deselectCharacter } from "./characters"
+import { abortGeneration, getCharacterGeneration } from "./process/generationState"
 import { checkCharOrder, flushSaves, forageStorage, requestImmediateSave, requiresFullEncoderReload, trackCharacterForSave } from "./globalApi.svelte"
 import { DBState, loadingOverlayStore, selectedCharID } from "./stores.svelte"
 import { convertStubsToPlaceholders } from "./storage/chatStorage"
@@ -78,6 +79,9 @@ export async function archiveCharacter(index: number, arg: { skipConfirm?: boole
     // trash: the trash is "deactivated + trashedAt marker" — same server row,
     // the stub just carries the marker (exported as upstream's trashTime).
     if (!arg.skipConfirm && !await alertConfirm(language.deactivateCharacterConfirm(name))) return false
+
+    const activeGen = getCharacterGeneration(char.chaId)
+    if (activeGen) abortGeneration(activeGen.chatKey)
 
     // acceptLostChats: chats whose body the server no longer has (lost before
     // this build) are stored as the empty chats they already show as. The

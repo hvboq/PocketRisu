@@ -24,6 +24,8 @@ import {
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
+import { downloadFile } from "./downloadFile";
+export { downloadFile };
 import { isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -211,31 +213,6 @@ export async function recoverAssetManifestConflict(
     })
     await reload()
     return true
-}
-
-export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer | string) {
-    if (typeof (dat) === 'string') {
-        dat = Buffer.from(dat, 'utf-8')
-    }
-    const data = new Uint8Array(dat)
-    const downloadURL = (data: string, fileName: string) => {
-        const a = document.createElement('a')
-        a.href = data
-        a.download = fileName
-        document.body.appendChild(a)
-        a.style.display = 'none'
-        a.click()
-        a.remove()
-    }
-
-    const blob = new Blob([data], { type: 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-
-    downloadURL(url, name)
-
-    setTimeout(() => {
-        URL.revokeObjectURL(url)
-    }, 10000)
 }
 
 let fileCache: {
@@ -1987,7 +1964,7 @@ export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promi
                 return await fetchWithPlainFetch(url, requestArg);
             }
             //userScriptFetch is provided by userscript
-            if (window.userScriptFetch && !arg.plainFetchDeforce) {
+            if (window.userScriptFetch && !arg.plainFetchDeforce && !arg.omitCredentials) {
                 return await fetchWithUSFetch(url, requestArg);
             }
             return await fetchWithProxy(url, requestArg);
@@ -2105,6 +2082,7 @@ async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<Global
     try {
         const started = Date.now();
         const furl = `/proxy2`;
+        arg.headers ??= {};
         arg.headers["Content-Type"] ??= arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json";
         const headers = {
             "risu-header": encodeURIComponent(JSON.stringify(arg.headers)),
@@ -2898,7 +2876,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
     }
 
     try {
-        if (window.userScriptFetch && !throughProxy) {
+        if (window.userScriptFetch && !throughProxy && !arg.omitCredentials) {
             hooks?.onRoute?.('direct')
             return await window.userScriptFetch(url, {
                 body: realBody as any,
@@ -2928,8 +2906,8 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
             }
         }
 
-        // Local network non-streaming or WS fallback: go through /proxy2 directly
-        if (useLocalNetworkRoute) {
+        // Plugin requests use the configured server route instead of an unguarded direct attempt.
+        if (useLocalNetworkRoute || (arg.omitCredentials && throughProxy)) {
             hooks?.onRoute?.('proxy')
             return await fetchViaProxy2(url, headers, realBody, {
                 ...arg,

@@ -5,6 +5,7 @@ const dns = require('dns');
 const http = require('http');
 const https = require('https');
 const net = require('net');
+const os = require('os');
 const { logger } = require('./logs.cjs');
 
 // Magic headers for different save formats
@@ -644,6 +645,13 @@ const FORWARD_HEADER_STRIP_LIST = new Set([
     'proxy-authorization',
 ]);
 
+// Only representation and negotiation headers carry over to a different origin.
+// Providers can name their credential headers arbitrarily.
+const CROSS_ORIGIN_FORWARD_HEADERS = new Set([
+    'accept', 'accept-encoding', 'accept-language', 'user-agent', 'range',
+    'content-type', 'content-encoding', 'content-language',
+]);
+
 const FALLBACK_REQ_HEADER_STRIP_LIST = new Set([
     'cookie',
     'origin',
@@ -661,14 +669,15 @@ function hasHeaderCaseInsensitive(headers, targetLower) {
     }
     return false;
 }
-function normalizeForwardHeaders(input) {
+function normalizeForwardHeaders(input, { crossOrigin = false } = {}) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return {};
     }
     const normalized = {};
     for (const [key, value] of Object.entries(input)) {
         if (typeof key !== 'string' || typeof value !== 'string') continue;
-        if (FORWARD_HEADER_STRIP_LIST.has(key.toLowerCase())) continue;
+        const lower = key.toLowerCase();
+        if (FORWARD_HEADER_STRIP_LIST.has(lower) || (crossOrigin && !CROSS_ORIGIN_FORWARD_HEADERS.has(lower))) continue;
         normalized[key] = value;
     }
     return normalized;
@@ -764,14 +773,6 @@ function validateBackupEntryNameLength(nameLen, maxBytes = 1024) {
 //     re-validated with the exact same SSRF policy and pinned to its validated IP.
 
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-const CROSS_ORIGIN_STRIP_HEADERS = new Set([
-    'authorization',
-    'cookie',
-    'proxy-authorization',
-    'x-api-key',
-    'x-goog-api-key',
-    'api-key',
-]);
 const BODY_RELATED_HEADERS = new Set([
     'content-length',
     'content-type',
@@ -1107,11 +1108,24 @@ function canonicalizeValidatedIp(ip) {
     return null;
 }
 
+function localAddressKey(ip) {
+    const canonical = canonicalizeValidatedIp(ip);
+    if (!canonical) return null;
+    if (canonical.family === 6) {
+        const groups = parseIpv6Groups(canonical.address);
+        if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+            return `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
+        }
+    }
+    return canonical.address;
+}
+
 async function validateOutboundTargetUrl(rawUrl, options = {}) {
     const {
         allowPrivateOrigins = null,
         excludeLoopbackPorts = null,
         lookup = defaultLookupAll,
+        networkInterfaces = os.networkInterfaces,
         statusCode = 400,
         errorMessage = 'Disallowed target URL',
     } = options;
@@ -1148,13 +1162,30 @@ async function validateOutboundTargetUrl(rawUrl, options = {}) {
         throw makeSsrfError('Invalid target URL', statusCode);
     }
 
+    let localAddresses;
+    const isSelfAddress = (address) => {
+        if (!excludeLoopbackPorts?.has(portNum)) return false;
+        if (isLoopbackIp(address)) return true;
+        if (!localAddresses) {
+            localAddresses = new Set();
+            for (const entries of Object.values(networkInterfaces())) {
+                if (!Array.isArray(entries)) continue;
+                for (const entry of entries) {
+                    const key = localAddressKey(entry.address);
+                    if (key) localAddresses.add(key);
+                }
+            }
+        }
+        return localAddresses.has(localAddressKey(address));
+    };
+
     const requestPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
     const literalCanonical = canonicalizeValidatedIp(normalizedHost);
     if (literalCanonical) {
         if (isAlwaysBlockedMetadataOrLinkLocalIp(literalCanonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(literalCanonical.address)) {
+        if (isSelfAddress(literalCanonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
         if (!allowPrivate && isPrivateOrLoopbackIp(literalCanonical.address)) {
@@ -1198,7 +1229,7 @@ async function validateOutboundTargetUrl(rawUrl, options = {}) {
         if (isAlwaysBlockedMetadataOrLinkLocalIp(canonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(canonical.address)) {
+        if (isSelfAddress(canonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
         if (!allowPrivate && isPrivateOrLoopbackIp(canonical.address)) {
@@ -1400,7 +1431,7 @@ async function requestSafeUpstreamStream(targetUrl, arg = {}) {
             }
 
             if (nextUrl.origin !== validated.url.origin) {
-                deleteHeadersCaseInsensitive(currentHeaders, CROSS_ORIGIN_STRIP_HEADERS);
+                currentHeaders = normalizeForwardHeaders(currentHeaders, { crossOrigin: true });
             }
             deleteHeadersCaseInsensitive(currentHeaders, new Set(['host']));
 

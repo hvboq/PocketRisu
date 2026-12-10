@@ -8,6 +8,7 @@ describe('assertPluginUrlAllowed', () => {
         for (const bad of [
             '/__desktop/setup',
             '/__desktop/api/config',
+            '/__client/download',
             '/api/test_auth',
             '//evil.example/api',
             'file:///etc/passwd',
@@ -44,6 +45,17 @@ describe('assertPluginUrlAllowed', () => {
         ).toThrow()
         expect(() =>
             assertPluginUrlAllowed('https://example.com/__desktop/setup', APP_HREF),
+        ).toThrow()
+    })
+
+    it('blocks /__client paths on any host or port', () => {
+        expect(() =>
+            assertPluginUrlAllowed('http://127.0.0.1:54321/__client/download', APP_HREF, {
+                allowPrivateOrigins: ['http://127.0.0.1:54321'],
+            }),
+        ).toThrow()
+        expect(() =>
+            assertPluginUrlAllowed('https://example.com/__client/download/123', APP_HREF),
         ).toThrow()
     })
 
@@ -101,6 +113,24 @@ describe('assertPluginUrlAllowed', () => {
             'http://litellm:4000/v1',
         ]) {
             expect(() => assertPluginUrlAllowed(localUrl, APP_HREF)).toThrow()
+        }
+    })
+
+    it('recognizes local model preset endpoints only when Local Network Mode is enabled', () => {
+        const settings = {
+            modelPresets: [{
+                profileSnapshot: {
+                    endpoint: { url: 'http://model.local:4000/v1' },
+                    schema: [{ key: 'customEndpoint', mapsTo: { target: 'custom', path: 'endpointUrl' } }],
+                },
+                userValues: { endpointUrl: 'http://192.168.1.2:5000/v1', customEndpoint: 'http://127.0.0.1:6000/v1' },
+            }],
+            botPresets: [{ forceReplaceUrl: 'http://localhost:7000/v1' }],
+        }
+        expect(getPluginAllowedLocalOrigins({ ...settings, localNetworkMode: false }).size).toBe(0)
+        const origins = getPluginAllowedLocalOrigins({ ...settings, localNetworkMode: true })
+        for (const url of ['http://model.local:4000/v1', 'http://192.168.1.2:5000/v1', 'http://127.0.0.1:6000/v1', 'http://localhost:7000/v1']) {
+            expect(() => assertPluginUrlAllowed(url, APP_HREF, { allowPrivateOrigins: origins })).not.toThrow()
         }
     })
 
