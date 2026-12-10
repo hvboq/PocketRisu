@@ -164,6 +164,23 @@ describe('/api/patch endpoint', () => {
     expect((await readDb()).db.characters[1].name).toBe('from-other-device')
   })
 
+  test('swapping two toggle settings changes the ETag for conditional writes', async () => {
+    const { hash } = await readDb()
+    const setToggles = (enabled: boolean, expectedHash: string) => sendPatch([{
+      op: 'add', path: '/globalChatVariables',
+      value: { toggle_music: enabled ? '1' : '0', toggle_voice: enabled ? '0' : '1' },
+    }], expectedHash)
+    expect((await setToggles(true, hash)).status).toBe(200)
+    const before = await readDb()
+    expect((await setToggles(false, before.hash)).status).toBe(200)
+    const staleWrite = await client.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': DB_KEY_HEX, 'x-if-match': before.etag! },
+      body: Buffer.from(utils.encodeRisuSaveLegacy(before.db)),
+    })
+    expect(staleWrite.status).toBe(409)
+  })
+
   test('empty patch returns the current revision without touching the database', async () => {
     const { etag, hash } = await readDb()
     const res = await sendPatch([], hash)

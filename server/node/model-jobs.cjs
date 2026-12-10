@@ -13,11 +13,16 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
-const http = require('http');
-const https = require('https');
 const nodeCrypto = require('crypto');
+const { once } = require('events');
+const { rateLimit } = require('express-rate-limit');
+const { WebSocketServer } = require('ws');
 const { setTimeout: sleep } = require('timers/promises');
-const { normalizeForwardHeaders } = require('./utils.cjs');
+const {
+    normalizeForwardHeaders,
+    validateOutboundTargetUrl,
+    requestSafeUpstreamStream,
+} = require('./utils.cjs');
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
 const MODEL_JOB_MAX_TIMEOUT_MS = 3600000;
@@ -60,85 +65,17 @@ function normalizeUpstreamHeaders(input) {
     return normalized;
 }
 
-// Native http/https request with abort support — mirrors the approach of
-// requestLocalTargetStream in server.cjs (native client so the body arrives
-// as raw bytes, no implicit decompression like Node's fetch).
-function requestUpstreamStream(targetUrl, arg) {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(targetUrl);
-        const client = parsedUrl.protocol === 'https:' ? https : http;
-        const headers = { ...arg.headers };
-        if (!headers['host']) {
-            headers['host'] = parsedUrl.host;
-        }
-        if (arg.bodyBuffer) {
-            headers['content-length'] = String(arg.bodyBuffer.length);
-        }
-
-        let settled = false;
-        let upstreamRes = null;
-        const finishReject = (error) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-        };
-
-        const req = client.request(parsedUrl, {
-            method: arg.method,
-            headers
-        }, (res) => {
-            if (settled) {
-                res.destroy();
-                return;
-            }
-            settled = true;
-            upstreamRes = res;
-            resolve({
-                status: res.statusCode || 502,
-                headers: res.headers,
-                body: res
-            });
-        });
-
-        // Native Node.js HTTP agents may enable TCP keepalive with a very
-        // short probe interval (1s / 10 retries). If an intermediary stops
-        // answering probes while a model is thinking, Linux can terminate the
-        // connection with read ETIMEDOUT well before the request timeout.
-        // Keep this upstream model-job socket alive via the request timeout
-        // instead of aggressive TCP keepalive probes.
-        req.on('socket', (socket) => {
-            socket.setKeepAlive(false);
-        });
-
-        req.on('error', (error) => {
-            finishReject(error);
-        });
-
-        req.setTimeout(arg.timeoutMs, () => {
-            req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
-        });
-
-        if (arg.signal) {
-            // Stays registered for the whole request lifetime (not removed at
-            // header time) so an abort also tears down a mid-stream body. The
-            // signal's own lifetime is the job's, so no listener leak.
-            const onAbort = () => {
-                const abortError = new Error('Model job aborted');
-                abortError.name = 'AbortError';
-                if (upstreamRes) upstreamRes.destroy(abortError);
-                req.destroy(abortError);
-            };
-            if (arg.signal.aborted) {
-                onAbort();
-                return;
-            }
-            arg.signal.addEventListener('abort', onAbort, { once: true });
-        }
-
-        if (arg.bodyBuffer) {
-            req.write(arg.bodyBuffer);
-        }
-        req.end();
+// Native http/https request with abort support, pinned DNS lookup, SSRF
+// validation, and no automatic redirect following (maxRedirects defaults to 0).
+// Mirrors requestLocalTargetStream in server.cjs (raw bytes, no implicit
+// decompression like Node's fetch) and disables TCP keepalive on the socket
+// (PR #95) so long-thinking models survive middlebox idle timeouts.
+function requestUpstreamStream(targetUrl, arg = {}) {
+    return requestSafeUpstreamStream(targetUrl, {
+        ...arg,
+        disableKeepAlive: true,
+        maxRedirects: arg.maxRedirects ?? 0,
+        abortMessage: 'Model job aborted',
     });
 }
 
@@ -150,6 +87,16 @@ function requestUpstreamStream(targetUrl, arg) {
 // the two domains independent and testable.
 function createModelJobs(opts = {}) {
     const saveDir = opts.saveDir || path.join(process.cwd(), 'save');
+    const getAllowedPrivateOrigins = typeof opts.getAllowedPrivateOrigins === 'function'
+        ? opts.getAllowedPrivateOrigins
+        : null;
+    const getExcludedLoopbackPorts = typeof opts.getExcludedLoopbackPorts === 'function'
+        ? opts.getExcludedLoopbackPorts
+        : null;
+    const dnsLookup = typeof opts.lookup === 'function' ? opts.lookup : undefined;
+    const wsHeartbeatMs = Number.isFinite(opts.wsHeartbeatMs) && opts.wsHeartbeatMs > 0
+        ? Math.floor(opts.wsHeartbeatMs)
+        : 20_000;
     const journalDir = path.join(saveDir, 'model-jobs');
     fs.mkdirSync(journalDir, { recursive: true });
 
@@ -172,6 +119,7 @@ function createModelJobs(opts = {}) {
         CREATE TABLE IF NOT EXISTS model_jobs (
             id TEXT PRIMARY KEY,
             chat_id TEXT NOT NULL,
+            character_id TEXT,
             generation_id TEXT,
             adapter_kind TEXT,
             model TEXT,
@@ -198,6 +146,10 @@ function createModelJobs(opts = {}) {
     try {
         db.exec(`ALTER TABLE model_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'main'`);
     } catch { /* column already present */ }
+    try {
+        db.exec(`ALTER TABLE model_jobs ADD COLUMN character_id TEXT`);
+    } catch { /* column already present */ }
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_model_jobs_char ON model_jobs(character_id, status);`);
     // Added for request-log parity on recovered jobs. `target_origin` is
     // origin+pathname ONLY — the query string is dropped because that is where
     // Gemini and query-auth profiles carry the API key, so the SECURITY rule
@@ -236,11 +188,12 @@ function createModelJobs(opts = {}) {
     `);
 
     const stmtInsert = db.prepare(`
-        INSERT INTO model_jobs (id, chat_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+        INSERT INTO model_jobs (id, chat_id, character_id, generation_id, adapter_kind, model, model_label, target_origin, kind, streaming, input_tokens, output_tokens, max_context, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
     const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
+    const stmtRunningForCharacter = db.prepare(`SELECT id, chat_id, generation_id FROM model_jobs WHERE character_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
     const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`);
     const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ?`);
     const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ?`);
@@ -281,6 +234,7 @@ function createModelJobs(opts = {}) {
         ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at
     `);
     const stmtPendingDelete = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ?`);
+    const stmtPendingDeleteGeneration = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ? AND generation_id IS ?`);
     const stmtPendingList = db.prepare(`SELECT * FROM pending_sends ORDER BY created_at ASC`);
     // A pending send this old is noise (the one-shot resume window has long
     // passed); swept by the same out-of-band cleanup timer as terminal jobs.
@@ -330,6 +284,7 @@ function createModelJobs(opts = {}) {
         return {
             id: row.id,
             chatId: row.chat_id,
+            characterId: row.character_id ?? undefined,
             generationId: row.generation_id,
             adapterKind: row.adapter_kind,
             model: row.model ?? undefined,
@@ -400,11 +355,15 @@ function createModelJobs(opts = {}) {
         return { success: true };
     }
 
-    // Atomic take: delete-and-report in one statement, so among concurrent
-    // claimers exactly one sees claimed=true — the cross-device at-most-once
-    // guarantee for resuming an interrupted send.
-    function claimPendingSend(chatId) {
-        const info = stmtPendingDelete.run(chatId);
+    function clearPendingSendGeneration(chatId, generationId) {
+        return { cleared: stmtPendingDeleteGeneration.run(chatId, generationId).changes > 0 };
+    }
+
+    // Both forms atomically delete and report, so only one claimer wins.
+    function claimPendingSend(chatId, generationId) {
+        const info = generationId === undefined
+            ? stmtPendingDelete.run(chatId)
+            : stmtPendingDeleteGeneration.run(chatId, generationId);
         return { claimed: info.changes > 0 };
     }
 
@@ -441,10 +400,16 @@ function createModelJobs(opts = {}) {
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
                 timeoutMs: arg.timeoutMs,
-                signal: job.controller.signal
+                signal: job.controller.signal,
+                allowPrivateOrigins: arg.allowPrivateOrigins,
+                excludeLoopbackPorts: arg.excludeLoopbackPorts,
+                preValidatedTarget: arg.preValidatedTarget,
+                lookup: dnsLookup,
+                maxRedirects: 0,
             });
             const contentType = upstream.headers['content-type'] || null;
             stmtSetUpstream.run(upstream.status, contentType, job.id);
+            notifyJobWaiters(job);
             for await (const chunk of upstream.body) {
                 if (job.controller.signal.aborted) break;
                 if (!chunk || chunk.length === 0) continue;
@@ -455,7 +420,14 @@ function createModelJobs(opts = {}) {
                 const ok = ws.write(chunk);
                 job.bytesWritten += chunk.length;
                 notifyJobWaiters(job);
-                if (!ok) await once(ws, 'drain');
+                if (!ok) {
+                    try {
+                        await once(ws, 'drain', { signal: job.controller.signal });
+                    } catch (drainErr) {
+                        if (job.controller.signal.aborted) break;
+                        throw drainErr;
+                    }
+                }
             }
             if (writeError) throw writeError;
             if (job.controller.signal.aborted) {
@@ -484,27 +456,12 @@ function createModelJobs(opts = {}) {
     // (which carry the provider auth) are consumed here and never persisted.
     // Returns { jobId } or throws { httpStatus, message } style errors are
     // left to the route layer — this returns { error, status } instead.
-    function createJob(arg) {
+    async function createJob(arg) {
         const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
         if (!chatId) {
             return { error: 'chatId is required', httpStatus: 400 };
         }
         const targetUrl = typeof arg.targetUrl === 'string' ? arg.targetUrl.trim() : '';
-        let parsedTarget;
-        try {
-            parsedTarget = new URL(targetUrl);
-        } catch {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
-        if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
-        const hostNoBrackets = parsedTarget.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        if (hostNoBrackets === '169.254.169.254'
-            || hostNoBrackets === '::ffff:169.254.169.254'
-            || hostNoBrackets === '::ffff:a9fe:a9fe') {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
         // LLM generation requests are always POST with an optional pre-serialized
         // string body (jobFetch stringifies before sending) — reject anything else.
         const method = typeof arg.method === 'string' ? arg.method.toUpperCase() : 'POST';
@@ -514,16 +471,41 @@ function createModelJobs(opts = {}) {
         if (arg.body !== undefined && arg.body !== null && typeof arg.body !== 'string') {
             return { error: 'Body must be a string', httpStatus: 400 };
         }
+        const allowPrivateOrigins = getAllowedPrivateOrigins ? await getAllowedPrivateOrigins() : null;
+        const excludeLoopbackPorts = getExcludedLoopbackPorts ? getExcludedLoopbackPorts() : null;
+        let validatedTarget;
+        try {
+            validatedTarget = await validateOutboundTargetUrl(targetUrl, {
+                allowPrivateOrigins,
+                excludeLoopbackPorts,
+                ...(dnsLookup ? { lookup: dnsLookup } : {}),
+            });
+        } catch (err) {
+            return {
+                error: err?.code === 'SSRF_BLOCKED' ? err.message : 'Failed to resolve target URL',
+                httpStatus: err?.statusCode || 502,
+            };
+        }
+        const parsedTarget = validatedTarget.url;
         const kind = arg.kind === 'aux' ? 'aux' : 'main';
-        // Per-chat single-job guard — one active generation per chat, enforced
-        // server-side at creation time (design §3 "중단"). Main jobs only: aux
-        // side requests share the send's chat but are not generations.
+        const characterId = typeof arg.characterId === 'string' && arg.characterId.trim()
+            ? arg.characterId.trim().slice(0, 128)
+            : null;
+        // Per-chat + optional per-character single-job guard — one active main
+        // generation per character (and per chat), enforced server-side at
+        // creation time. Main jobs only: aux side requests never collide.
         if (kind === 'main') {
             const running = stmtRunningForChat.get(chatId);
             if (running) {
                 // jobId + generationId let the client tell "my own job from a
                 // retried send — reattach" apart from a real conflict.
-                return { error: 'A job is already running for this chat', httpStatus: 409, jobId: running.id, generationId: running.generation_id };
+                return { error: 'A job is already running for this chat', reason: 'chat', httpStatus: 409, jobId: running.id, chatId, generationId: running.generation_id };
+            }
+            if (characterId) {
+                const runningForChar = stmtRunningForCharacter.get(characterId);
+                if (runningForChar) {
+                    return { error: 'A job is already running for this character', reason: 'character', httpStatus: 409, jobId: runningForChar.id, chatId: runningForChar.chat_id, generationId: runningForChar.generation_id };
+                }
             }
         }
 
@@ -542,6 +524,7 @@ function createModelJobs(opts = {}) {
         stmtInsert.run(
             jobId,
             chatId,
+            characterId,
             typeof arg.generationId === 'string' ? arg.generationId : null,
             typeof arg.adapterKind === 'string' ? arg.adapterKind : null,
             typeof arg.model === 'string' ? arg.model.slice(0, 128) : null,
@@ -564,7 +547,10 @@ function createModelJobs(opts = {}) {
             method,
             headers: normalizeUpstreamHeaders(arg.headers),
             bodyBuffer,
-            timeoutMs: normalizeTimeoutMs(Number(arg.timeoutMs))
+            timeoutMs: normalizeTimeoutMs(Number(arg.timeoutMs)),
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget: validatedTarget,
         }).catch((err) => {
             // runJob finalizes its own errors; this only guards the guard.
             if (opts.logger) opts.logger.error('[model-jobs] runJob crashed', err);
@@ -691,19 +677,179 @@ function createModelJobs(opts = {}) {
         res.end();
     }
 
+    const modelJobWsServer = new WebSocketServer({ noServer: true });
+    const WS_MAX_BUFFERED_BYTES = 512 * 1024;
+
+    // WebSocket journal replay + live tail. Uses the browser/WebView's
+    // WebSocket pool instead of the 6-connection HTTP/1.1 pool so multiple
+    // characters can stream concurrently without starving /api/patch or cancel.
+    // Supports `?offset=N` on reconnect so resumed sockets skip already-read bytes.
+    async function streamJobWs(jobId, ws, { startOffset = 0 } = {}) {
+        let row = stmtGet.get(jobId);
+        if (!row) {
+            if (ws.readyState === 1) {
+                ws.send(JSON.stringify({ type: 'end', status: 'failed', error: 'Job not found' }));
+                ws.close(1008, 'Job not found');
+            }
+            return;
+        }
+        let clientGone = false;
+        let isAlive = true;
+        const onGone = () => { clientGone = true; };
+        ws.on('close', onGone);
+        ws.on('error', onGone);
+        ws.on('pong', () => { isAlive = true; });
+        const heartbeatTimer = setInterval(() => {
+            if (clientGone || ws.readyState !== 1) return;
+            if (!isAlive) {
+                clientGone = true;
+                try { ws.terminate(); } catch {}
+                return;
+            }
+            isAlive = false;
+            try {
+                ws.ping();
+                ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            } catch {}
+        }, wsHeartbeatMs);
+        heartbeatTimer.unref?.();
+
+        try {
+            while (!clientGone && ws.readyState === 1 && row && row.status === 'running' && row.upstream_status == null && activeJobs.has(jobId)) {
+                await waitForJobEvent(jobId, 25);
+                row = stmtGet.get(jobId);
+            }
+            if (clientGone || ws.readyState !== 1) return;
+            if (!row) {
+                ws.send(JSON.stringify({ type: 'end', status: 'failed', error: 'Job not found' }));
+                ws.close(1008, 'Job not found');
+                return;
+            }
+
+            ws.send(JSON.stringify({
+                type: 'headers',
+                jobId: row.id,
+                status: row.status,
+                upstreamStatus: row.upstream_status,
+                contentType: row.content_type || 'application/octet-stream',
+            }));
+
+            const filePath = journalPath(jobId);
+            let fh = null;
+            try {
+                fh = await fsp.open(filePath, 'r');
+            } catch {
+                fh = null;
+            }
+
+            if (fh) {
+                try {
+                    let offset = Number.isFinite(startOffset) && startOffset > 0 ? Math.floor(startOffset) : 0;
+                    let sawTerminal = false;
+                    while (!clientGone && ws.readyState === 1) {
+                        if (ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
+                            await sleep(25);
+                            continue;
+                        }
+                        const buf = Buffer.allocUnsafe(64 * 1024);
+                        const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+                        if (bytesRead > 0) {
+                            offset += bytesRead;
+                            ws.send(buf.subarray(0, bytesRead), { binary: true });
+                            continue;
+                        }
+                        if (sawTerminal) break;
+                        if (!activeJobs.has(jobId)) {
+                            sawTerminal = true;
+                            continue;
+                        }
+                        await waitForJobEvent(jobId);
+                    }
+                } finally {
+                    await fh.close();
+                }
+            }
+
+            if (clientGone || ws.readyState !== 1) return;
+            const finalRow = stmtGet.get(jobId);
+            ws.send(JSON.stringify({
+                type: 'end',
+                status: finalRow?.status ?? 'done',
+                error: finalRow?.error ?? undefined,
+            }));
+            ws.close(1000, 'done');
+        } finally {
+            clearInterval(heartbeatTimer);
+        }
+    }
+
+    async function handleWebSocketUpgrade(req, socket, head, { isAuthorized, isAllowedWsOrigin }) {
+        let reqUrl;
+        try {
+            reqUrl = new URL(req.url || '/', 'http://localhost');
+        } catch {
+            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+        const match = reqUrl.pathname.match(/^\/api\/model-jobs\/([^/]+)\/ws$/);
+        if (!match) return false;
+
+        if (req.headers.origin && typeof isAllowedWsOrigin === 'function' && !isAllowedWsOrigin(req)) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const rawHeaderAuth = req.headers['risu-auth'];
+        const auth = reqUrl.searchParams.get('risu-auth')
+            || (typeof rawHeaderAuth === 'string' ? rawHeaderAuth : Array.isArray(rawHeaderAuth) ? rawHeaderAuth[0] : '');
+        if (!await isAuthorized({ headers: { 'risu-auth': auth } })) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        let jobId;
+        try {
+            jobId = decodeURIComponent(match[1]);
+        } catch {
+            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+        if (!stmtGet.get(jobId)) {
+            socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const rawOffset = Number(reqUrl.searchParams.get('offset') ?? '0');
+        const startOffset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+
+        modelJobWsServer.handleUpgrade(req, socket, head, (ws) => {
+            void streamJobWs(jobId, ws, { startOffset }).catch((err) => {
+                if (opts.logger) opts.logger.error('[model-jobs] WS stream failed', err);
+                try { ws.close(1011, 'stream error'); } catch {}
+            });
+        });
+        return true;
+    }
+
     // Express wiring. `auth(req, res)` must behave like server.cjs
     // checkProxyAuth: send its own error response and return false on failure.
-    function registerRoutes(app, { auth }) {
+    function registerRoutes(app, { auth, checkSession, wsEnabled = false }) {
         const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
         app.post('/api/model-jobs', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
-            const result = createJob({
+            const result = await createJob({
                 targetUrl: req.body?.targetUrl,
                 method: req.body?.method,
                 headers: req.body?.headers,
                 body: req.body?.body,
                 chatId: req.body?.chatId,
+                characterId: req.body?.characterId,
                 generationId: req.body?.generationId,
                 adapterKind: req.body?.adapterKind,
                 model: req.body?.model,
@@ -716,10 +862,16 @@ function createModelJobs(opts = {}) {
                 timeoutMs: req.body?.timeoutMs
             });
             if (result.error) {
-                res.status(result.httpStatus).send({ error: result.error, jobId: result.jobId, generationId: result.generationId });
+                res.status(result.httpStatus).send({
+                    error: result.error,
+                    reason: result.reason,
+                    jobId: result.jobId,
+                    chatId: result.chatId,
+                    generationId: result.generationId,
+                });
                 return;
             }
-            res.send({ jobId: result.jobId });
+            res.send(wsEnabled ? { jobId: result.jobId, wsStream: true } : { jobId: result.jobId });
         }));
 
         app.get('/api/model-jobs', asyncHandler(async (req, res) => {
@@ -750,6 +902,7 @@ function createModelJobs(opts = {}) {
 
         app.post('/api/model-jobs/:id/claim', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
+            if (typeof checkSession === 'function' && !checkSession(req, res)) return;
             const result = claimJob(req.params.id);
             if (result.error) {
                 res.status(result.httpStatus).send({ error: result.error });
@@ -768,7 +921,16 @@ function createModelJobs(opts = {}) {
             res.send(result);
         }));
 
-        app.post('/api/pending-sends', asyncHandler(async (req, res) => {
+        const pendingSendLimiter = rateLimit({
+            windowMs: 30_000,
+            max: 30,
+            skipSuccessfulRequests: true,
+            standardHeaders: true,
+            legacyHeaders: false,
+            validate: { xForwardedForHeader: false },
+            message: { error: 'Too many failed requests. Please try again later.' },
+        });
+        app.post('/api/pending-sends', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             const result = registerPendingSend({
                 chatId: req.body?.chatId,
@@ -781,17 +943,33 @@ function createModelJobs(opts = {}) {
             res.send(result);
         }));
 
-        app.get('/api/pending-sends', asyncHandler(async (req, res) => {
+        app.get('/api/pending-sends', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send({ pendingSends: listPendingSends() });
         }));
 
-        app.delete('/api/pending-sends/:chatId', asyncHandler(async (req, res) => {
+        app.delete('/api/pending-sends/:chatId', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
         }));
 
-        app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {
+        app.delete('/api/pending-sends/:chatId/generations', pendingSendLimiter, asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
+                return res.status(400).send({ error: 'generationId is required' });
+            }
+            res.send(clearPendingSendGeneration(req.params.chatId, req.body.generationId));
+        }));
+
+        app.post('/api/pending-sends/:chatId/generations/claim', pendingSendLimiter, asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
+                return res.status(400).send({ error: 'generationId is required' });
+            }
+            res.send(claimPendingSend(req.params.chatId, req.body.generationId));
+        }));
+
+        app.post('/api/pending-sends/:chatId/claim', pendingSendLimiter, asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(claimPendingSend(req.params.chatId));
         }));
@@ -814,6 +992,8 @@ function createModelJobs(opts = {}) {
         claimJob,
         deleteJob,
         streamJob,
+        streamJobWs,
+        handleWebSocketUpgrade,
         registerPendingSend,
         clearPendingSend,
         claimPendingSend,

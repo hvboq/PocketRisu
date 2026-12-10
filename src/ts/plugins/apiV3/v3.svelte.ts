@@ -23,8 +23,8 @@ import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
 import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
-import { endAllGenerations } from "src/ts/process/generationState";
-import { sendChat as processSendChat, doingChat } from "src/ts/process/index.svelte";
+import { chatGenKey, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
+import { sendChat as processSendChat } from "src/ts/process/index.svelte";
 import { processScriptFull, type ScriptMode } from "src/ts/process/scripts";
 import { getModelInfo } from "src/ts/model/modellist";
 import type { ModelModeExtended } from "src/ts/process/request/shared";
@@ -33,7 +33,7 @@ import type { OpenAIChat } from "src/ts/process/index.svelte";
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
 import { PLUGIN_CUSTOM_STORAGE_KEY, wantsFullPluginStorage } from "../pluginDbProxy";
-import { assertPluginUrlAllowed } from "../pluginUrlGuard";
+import { assertPluginUrlAllowed, getPluginAllowedLocalOrigins } from "../pluginUrlGuard";
 import { createInlayFromData } from "src/ts/process/files/inlays";
 import {
     registerTTSPreprocessor,
@@ -716,12 +716,15 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         logPlugin: plugin.name,
         omitCredentials: true,
     })
+    const getPluginUrlPolicy = () => ({
+        allowPrivateOrigins: getPluginAllowedLocalOrigins(DBState.db),
+    })
     return {
 
         //Old APIs from v2.1
         risuFetch: (url, options) => {
             console.error(`[DEPRECATION WARNING] risuFetch is deprecated and will be removed in future versions. Please use nativeFetch instead.`)
-            assertPluginUrlAllowed(url);
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy());
 
             //scan headers
             const headers = options?.headers || {};
@@ -733,7 +736,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             return oldApis.risuFetch(url, withPluginName(options));
         },
         nativeFetch: (url, options) => {
-            assertPluginUrlAllowed(url);
+            assertPluginUrlAllowed(url, undefined, getPluginUrlPolicy());
 
             //scan headers
             const headers = options?.headers || {};
@@ -1536,18 +1539,6 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 throw new Error("Message must be a string");
             }
 
-            if(get(doingChat)){
-                throw new Error("A chat is already in progress");
-            }
-
-            // The model the main request would go to: a plugin provider there
-            // (global or slot-pinned) is blocked; a ModelPreset main is not.
-            const mainModelId = resolveClassicModelId(getCurrentChat(), 'model')
-            if(mainModelId && getModelInfo(mainModelId).id.startsWith('pluginmodel:::')){
-                // Executing plugin provider is block because it can be used for loopholes for ipc right now.
-                throw new Error("Sending chat with plugin-based model is currently blocked");
-            }
-
             const charId = get(selectedCharID);
             const char = DBState.db.characters[charId];
             if(!char){
@@ -1559,6 +1550,19 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 throw new Error("No active chat found");
             }
 
+            const genKey = chatGenKey(chat.id);
+            if(isChatGenerating(genKey) || isCharacterGenerating(char.chaId)){
+                throw new Error("A chat is already in progress");
+            }
+
+            // The model the main request would go to: a plugin provider there
+            // (global or slot-pinned) is blocked; a ModelPreset main is not.
+            const mainModelId = resolveClassicModelId(chat, 'model')
+            if(mainModelId && getModelInfo(mainModelId).id.startsWith('pluginmodel:::')){
+                // Executing plugin provider is block because it can be used for loopholes for ipc right now.
+                throw new Error("Sending chat with plugin-based model is currently blocked");
+            }
+
             if(message){
                 chat.message.push({
                     role: 'user',
@@ -1567,15 +1571,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 });
             }
 
-            try {
-                await processSendChat(-1, {});
-            } finally {
-                // Plugin API path does not pass through the UI unlock logic,
-                // so release doingChat here on both success and failure.
-                endAllGenerations();
-            }
-
-            return true;
+            return await processSendChat(-1, {
+                target: char.chaId && chat.id ? { chaId: char.chaId, chatId: chat.id } : undefined
+            });
         },
         addPluginChannelListener: (channelName: string, callback: Function) => {
             pluginChannel.set(plugin.name + channelName, callback);

@@ -17,6 +17,7 @@ const browserNavigator = navigator as BrowserNavigator
 export const isNodeServer: boolean = !!(globalThis as typeof globalThis & { __NODE__?: boolean }).__NODE__
 export const supportsPatchSync: boolean = !!(globalThis as typeof globalThis & { __PATCH_SYNC__?: boolean }).__PATCH_SYNC__
 export const isTauriDesktop: boolean = !!(globalThis as typeof globalThis & { __POCKETRISU_DESKTOP__?: boolean }).__POCKETRISU_DESKTOP__
+export const isTauriAndroid: boolean = !!(globalThis as typeof globalThis & { __POCKETRISU_ANDROID__?: boolean }).__POCKETRISU_ANDROID__
 export const isMobile: boolean = /Android|iPhone|iPad|iPod|webOS/i.test(browserNavigator.userAgent);
 
 export const isFirefox: boolean = browserNavigator.userAgent.includes("Firefox")
@@ -136,6 +137,14 @@ export const isInStandaloneMode =
     window.matchMedia("(display-mode: standalone)").matches ||
     !!browserNavigator.standalone ||
     document.referrer.includes("android-app://");
+
+export function openTauriBackendSetup(): void {
+    if (!isTauriDesktop || typeof window === "undefined") {
+        return;
+    }
+    (globalThis as typeof globalThis & { __POCKETRISU_DESKTOP_NAVIGATING__?: boolean }).__POCKETRISU_DESKTOP_NAVIGATING__ = true;
+    window.location.assign("/?open_setup=1");
+}
 
 export function reloadApp(opts?: { clearSearch?: boolean }): void {
     (globalThis as typeof globalThis & { __POCKETRISU_DESKTOP_NAVIGATING__?: boolean }).__POCKETRISU_DESKTOP_NAVIGATING__ = true;

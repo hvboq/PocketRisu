@@ -11,7 +11,7 @@ const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkS
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
-const rateLimit = require('express-rate-limit')
+const { rateLimit } = require('express-rate-limit')
 const { WebSocketServer } = require('ws')
 const Vips = require('wasm-vips')
 let _vipsPromise = null
@@ -44,6 +44,10 @@ const {
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
+    isAlwaysBlockedMetadataOrLinkLocalHost,
+    extractConfiguredLocalOrigins,
+    validateOutboundTargetUrl,
+    requestSafeUpstreamStream,
 } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
@@ -66,7 +70,50 @@ const { Readable, Transform } = require('stream');
 const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 let activeHttpServer = null;
 let activeHttpsMode = false;
+let activeServerPort = Number(process.env.PORT) || 6001;
+let activeBoundHost = process.env.HOST ? process.env.HOST.trim() : '';
 let shuttingDown = false;
+
+function getLocalLanUrls(port, isHttps, boundHost) {
+    const normalizedHost = String(boundHost || '').trim();
+    const scheme = isHttps ? 'https' : 'http';
+    if (
+        normalizedHost === '127.0.0.1' ||
+        normalizedHost === 'localhost' ||
+        normalizedHost === '::1' ||
+        normalizedHost === '::ffff:127.0.0.1'
+    ) {
+        return [];
+    }
+    if (normalizedHost && normalizedHost !== '0.0.0.0' && normalizedHost !== '::') {
+        const formattedHost = normalizedHost.includes(':') && !normalizedHost.startsWith('[')
+            ? `[${normalizedHost}]`
+            : normalizedHost;
+        return [`${scheme}://${formattedHost}:${port}`];
+    }
+    const seen = new Set();
+    const urls = [];
+    let interfaces = {};
+    try {
+        interfaces = os.networkInterfaces() || {};
+    } catch {
+        return [];
+    }
+    for (const entries of Object.values(interfaces)) {
+        if (!Array.isArray(entries)) continue;
+        for (const iface of entries) {
+            if (!iface || iface.internal) continue;
+            if ((iface.family === 'IPv4' || iface.family === 4) && iface.address) {
+                const url = `${scheme}://${iface.address}:${port}`;
+                if (!seen.has(url)) {
+                    seen.add(url);
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    return urls;
+}
 
 // Install process-level error handlers before any other init so early crashes get logged.
 installProcessHandlers();
@@ -107,7 +154,65 @@ function computeBufferEtag(buffer) {
 }
 
 function computeDatabaseEtagFromObject(databaseObject) {
-    return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
+    // Patch hashes can match when nested settings swap values. Full writes
+    // must compare the revision of the serialized client view.
+    return computeBufferEtag(encodeRisuSaveLegacy(databaseObject));
+}
+
+function isLoopbackSocket(req) {
+    const addr = String(req?.socket?.remoteAddress || '');
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function isSameHostBrowserRequest(req) {
+    const site = req.headers?.['sec-fetch-site'];
+    if (typeof site === 'string' && site.toLowerCase() === 'cross-site') {
+        return false;
+    }
+    const origin = req.headers?.origin;
+    if (typeof origin === 'string' && origin.trim() !== '') {
+        const reqHost = String(req.headers?.host || '').toLowerCase();
+        if (!reqHost) return false;
+        try {
+            const parsedOrigin = new URL(origin);
+            if (parsedOrigin.host.toLowerCase() !== reqHost) {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+    }
+    return true;
+}
+
+const longUploadStateByServer = new WeakMap();
+function beginLongUploadTimeout(req) {
+    const httpServer = req?.socket?.server;
+    req.socket?.setTimeout(0);
+    req.socket?.setKeepAlive(true, 30_000);
+    if (httpServer) {
+        let state = longUploadStateByServer.get(httpServer);
+        if (!state) {
+            state = { count: 0, prevRequestTimeout: httpServer.requestTimeout };
+            longUploadStateByServer.set(httpServer, state);
+            httpServer.requestTimeout = 0;
+        }
+        state.count++;
+    }
+    return httpServer;
+}
+
+function endLongUploadTimeout(httpServer) {
+    if (!httpServer) return;
+    const state = longUploadStateByServer.get(httpServer);
+    if (!state) return;
+    state.count = Math.max(0, state.count - 1);
+    if (state.count === 0) {
+        longUploadStateByServer.delete(httpServer);
+        if (state.prevRequestTimeout !== undefined) {
+            httpServer.requestTimeout = state.prevRequestTimeout;
+        }
+    }
 }
 
 // Per-root-key and per-character hashes of a client-view database, in the
@@ -2095,7 +2200,7 @@ async function fetchLatestRelease(lang) {
 // Sessions are persisted to disk so they survive server restarts.
 const SESSION_FILE = path.join(process.cwd(), 'save', '__sessions')
 const sessions = new Map() // token → expiresAt (ms)
-const MAX_SESSIONS = 64
+const MAX_SESSIONS = 256
 
 function loadSessions() {
     try {
@@ -2472,14 +2577,35 @@ function decodeHexMappedIpv4(mapped) {
     return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
+function getServerLoopbackPorts() {
+    const ports = new Set();
+    const addr = activeHttpServer?.address?.();
+    if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
+        ports.add(addr.port);
+    }
+    return ports;
+}
+
+async function getTrustedLocalNetworkOrigins() {
+    if (!dbCache[DB_HEX_KEY]) {
+        await queueStorageOperation(() => loadDbCacheIfMissing());
+    }
+    return extractConfiguredLocalOrigins(dbCache[DB_HEX_KEY], {
+        excludeLoopbackPorts: getServerLoopbackPorts(),
+    });
+}
+
 function isLocalNetworkHost(hostname) {
     if (typeof hostname !== 'string' || hostname.trim() === '') {
+        return false;
+    }
+    if (isAlwaysBlockedMetadataOrLinkLocalHost(hostname)) {
         return false;
     }
     const bare = hostname.startsWith('[') && hostname.endsWith(']')
         ? hostname.slice(1, -1)
         : hostname;
-    const normalizedHost = bare.toLowerCase().replace(/\.$/, '').split('%')[0];
+    const normalizedHost = bare.toLowerCase().replace(/\.+$/, '').split('%')[0];
     if (normalizedHost === 'localhost' || normalizedHost === '::1' || normalizedHost.endsWith('.local')) {
         return true;
     }
@@ -2505,9 +2631,6 @@ function isLocalNetworkHost(hostname) {
             return dotted !== null && isPrivateIPv4Host(dotted);
         }
         if (normalizedHost.startsWith('fc') || normalizedHost.startsWith('fd')) {
-            return true;
-        }
-        if (/^fe[89ab]/.test(normalizedHost)) {
             return true;
         }
         return normalizedHost === '::1';
@@ -2565,71 +2688,24 @@ function normalizeHeartbeatSec(heartbeatSec) {
 
 // --- Proxy Stream: native HTTP request to local target ---
 
-function requestLocalTargetStream(targetUrl, arg) {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(targetUrl);
-        const client = parsedUrl.protocol === 'https:' ? https : http;
-        const headers = normalizeForwardHeaders(arg.headers);
-        if (!headers['host']) {
-            headers['host'] = parsedUrl.host;
-        }
-        if (arg.bodyBuffer && !headers['content-length']) {
-            headers['content-length'] = String(arg.bodyBuffer.length);
-        }
-
-        let settled = false;
-        let cleanupAbort = () => {};
-        const finishReject = (error) => {
-            if (settled) return;
-            settled = true;
-            cleanupAbort();
-            reject(error);
-        };
-
-        const req = client.request(parsedUrl, {
-            method: arg.method,
-            headers
-        }, (res) => {
-            if (settled) {
-                res.destroy();
-                return;
-            }
-            settled = true;
-            cleanupAbort();
-            resolve({
-                status: res.statusCode || 502,
-                headers: normalizeProxyResponseHeaders(res.headers),
-                body: res
-            });
-        });
-
-        req.on('error', (error) => {
-            finishReject(error);
-        });
-
-        req.setTimeout(arg.timeoutMs, () => {
-            req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
-        });
-
-        if (arg.signal) {
-            const onAbort = () => {
-                const abortError = new Error('Proxy stream job aborted');
-                abortError.name = 'AbortError';
-                req.destroy(abortError);
-            };
-            if (arg.signal.aborted) {
-                onAbort();
-                return;
-            }
-            arg.signal.addEventListener('abort', onAbort, { once: true });
-            cleanupAbort = () => arg.signal.removeEventListener('abort', onAbort);
-        }
-
-        if (arg.bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
-            req.write(arg.bodyBuffer);
-        }
-        req.end();
+async function requestLocalTargetStream(targetUrl, arg) {
+    const upstream = await requestSafeUpstreamStream(targetUrl, {
+        method: arg.method,
+        headers: normalizeForwardHeaders(arg.headers),
+        bodyBuffer: arg.bodyBuffer,
+        timeoutMs: arg.timeoutMs,
+        signal: arg.signal,
+        allowPrivateOrigins: arg.allowPrivateOrigins,
+        excludeLoopbackPorts: arg.excludeLoopbackPorts,
+        preValidatedTarget: arg.preValidatedTarget,
+        maxRedirects: 0,
+        abortMessage: 'Proxy stream job aborted',
     });
+    return {
+        status: upstream.status,
+        headers: normalizeProxyResponseHeaders(upstream.headers),
+        body: upstream.body,
+    };
 }
 
 // --- Proxy Stream: job lifecycle ---
@@ -2716,7 +2792,10 @@ async function runProxyStreamJob(job, arg) {
             headers,
             bodyBuffer,
             timeoutMs: job.timeoutMs,
-            signal: job.abortController.signal
+            signal: job.abortController.signal,
+            allowPrivateOrigins: arg.allowPrivateOrigins,
+            excludeLoopbackPorts: arg.excludeLoopbackPorts,
+            preValidatedTarget: arg.preValidatedTarget,
         });
 
         const filteredHeaders = {};
@@ -2753,7 +2832,20 @@ function setupProxyStreamWebSocket(server) {
     server.on('upgrade', async (req, socket, head) => {
         try {
             const reqUrl = new URL(req.url || '/', 'http://localhost');
+            if (reqUrl.pathname.startsWith('/api/model-jobs/') && reqUrl.pathname.endsWith('/ws')) {
+                const handled = await modelJobs.handleWebSocketUpgrade(req, socket, head, {
+                    isAuthorized: isAuthorizedProxyRequest,
+                    isAllowedWsOrigin: isSameHostBrowserRequest,
+                });
+                if (!handled) socket.destroy();
+                return;
+            }
             if (!reqUrl.pathname.startsWith('/proxy-stream-jobs/') || !reqUrl.pathname.endsWith('/ws')) {
+                socket.destroy();
+                return;
+            }
+            if (!isSameHostBrowserRequest(req)) {
+                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
                 socket.destroy();
                 return;
             }
@@ -2798,10 +2890,21 @@ function setupProxyStreamWebSocket(server) {
         job.pendingEvents = [];
         job.pendingBytes = 0;
 
+        let isAlive = true;
+        ws.on('pong', () => { isAlive = true; });
         const pingTimer = setInterval(() => {
             if (ws.readyState !== ws.OPEN) return;
-            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            if (!isAlive) {
+                try { ws.terminate(); } catch {}
+                return;
+            }
+            isAlive = false;
+            try {
+                ws.ping();
+                ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            } catch {}
         }, job.heartbeatSec * 1000);
+        pingTimer.unref?.();
 
         ws.on('close', () => {
             clearInterval(pingTimer);
@@ -3607,32 +3710,55 @@ function parseProxyTargetUrl(req) {
     return { url: rawUrl, parsed };
 }
 
+const PROXY_MAX_REDIRECTS = 5;
+const PROXY_STRIP_RESPONSE_HEADERS = new Set([
+    'content-security-policy',
+    'content-security-policy-report-only',
+    'clear-site-data',
+    'set-cookie',
+    'expires',
+    'cdn-cache-control',
+    'cloudflare-cdn-cache-control',
+    'surrogate-control',
+    'edge-control',
+    'x-accel-expires',
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+]);
+
 function sendProxyResponseHeaders(originalResponse, res) {
-    const head = new Headers(originalResponse.headers);
-    head.delete('content-security-policy');
-    head.delete('content-security-policy-report-only');
-    head.delete('clear-site-data');
-    head.delete('set-cookie');
+    const rawHeaders = originalResponse.headers || {};
+    const connRaw = rawHeaders.connection;
+    const connTokens = new Set();
+    if (connRaw) {
+        const joined = Array.isArray(connRaw) ? connRaw.join(',') : String(connRaw);
+        for (const token of joined.split(',')) {
+            const clean = token.trim().toLowerCase();
+            if (clean) connTokens.add(clean);
+        }
+    }
+    const isNullBodyStatus = originalResponse.status === 204 || originalResponse.status === 304;
+    for (const [k, v] of Object.entries(rawHeaders)) {
+        if (v === undefined) continue;
+        const lower = k.toLowerCase();
+        if (PROXY_STRIP_RESPONSE_HEADERS.has(lower) || connTokens.has(lower)) {
+            continue;
+        }
+        if (isNullBodyStatus && (lower === 'content-length' || lower === 'content-encoding')) {
+            continue;
+        }
+        res.setHeader(k, v);
+    }
     // Targets picked by the risu-url header all share the /proxy(2) URL, so
     // no cache (browser or CDN) may store a relay response for reuse, and
     // upstream cache headers (Expires, CDN-only ones) must not override that.
-    head.set('Cache-Control', 'private, no-store');
-    head.delete('Expires');
-    head.delete('CDN-Cache-Control');
-    head.delete('Cloudflare-CDN-Cache-Control');
-    head.delete('Surrogate-Control');
-    head.delete('Edge-Control');
-    head.delete('X-Accel-Expires');
-    head.delete('Content-Encoding');
-    // Node's fetch already decompressed the body, so the upstream
-    // (compressed) Content-Length no longer matches and would truncate the
-    // response. Drop it and let the body stream out chunked.
-    head.delete('Content-Length');
-    const headObj = {};
-    for (const [k, v] of head) {
-        headObj[k] = v;
-    }
-    res.header(headObj);
+    res.setHeader('Cache-Control', 'private, no-store');
     res.status(originalResponse.status);
 }
 
@@ -3642,40 +3768,40 @@ function isAllowedServerRegisterHost(hostname) {
         || h.endsWith('.risuai.xyz') || h.endsWith('.sionyw.com');
 }
 
-function isBlockedProxyMetadataHost(hostname) {
-    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
-    return h === '169.254.169.254'
-        || h === '::ffff:169.254.169.254'
-        || h === '::ffff:a9fe:a9fe'
-        || h === 'metadata.google.internal';
-}
-
 const reverseProxyFunc = async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
     }
-    const { url: urlParam, parsed: parsedTargetUrl, error: urlError } = parseProxyTargetUrl(req);
+    const { url: urlParam, error: urlError } = parseProxyTargetUrl(req);
     if (urlError) {
         res.status(400).send({
             error: urlError
         });
         return;
     }
-    if (isBlockedProxyMetadataHost(parsedTargetUrl.hostname)) {
-        return res.status(400).send({ error: 'Disallowed target URL' });
-    }
+    // Policy separation:
+    // - /proxy always denies loopback/private/local targets (default-deny).
+    // - /proxy2 only permits loopback/private targets when the user's persisted
+    //   database.bin explicitly enables Local Network Mode AND the target
+    //   origin matches a user-configured local endpoint.
+    // - Cloud metadata hosts/IPs and link-local addresses are ALWAYS blocked.
+    const isProxy2 = req.path === '/proxy2';
+    const allowPrivateOrigins = isProxy2 ? await getTrustedLocalNetworkOrigins() : null;
+    const excludeLoopbackPorts = getServerLoopbackPorts();
 
-    let rawHeader;
-    if (req.headers['risu-header']) {
-        try {
-            rawHeader = JSON.parse(decodeURIComponent(req.headers['risu-header']));
-        } catch {
-            return res.status(400).send({ error: 'Invalid risu-header' });
+    let preValidatedTarget;
+    try {
+        preValidatedTarget = await validateOutboundTargetUrl(urlParam, {
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+        });
+    } catch (err) {
+        if (err?.statusCode === 400 || err?.statusCode === 502) {
+            return res.status(err.statusCode).send({ error: err.message });
         }
-    } else {
-        rawHeader = req.headers;
+        logger.error(`[Proxy] ${req.method} ${urlParam}`, err);
+        return res.status(502).send({ error: 'Failed to resolve proxy target host' });
     }
-    const header = normalizeForwardHeaders(rawHeader);
 
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
@@ -3708,34 +3834,42 @@ const reverseProxyFunc = async (req, res, next) => {
                 header['authorization'] = `Bearer ${authCode}`;
             }
         }
-        let requestBody = undefined;
+        let requestBodyBuffer = undefined;
         if (req.method !== 'GET' && req.method !== 'HEAD') {
-            if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
-                requestBody = req.body;
-            }
-            else if (req.body !== undefined) {
-                requestBody = JSON.stringify(req.body);
+            if (Buffer.isBuffer(req.body)) {
+                requestBodyBuffer = req.body;
+            } else if (typeof req.body === 'string') {
+                requestBodyBuffer = Buffer.from(req.body, 'utf-8');
+            } else if (req.body !== undefined) {
+                requestBodyBuffer = Buffer.from(JSON.stringify(req.body), 'utf-8');
             }
         }
-        // make request to original server
-        originalResponse = await fetch(urlParam, {
+        // Make request with pinned DNS lookup and per-hop SSRF-validated redirects.
+        originalResponse = await requestSafeUpstreamStream(urlParam, {
             method: req.method,
             headers: header,
-            body: requestBody,
-            signal: idle.signal
+            bodyBuffer: requestBodyBuffer,
+            signal: idle.signal,
+            maxRedirects: PROXY_MAX_REDIRECTS,
+            rejectRedirects: req.headers['risu-redirect'] === 'manual',
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget,
+            abortMessage: 'Proxy request aborted',
         });
         sendProxyResponseHeaders(originalResponse, res);
-        // send response body to client (204/304 responses have null body)
-        if (originalResponse.body) {
-            await pipeline(originalResponse.body, idle.transform(), res);
-        } else {
+        // Send response body to client (204/304/HEAD responses have null body).
+        if (originalResponse.status === 204 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
+            originalResponse.body?.resume?.();
             res.end();
+        } else {
+            await pipeline(originalResponse.body, idle.transform(), res);
         }
     }
     catch (err) {
-        if (err?.statusCode === 400) {
+        if (err?.statusCode === 400 || err?.statusCode === 502) {
             if (!res.headersSent) {
-                res.status(400).send({ error: err.message });
+                res.status(err.statusCode).send({ error: err.message });
             }
             return;
         }
@@ -3950,6 +4084,18 @@ app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
             res.status(400).send({ error: 'Invalid target URL. Only local/private network http(s) endpoints are allowed.' });
             return;
         }
+        const allowPrivateOrigins = await getTrustedLocalNetworkOrigins();
+        const excludeLoopbackPorts = getServerLoopbackPorts();
+        let preValidatedTarget;
+        try {
+            preValidatedTarget = await validateOutboundTargetUrl(url, {
+                allowPrivateOrigins,
+                excludeLoopbackPorts,
+            });
+        } catch (err) {
+            res.status(err?.statusCode || 400).send({ error: err?.message || 'Disallowed target URL' });
+            return;
+        }
 
         const method = typeof req.body?.method === 'string' ? req.body.method.toUpperCase() : 'POST';
         if (!['POST', 'GET', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
@@ -3978,7 +4124,10 @@ app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
             headers,
             method,
             bodyBase64,
-            clientIp: req.ip
+            clientIp: req.ip,
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget,
         });
 
     res.send({
@@ -4008,8 +4157,17 @@ app.delete('/proxy-stream-jobs/:jobId', asyncRoute(async (req, res) => {
 // that disconnects mid-generation can recover the response. All logic lives
 // in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
 const { createModelJobs } = require('./model-jobs.cjs');
-const modelJobs = createModelJobs({ saveDir: savePath, logger });
-modelJobs.registerRoutes(app, { auth: checkProxyAuth });
+const modelJobs = createModelJobs({
+    saveDir: savePath,
+    logger,
+    getAllowedPrivateOrigins: getTrustedLocalNetworkOrigins,
+    getExcludedLoopbackPorts: getServerLoopbackPorts,
+});
+modelJobs.registerRoutes(app, {
+    auth: checkProxyAuth,
+    checkSession: (req, res) => checkActiveSession(req, res, { changesData: false }),
+    wsEnabled: true,
+});
 
 // app.get('/api/password', async(req, res)=> {
 //     if(password === ''){
@@ -4063,7 +4221,12 @@ app.post('/api/login', loginRouteLimiter, asyncRoute(async (req, res) => {
 // NodeOnly: token refresh endpoint (pairs with server-side JWT)
 app.post('/api/token/refresh', refreshRouteLimiter, asyncRoute(async (req, res) => {
     res.setHeader('cache-control', 'no-store');
-    if (!await checkAuth(req, res, false, {allowExpired: true})) return
+    const sessionToken = parseSessionCookie(req);
+    const hasValidSession = Boolean(sessionToken && (sessions.get(sessionToken) ?? 0) > Date.now());
+    if (!await checkAuth(req, res, false, {
+        allowExpired: true,
+        maxExpiredAgeSec: hasValidSession ? 7 * 24 * 60 * 60 : 15 * 60,
+    })) return
     res.json({ token: createServerJwt() })
 }))
 
@@ -4110,19 +4273,27 @@ app.post('/api/session', asyncRoute(async (req, res) => {
         if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
         console.log('[Session] Session boot registered')
     }
-    const token = nodeCrypto.randomBytes(32).toString('hex')
-    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
     const now = Date.now()
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000
     for (const [t, exp] of sessions) {
         if (exp < now) sessions.delete(t)
     }
-    while (sessions.size >= MAX_SESSIONS) {
-        sessions.delete(sessions.keys().next().value)
+    const existingToken = parseSessionCookie(req)
+    let token = existingToken && (sessions.get(existingToken) ?? 0) > now ? existingToken : null
+    if (token) {
+        sessions.delete(token)
+    } else {
+        token = nodeCrypto.randomBytes(32).toString('hex')
+        while (sessions.size >= MAX_SESSIONS) {
+            sessions.delete(sessions.keys().next().value)
+        }
     }
     sessions.set(token, expiresAt)
     saveSessions()
     const maxAge = 7 * 24 * 60 * 60 // seconds
-    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+    const forwardedHttps = isLoopbackSocket(req)
+        && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+    const isHttps = req.secure || activeHttpsMode || forwardedHttps
     const secureFlag = isHttps ? '; Secure' : ''
     res.setHeader('Set-Cookie', `risu-session=${token}; HttpOnly; SameSite=Strict${secureFlag}; Max-Age=${maxAge}; Path=/`)
     res.json({ ok: true })
@@ -4461,10 +4632,13 @@ app.get('/api/read', async (req, res, next) => {
             if (!dbCache[filePath]) {
                 return res.send();
             }
-            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
-            dbEtag = computeBufferEtag(value);
-            if (req.headers['if-none-match'] === dbEtag) {
+            if (dbEtag && req.headers['if-none-match'] === dbEtag) {
                 return res.status(304).end();
+            }
+            const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+            if (!dbEtag) {
+                dbEtag = computeBufferEtag(value);
+                if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
             }
             res.setHeader('x-db-etag', dbEtag);
             res.setHeader('Content-Type', 'application/octet-stream');
@@ -4725,7 +4899,7 @@ app.post('/api/write', async (req, res, next) => {
                 // not slip through that window, so derive it from the current
                 // client view when the writer sent a precondition.
                 if (ifMatch && !dbEtag && (await loadDbCacheIfMissing())) {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+                    dbEtag = computeDatabaseEtagFromObject(dbCache[DB_HEX_KEY]);
                 }
                 if (ifMatch && dbEtag && ifMatch !== dbEtag) {
                     res.status(409).send({
@@ -4936,6 +5110,9 @@ app.post('/api/write', async (req, res, next) => {
 // device, so gating it on the write lock made a phone going to background
 // steal (or trip over) the lock without any user action.
 app.post('/api/db/flush', sessionAuthMiddleware, async (req, res, next) => {
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' });
+    }
     if (importInProgress) {
         return res.status(409).json({ error: 'Another import is already in progress' });
     }
@@ -5032,7 +5209,7 @@ app.post('/api/patch', async (req, res, next) => {
                 );
                 let currentEtag;
                 try {
-                    currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                     dbEtag = currentEtag;
                 } catch {}
                 res.status(409).send({
@@ -5053,7 +5230,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected ${partition.rejected.length} plugin-storage op(s) (client must full-write): ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5087,7 +5264,7 @@ app.post('/api/patch', async (req, res, next) => {
                 if (decodedKey === 'database/database.bin') {
                     // Encode failure must not upgrade this 409 into a 500.
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     try {
@@ -5140,7 +5317,7 @@ app.post('/api/patch', async (req, res, next) => {
             if (Array.isArray(patch) && patch.length === 0) {
                 applyPluginKvOps();
                 if (pluginKvOps.length > 0 && decodedKey === 'database/database.bin') {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    dbEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                 }
                 const emptyPayload = {
                     success: true,
@@ -5193,7 +5370,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${manifestLosses.length} owner(s) would lose their asset manifest: ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5216,7 +5393,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${archiveConflict}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5272,7 +5449,7 @@ app.post('/api/patch', async (req, res, next) => {
             // Update ETag after successful patch (based on stripped version)
             patchStage = 'etag';
             if (decodedKey === 'database/database.bin') {
-                dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                dbEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
             }
             timings.etagMs = lap();
             timings.totalMs = Math.round(performance.now() - patchStartedAt);
@@ -5406,7 +5583,7 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             // The client view changed, so a full write carrying the
             // pre-edit etag must conflict instead of reconciling its stale
             // inline asset list over this manifest revision.
-            dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(nextDatabase)));
+            dbEtag = computeDatabaseEtagFromObject(nextDatabase);
             scheduleDatabasePersist('asset-manifest');
             return enriched;
         });
@@ -5823,6 +6000,7 @@ app.get('/api/backup/export', async (req, res, next) => {
         res.setHeader('content-disposition', `attachment; filename="${filenameBase}-${Date.now()}${filenameSuffix}.bin"`);
         res.setHeader('content-length', totalBytes);
         res.setHeader('x-risu-backup-assets', namespacedEntries.length);
+        res.flushHeaders();
 
         let closed = false;
         res.once('close', () => { closed = true; });
@@ -5920,11 +6098,7 @@ app.post('/api/backup/import', async (req, res, next) => {
     // when the upload is cut off (client abort, rejection mid-stream) the
     // finally block runs after req.socket was detached, and reading
     // req.socket.server there threw and took the whole process down.
-    const httpServer = req.socket.server;
-    const prevRequestTimeout = httpServer?.requestTimeout;
-    req.socket.setTimeout(0);
-    req.socket.setKeepAlive(true);
-    if (httpServer) httpServer.requestTimeout = 0;
+    const httpServer = beginLongUploadTimeout(req);
 
     // NDJSON streaming keeps the response socket alive during long
     // post-upload work (WAL checkpoint, cold-storage migration). Without it
@@ -6004,9 +6178,7 @@ app.post('/api/backup/import', async (req, res, next) => {
         stall.stop();
         importInProgress = false;
         res.locals.endSessionWrite?.();
-        if (httpServer && prevRequestTimeout !== undefined) {
-            httpServer.requestTimeout = prevRequestTimeout;
-        }
+        endLongUploadTimeout(httpServer);
     }
 });
 
@@ -6963,12 +7135,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
     }
     importInProgress = true;
 
-    req.socket.setTimeout(0);
-    req.socket.setKeepAlive(true);
-    // Same as /api/backup/import: req.socket can be detached by the finally block.
-    const httpServer = req.socket.server;
-    const prevRequestTimeout = httpServer?.requestTimeout;
-    if (httpServer) httpServer.requestTimeout = 0;
+    const httpServer = beginLongUploadTimeout(req);
     const stall = watchUploadStall(req);
 
     try {
@@ -7064,9 +7231,7 @@ app.post('/api/migrate/save-folder/upload', async (req, res, next) => {
         stall.stop();
         importInProgress = false;
         res.locals.endSessionWrite?.();
-        if (httpServer && prevRequestTimeout !== undefined) {
-            httpServer.requestTimeout = prevRequestTimeout;
-        }
+        endLongUploadTimeout(httpServer);
     }
 });
 
@@ -9039,6 +9204,9 @@ const COMPRESS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp']);
 let inlayCompressInProgress = false;
 
 app.post('/api/inlays/compress', sessionAuthMiddleware, async (req, res) => {
+    if (!isSameHostBrowserRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected' });
+    }
     if (!checkActiveSession(req, res)) return;
     if (inlayCompressInProgress || importInProgress) {
         return res.status(409).json({ error: 'Inlay compression or import is already in progress' });
@@ -9630,11 +9798,13 @@ app.get('/api/tunnel/status', async (req, res) => {
         url: tunnelUrl,
         error: tunnelError,
         platform: process.platform,
+        lanUrls: getLocalLanUrls(activeServerPort, activeHttpsMode, activeBoundHost),
     });
 });
 
 app.post('/api/tunnel/start', async (req, res) => {
     if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     if (TUNNEL_DISABLED) return res.status(403).json({ error: 'Tunnel is disabled via RISU_TUNNEL_DISABLED' });
     if (tunnelStatus === 'running' || tunnelStatus === 'starting' || tunnelStatus === 'downloading') {
         return res.status(409).json({ error: 'Tunnel is already ' + tunnelStatus });
@@ -9732,6 +9902,7 @@ function startTunnelProcess(cfPath) {
 
 app.post('/api/tunnel/stop', async (req, res) => {
     if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res, { changesData: false })) return;
     stopTunnel();
     res.json({ status: 'off' });
 });
@@ -9787,6 +9958,9 @@ async function startServer() {
         await migrateInlaysToFilesystem();
         await migrateRemoteBlocksIfNeeded();
         const port = process.env.PORT || 6001;
+        const host = process.env.HOST ? process.env.HOST.trim() : '';
+        activeServerPort = Number(port) || 6001;
+        activeBoundHost = host;
         const httpsOptions = await getHttpsOptions();
         let server;
 
@@ -9794,22 +9968,33 @@ async function startServer() {
             // HTTPS
             activeHttpsMode = true;
             server = https.createServer(httpsOptions, app);
-            activeHttpServer = server;
-            setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
-                console.log("[Server] HTTPS server is running.");
-                console.log(`[Server] https://localhost:${port}/`);
-            });
         } else {
             // HTTP
             activeHttpsMode = false;
             server = http.createServer(app);
-            activeHttpServer = server;
-            setupProxyStreamWebSocket(server);
-            server.listen(port, () => {
-                console.log("[Server] HTTP server is running.");
-                console.log(`[Server] http://localhost:${port}/`);
-            });
+        }
+
+        activeHttpServer = server;
+        setupProxyStreamWebSocket(server);
+
+        const onListening = () => {
+            const addr = server.address();
+            if (addr && typeof addr === 'object' && addr.port) {
+                activeServerPort = addr.port;
+            }
+            const scheme = activeHttpsMode ? 'https' : 'http';
+            console.log(activeHttpsMode ? "[Server] HTTPS server is running." : "[Server] HTTP server is running.");
+            console.log(`[Server] ${scheme}://localhost:${activeServerPort}/`);
+            const lanUrls = getLocalLanUrls(activeServerPort, activeHttpsMode, activeBoundHost);
+            for (const u of lanUrls) {
+                console.log(`[Server] LAN: ${u}/`);
+            }
+        };
+
+        if (host) {
+            server.listen(port, host, onListening);
+        } else {
+            server.listen(port, onListening);
         }
     } catch (error) {
         logger.error('[Server] Failed to start server :', error);

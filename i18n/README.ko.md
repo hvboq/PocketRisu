@@ -38,6 +38,7 @@ PocketRisu는 PC나 개인 서버에 띄워두고, PC·태블릿·스마트폰 �
 
 ## 문서
 
+- [macOS·Windows·Android 클라이언트 연결 및 빌드 가이드](../src-tauri/README.md)
 - [설치 가이드](../docs/ko/install.md)
 - [RisuAI 데이터 이전 가이드](../docs/ko/migration.md)
 - [원격 접속 가이드](../docs/ko/remote.md)
