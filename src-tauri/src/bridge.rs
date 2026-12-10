@@ -245,7 +245,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         .no_deflate()
         .redirect(reqwest::redirect::Policy::none());
     if let Some(ref cert) = ca_cert {
-        client_builder = client_builder.add_root_certificate(cert.clone());
+        client_builder = client_builder.tls_certs_merge([cert.clone()]);
     }
     let proxy_client = client_builder
         .build()

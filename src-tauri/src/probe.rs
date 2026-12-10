@@ -86,7 +86,7 @@ pub fn build_probe_client_with_ca(
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(cert) = ca_cert {
-        builder = builder.add_root_certificate(cert);
+        builder = builder.tls_certs_merge([cert]);
     }
     builder
         .build()
