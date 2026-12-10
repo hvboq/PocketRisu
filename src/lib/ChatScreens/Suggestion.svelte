@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { requestChatData } from "src/ts/process/request/request";
-    import { doingChat, type OpenAIChat } from "../../ts/process/index.svelte";
-    import { syncDoingChat } from "../../ts/process/generationState";
-    import { setDatabase, type character, type Message, type Database } from "../../ts/storage/database.svelte";
+    import { type OpenAIChat } from "../../ts/process/index.svelte";
+    import { chatGenKey, generationStates } from "../../ts/process/generationState";
+    import { resolveSendTarget } from "../../ts/process/sendContext";
+    import { type character, type Message } from "../../ts/storage/database.svelte";
 	import { DBState } from 'src/ts/stores.svelte';
     import { selectedCharID } from "../../ts/stores.svelte";
     import { translate } from "src/ts/translator/translator";
@@ -28,74 +29,100 @@
     let abortController:AbortController;
     let chatPage:number = $state()
 
+    let currentCharObj = $derived($selectedCharID > -1 ? DBState.db.characters[$selectedCharID] : undefined)
+    let currentChatObj = $derived(currentCharObj?.chats?.[currentCharObj.chatPage])
+    let currentChatGenerating = $derived(!!currentChatObj && $generationStates.has(chatGenKey(currentChatObj.id)))
+
     const updateSuggestions = () => {
-        if($selectedCharID > -1 && !$doingChat) {
+        if($selectedCharID > -1 && !currentChatGenerating) {
             if(progressChatPage > 0 && progressChatPage != chatPage){
                 progress=false
                 abortController?.abort()
             }
             let currentChar = DBState.db.characters[$selectedCharID];
-            suggestMessages = currentChar?.chats[currentChar.chatPage].suggestMessages
+            suggestMessages = currentChar?.chats?.[currentChar.chatPage]?.suggestMessages
         }
     }
-    
 
-    const unsub = doingChat.subscribe(async (v) => {
-        if(v) {
-            progress=false
-            abortController?.abort()
-            suggestMessages = []
+    const generateSuggestions = () => {
+        if($selectedCharID < 0 || currentChatGenerating || (suggestMessages && suggestMessages.length > 0) || progress){
+            return
         }
-        if(!v && $selectedCharID > -1 && (!suggestMessages || suggestMessages.length === 0) && !progress){
-            let currentChar:character = DBState.db.characters[$selectedCharID];
-            let messages:Message[] = []
-            
-            messages = [...messages, ...currentChar.chats[currentChar.chatPage].message];
-            let lastMessages:Message[] = messages.slice(Math.max(messages.length - 10, 0));
-            if(lastMessages.length === 0)
-                return
-            const prompt = DBState.db.autoSuggestPrompt && DBState.db.autoSuggestPrompt.length > 0 ? DBState.db.autoSuggestPrompt : defaultAutoSuggestPrompt
-            let promptbody:OpenAIChat[] = [
-            {
-                role:'system',
-                content: replacePlaceholders(prompt, currentChar.name)
-            }
-            ,{
-                role: 'user', 
-                content: lastMessages.map(b=>(b.role==='char'? currentChar.name : getUserName())+":"+b.data).reduce((a,b)=>a+','+b)
-            }
+        let currentChar:character = DBState.db.characters[$selectedCharID];
+        const targetChat = currentChar?.chats?.[currentChar.chatPage];
+        if(!currentChar || !targetChat){
+            return
+        }
+        let messages:Message[] = [...targetChat.message];
+        let lastMessages:Message[] = messages.slice(Math.max(messages.length - 10, 0));
+        if(lastMessages.length === 0)
+            return
+        const prompt = DBState.db.autoSuggestPrompt && DBState.db.autoSuggestPrompt.length > 0 ? DBState.db.autoSuggestPrompt : defaultAutoSuggestPrompt
+        let promptbody:OpenAIChat[] = [
+        {
+            role:'system',
+            content: replacePlaceholders(prompt, currentChar.name)
+        }
+        ,{
+            role: 'user', 
+            content: lastMessages.map(b=>(b.role==='char'? currentChar.name : getUserName())+":"+b.data).reduce((a,b)=>a+','+b)
+        }
+        ]
+
+        if(DBState.db.subModel === "textgen_webui" || DBState.db.subModel === 'mancer' || DBState.db.subModel.startsWith('local_')){
+            promptbody = [
+                {
+                    role: 'system',
+                    content: replacePlaceholders(DBState.db.autoSuggestPrompt, currentChar.name)
+                },
+                ...lastMessages.map(({ role, data }) => ({
+                    role: role === "user" ? "user" as const : "assistant" as const,
+                    content: data,
+                })),
             ]
+        }
 
-            if(DBState.db.subModel === "textgen_webui" || DBState.db.subModel === 'mancer' || DBState.db.subModel.startsWith('local_')){
-                promptbody = [
-                    {
-                        role: 'system',
-                        content: replacePlaceholders(DBState.db.autoSuggestPrompt, currentChar.name)
-                    },
-                    ...lastMessages.map(({ role, data }) => ({
-                        role: role === "user" ? "user" as const : "assistant" as const,
-                        content: data,
-                    })),
-                ]
-            }
-
-            progress = true
-            progressChatPage = chatPage
-            abortController = new AbortController()
-            requestChatData({
-                formated: promptbody,
-                bias: {},
-                currentChar : currentChar as character
-            }, 'submodel', abortController.signal).then(rq2=>{
-                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress){
-                    var suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
-                    const db:Database = DBState.db;
-                    db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
+        const capturedChaId = currentChar.chaId
+        const capturedChatId = targetChat.id
+        progress = true
+        progressChatPage = chatPage
+        abortController = new AbortController()
+        requestChatData({
+            formated: promptbody,
+            bias: {},
+            currentChar: currentChar as character,
+            targetChat,
+        }, 'submodel', abortController.signal).then(rq2=>{
+            if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress){
+                var suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
+                const target = capturedChaId && capturedChatId
+                    ? resolveSendTarget({ chaId: capturedChaId, chatId: capturedChatId })
+                    : null
+                if(target){
+                    target.chat.suggestMessages = suggestMessagesNew
+                }else if($selectedCharID > -1){
+                    DBState.db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
+                }
+                const liveChar = $selectedCharID > -1 ? DBState.db.characters[$selectedCharID] : undefined
+                if(!capturedChaId || (liveChar?.chaId === capturedChaId && liveChar?.chats?.[liveChar.chatPage]?.id === capturedChatId)){
                     suggestMessages = suggestMessagesNew
                 }
-                progress = false
-            })
             }
+            progress = false
+        })
+    }
+
+    let wasGenerating = false
+    $effect(() => {
+        const gen = currentChatGenerating
+        if(gen && !wasGenerating){
+            progress = false
+            abortController?.abort()
+            suggestMessages = []
+        }else if(!gen && wasGenerating){
+            generateSuggestions()
+        }
+        wasGenerating = gen
     })
 
     const translateSuggest = async (toggle, messages)=>{
@@ -111,12 +138,14 @@
         }
     }
 
-    onDestroy(unsub)
+    onDestroy(() => {
+        abortController?.abort()
+    })
 
     $effect.pre(() => {
         $selectedCharID
         //FIXME add selectedChatPage for optimize render
-        chatPage = DBState.db.characters[$selectedCharID].chatPage
+        chatPage = DBState.db.characters[$selectedCharID]?.chatPage ?? -1
         updateSuggestions()
     });
     $effect.pre(() => {translateSuggest(toggleTranslate, suggestMessages)});
@@ -128,7 +157,7 @@
             <div class="loadmove mx-2"></div>
             <div>{language.creatingSuggestions}</div>
         </div>        
-    {:else if !$doingChat}
+    {:else if !currentChatGenerating}
         {#if DBState.db.translator !== ''}
             <div class="flex mr-2 mb-2">
                 <button class={"bg-textcolor2 hover:bg-darkbutton font-bold py-2 px-4 rounded-sm " + (toggleTranslate ? 'text-green-500' : 'text-textcolor')}
@@ -148,12 +177,7 @@
                     alertConfirm(language.askReRollAutoSuggestions).then((result) => {
                         if(result) {
                             suggestMessages = []
-                            // pulse the compat store to retrigger the subscriber
-                            // above, then re-converge it with generationStates
-                            // (covers a generation starting in the async gap)
-                            doingChat.set(true)
-                            doingChat.set(false)        
-                            syncDoingChat()
+                            generateSuggestions()
                         }
                     })
                 }}

@@ -15,6 +15,7 @@
         currentTarget: EventTarget & HTMLDivElement;
     }) => any
     chaId?: string;
+    generating?: boolean;
   }
 
   let {
@@ -28,7 +29,8 @@
     backgroundimg = '',
     children,
     oncontextmenu,
-    chaId
+    chaId,
+    generating = false
   }: Props = $props();
 
   function handleContextMenu(e: MouseEvent & {
@@ -40,7 +42,7 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
-<span class="flex shrink-0 items-center justify-center avatar sidebar-touch-target"
+<span class="relative flex shrink-0 items-center justify-center avatar sidebar-touch-target"
       class:border = {bordered}
       class:border-selected={bordered}
       class:rounded-md={bordered}
@@ -128,6 +130,12 @@
       style:min-height={size + "px"}
       class:rounded-md={!rounded} class:rounded-full={rounded} 
 ></div>
+  {/if}
+  {#if generating}
+    <span
+      class="pointer-events-none absolute -top-0.5 -right-0.5 h-3 w-3 rounded-full bg-green-400 ring-2 ring-darkbg animate-pulse"
+      aria-label="Generating"
+    ></span>
   {/if}
 </span>
 

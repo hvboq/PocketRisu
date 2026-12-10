@@ -6,13 +6,95 @@ import { alertStore, DBState, MobileGUIStack, MobileSideBar, openPersonaList, pe
 import { language } from "src/lang"
 import { updateTextThemeAndCSS } from "./gui/colorscheme"
 import { defaultHotkeys } from "./defaulthotkeys"
-import { doingChat, previewBody, sendChat } from "./process/index.svelte"
-import { endAllGenerations } from "./process/generationState"
+import { previewBody, sendChat } from "./process/index.svelte"
+import { chatGenKey, endGeneration, isCharacterGenerating, isChatGenerating } from "./process/generationState"
 import { RISU_SIDEBAR_DRAG_TYPE } from "./dragTypes"
 import { openSettings, SettingsRoute, SystemTab } from "./routing"
 import { deselectCharacter } from "./characters"
 
+export function handleBackNavigation(): boolean {
+    if (doingAlert()) {
+        const current = get(alertStore)
+        if (current.type === 'wait') {
+            return true
+        }
+        alertStore.set({ type: 'none', msg: '' })
+        return true
+    }
+
+    if (QuickSettings.open) {
+        QuickSettings.open = false
+        return true
+    }
+    if (get(openPresetList)) {
+        openPresetList.set(false)
+        return true
+    }
+    if (get(openModelPresetList)) {
+        openModelPresetList.set(false)
+        return true
+    }
+    if (get(openMemoryPresetList)) {
+        openMemoryPresetList.set(false)
+        return true
+    }
+    if (get(openThemePresetList)) {
+        openThemePresetList.set(false)
+        return true
+    }
+    if (get(openPersonaList)) {
+        openPersonaList.set(false)
+        personaSelectCallback.set(null)
+        return true
+    }
+    if (get(OpenRealmStore)) {
+        OpenRealmStore.set(false)
+        return true
+    }
+    if (get(PlaygroundStore) !== 0) {
+        PlaygroundStore.set(0)
+        return true
+    }
+    if (get(settingsOpen)) {
+        settingsOpen.set(false)
+        return true
+    }
+
+    const openModal = document.querySelector('[aria-modal="true"][data-state="open"]')
+    if (openModal) {
+        const target = (document.activeElement as HTMLElement | null) ?? document.body
+        target?.dispatchEvent(
+            new KeyboardEvent('keydown', {
+                key: 'Escape',
+                code: 'Escape',
+                bubbles: true,
+                cancelable: true,
+            })
+        )
+        return true
+    }
+
+    if (get(selectedCharID) === -1) {
+        if (get(MobileGUIStack) > 0) {
+            MobileGUIStack.update(v => Math.max(0, v - 1))
+            return true
+        }
+        return false
+    }
+
+    if (get(MobileSideBar) > 0) {
+        MobileSideBar.update(v => Math.max(0, v - 1))
+        return true
+    }
+
+    deselectCharacter()
+    return true
+}
+
 export function initHotkey(){
+    if (typeof window !== 'undefined') {
+        ;(window as typeof window & { __pocketrisuHandleBack?: () => boolean }).__pocketrisuHandleBack = handleBackNavigation
+    }
     document.addEventListener('keydown', async (ev) => {
         if(
             !ev.ctrlKey &&
@@ -142,7 +224,11 @@ export function initHotkey(){
                     break
                 }
                 case 'previewRequest':{
-                    if(get(doingChat) && get(selectedCharID) !== -1){
+                    const sc = get(selectedCharID)
+                    const previewChar = sc !== -1 ? DBState.db.characters?.[sc] : undefined
+                    const previewChat = previewChar?.chats?.[previewChar.chatPage]
+                    const previewGenKey = chatGenKey(previewChat?.id)
+                    if(sc !== -1 && (isChatGenerating(previewGenKey) || isCharacterGenerating(previewChar?.chaId))){
                         // Consumed (break → preventDefault below) so the key
                         // does not leak to the browser's default action.
                         break
@@ -152,7 +238,8 @@ export function initHotkey(){
                     ev.stopPropagation()
                     try {
                         const ok = await sendChat(-1, {
-                            previewPrompt: true
+                            previewPrompt: true,
+                            target: previewChar?.chaId && previewChat?.id ? { chaId: previewChar.chaId, chatId: previewChat.id } : undefined,
                         })
                         if(ok === false){
                             // sendChat reported the failure itself (error
@@ -176,7 +263,7 @@ export function initHotkey(){
                     } finally {
                         // Without this a throw from sendChat/JSON.parse left the
                         // generation state locked.
-                        endAllGenerations()
+                        endGeneration(previewGenKey)
                     }
                     return
                 }

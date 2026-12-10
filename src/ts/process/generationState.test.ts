@@ -8,7 +8,11 @@ import {
     endAllGenerations,
     endGeneration,
     generationStates,
+    generatingCharacterIds,
+    getCharacterGeneration,
+    getChatGenerationStage,
     isAnyGenerating,
+    isCharacterGenerating,
     isChatGenerating,
     registerAbort,
     setGenerationStage,
@@ -311,5 +315,28 @@ describe('stopGeneration (#85)', () => {
         expect(endGeneration('c1', { generationId: 'g1' })).toBe(false)
         expect(endGeneration('c1', { controller: oldCtl })).toBe(false)
         expect(get(generationStates).get('c1')?.generationId).toBe('g2')
+    })
+})
+
+describe('per-character lock & per-chat stage', () => {
+    it('tracks generating characters independently and isolates stages per chat', () => {
+        startGeneration('chat-a1', 'gen-a', { kind: 'live', chaId: 'char-a' })
+        startGeneration('chat-b1', 'gen-b', { kind: 'live', chaId: 'char-b' })
+
+        expect(isCharacterGenerating('char-a')).toBe(true)
+        expect(isCharacterGenerating('char-b')).toBe(true)
+        expect(isCharacterGenerating('char-c')).toBe(false)
+        expect(getCharacterGeneration('char-a')?.chatKey).toBe('chat-a1')
+        expect([...get(generatingCharacterIds)].sort()).toEqual(['char-a', 'char-b'])
+
+        setGenerationStage('chat-a1', 3)
+        setGenerationStage('chat-b1', 1)
+        expect(getChatGenerationStage('chat-a1')).toBe(3)
+        expect(getChatGenerationStage('chat-b1')).toBe(1)
+
+        endGeneration('chat-a1')
+        expect(isCharacterGenerating('char-a')).toBe(false)
+        expect(isCharacterGenerating('char-b')).toBe(true)
+        expect([...get(generatingCharacterIds)]).toEqual(['char-b'])
     })
 })

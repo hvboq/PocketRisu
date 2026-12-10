@@ -14,8 +14,10 @@
     import { type Chat as ChatData, type Message, loadTogglesFromChat } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
     import { getCharImage } from "../../ts/characters";
-    import { chatProcessStage, doingChat, sendChat } from "../../ts/process/index.svelte";
-    import { chatGenKey, endGeneration, generationStates, registerAbort, stopGeneration } from "../../ts/process/generationState";
+    import { chatProcessStage, sendChat } from "../../ts/process/index.svelte";
+    import { chatGenKey, endGeneration, generationStates, getCharacterGeneration, registerAbort, stopGeneration } from "../../ts/process/generationState";
+    import { createSendContext, resolveSendTarget, type ActiveSendContext } from "../../ts/process/sendContext";
+    import type { SendTarget } from "../../ts/process/sendTarget";
     import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
     import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
@@ -344,12 +346,12 @@ import { isMobile } from 'src/ts/platform'
 
     async function sendMain(continueResponse:boolean) {
         let selectedChar = $selectedCharID
-        // Global guard on purpose: sendChat reads getCurrentChat() at request
-        // time (triggers, model binding), so a second live send from another
-        // chat would cross-contaminate the first. A blocked send must say so
-        // though — a silent return reads as a dead Send button and hides a
-        // stuck entry in some other chat.
-        if($doingChat){
+        const selectedCharObj = DBState.db.characters[selectedChar]
+        const selectedChaId = selectedCharObj?.chaId
+        const curGenKey = currentChatGenKey()
+        // Per-character / per-chat guard: allow other characters to send
+        // concurrently while keeping at most one active request per character.
+        if($generationStates.has(curGenKey) || (selectedChaId && [...$generationStates.values()].some((e) => e.chaId === selectedChaId))){
             // Throttled (Enter auto-repeat re-enters here every keydown) and
             // skipped while a modal is up: notifyInfo clears transitional
             // alerts, which would dismiss an unrelated alertWait.
@@ -358,26 +360,26 @@ import { isMobile } from 'src/ts/platform'
                 return
             }
             lastBlockedSendToastAt = now
-            if($generationStates.has(currentChatGenKey())){
+            if($generationStates.has(curGenKey)){
                 notifyInfo(language.errors.chatStillGenerating)
                 return
             }
-            // The lock is held by another chat, whose Stop button is not on
-            // screen. Once it has run for a while it may be stuck (#85):
-            // offer to stop it from here instead of forcing a reload.
-            const holder = [...$generationStates.entries()].find(([, entry]) => entry.kind === 'live')
-            if(holder && now - holder[1].startedAt > BLOCKED_SEND_STOP_OFFER_MS){
-                if(await alertConfirm(language.errors.otherChatGenerationStopConfirm)){
-                    stopGeneration(holder[0], { onForceReleased: onGenerationForceReleased })
+            const charGen = selectedChaId ? getCharacterGeneration(selectedChaId) : null
+            if(charGen && charGen.state.kind === 'live' && now - charGen.state.startedAt > BLOCKED_SEND_STOP_OFFER_MS){
+                if(await alertConfirm(language.errors.characterGenerationStopConfirm)){
+                    stopGeneration(charGen.chatKey, { onForceReleased: onGenerationForceReleased })
                 }
                 return
             }
-            notifyInfo(language.errors.otherChatGenerating)
+            notifyInfo(language.errors.characterStillGenerating)
             return
         }
 
         const activeChat = await ensureActiveChatReady(selectedChar)
         if(!activeChat) return
+        const startCharObj = DBState.db.characters[selectedChar]
+        const sendTarget: SendTarget = { chaId: startCharObj?.chaId, chatId: activeChat.id }
+        const sendContext = startCharObj ? createSendContext(startCharObj, activeChat, DBState.db) : undefined
 
         let cha = activeChat.message
 
@@ -410,16 +412,16 @@ import { isMobile } from 'src/ts/platform'
             }
         }
         else{
-            const char = DBState.db.characters[selectedChar]
+            const char = resolveSendTarget(sendTarget)?.char ?? DBState.db.characters[selectedChar]
             if(char.type === 'character'){
-                let triggerResult = await runTrigger(char,'input', {chat: activeChat})
+                let triggerResult = await runTrigger(char,'input', {chat: activeChat, sendContext})
                 if(triggerResult){
                     cha = triggerResult.chat.message
                 }
 
                 cha.push({
                     role: 'user',
-                    data: await processScript(char,messageInput,'editinput'),
+                    data: await processScript(char,messageInput,'editinput', {}, sendContext),
                     time: Date.now(),
                     name: null
                 })
@@ -436,11 +438,12 @@ import { isMobile } from 'src/ts/platform'
         messageInput = ''
         messageInputTranslate = ''
         removeChatDraft(draftChaId, draftChatId)
-        DBState.db.characters[selectedChar].chats[DBState.db.characters[selectedChar].chatPage].message = cha
+        const targetChatForPush = resolveSendTarget(sendTarget)?.chat ?? activeChat
+        targetChatForPush.message = cha
 
         await sleep(10)
         updateInputSizeAll()
-        await sendChatMain(continueResponse)
+        await sendChatMain(continueResponse, sendTarget, sendContext)
 
     }
 
@@ -494,7 +497,8 @@ import { isMobile } from 'src/ts/platform'
     }
 
     async function reroll() {
-        if($doingChat) return
+        const curChar = DBState.db.characters[$selectedCharID]
+        if(currentChatGenerating || (curChar?.chaId && [...$generationStates.values()].some((e) => e.chaId === curChar.chaId))) return
         const lastMsg = getLastCharMsg()
         if (!lastMsg) return
 
@@ -503,7 +507,7 @@ import { isMobile } from 'src/ts/platform'
 
         // The user can switch chats or characters while it generates: write
         // back by id to the chat this reroll started in, not the one on screen.
-        const startChar = DBState.db.characters[$selectedCharID]
+        const startChar = curChar
         const startChat = startChar.chats[startChar.chatPage]
         if (!startChat) return
         // A chat made this session can lack an id until boot fills it in. Its
@@ -516,7 +520,7 @@ import { isMobile } from 'src/ts/platform'
 
         // Generate new response
         // Preserve trailing comment/disabled messages (e.g. branch comments)
-        let cha = safeStructuredClone(DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message)
+        let cha = safeStructuredClone(startChat.message)
         const originalMessages = safeStructuredClone(cha)
         if(cha.length === 0) return
         openMenu = false
@@ -537,8 +541,10 @@ import { isMobile } from 'src/ts/platform'
             let msg = cha.pop()
             if(!msg) return
         }
-        DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].message = cha
-        const generated = await sendChatMain()
+        startChat.message = cha
+        const rerollTarget: SendTarget = { chaId: charId, chatId }
+        const rerollCtx = createSendContext(startChar, startChat, DBState.db)
+        const generated = await sendChatMain(false, rerollTarget, rerollCtx)
 
         const target = DBState.db.characters.find((c) => c.chaId === charId)?.chats.find((c) => c.id === chatId)
         // Gone, or reloaded as an unloaded placeholder: nothing safe to write.
@@ -582,7 +588,8 @@ import { isMobile } from 'src/ts/platform'
     }
 
     async function unReroll() {
-        if($doingChat) return
+        const curChar = DBState.db.characters[$selectedCharID]
+        if(currentChatGenerating || (curChar?.chaId && [...$generationStates.values()].some((e) => e.chaId === curChar.chaId))) return
         const lastMsg = getLastCharMsg()
         if (!lastMsg || !lastMsg.swipes || lastMsg.swipeId === undefined) return
 
@@ -633,16 +640,17 @@ import { isMobile } from 'src/ts/platform'
     // Send while A (revisited) still shows a working Stop. Recomputes on chat
     // switch because currentChatGenKey reads the selected char/chatPage.
     let currentChatGenerating = $derived($generationStates.has(currentChatGenKey()))
+    let currentChatStage = $derived($generationStates.get(currentChatGenKey())?.stage ?? 0)
 
-    async function sendChatMain(continued:boolean = false) {
+    async function sendChatMain(continued:boolean = false, targetArg?: SendTarget, sendContextArg?: ActiveSendContext) {
 
         messageInput = ''
-        const genKey = currentChatGenKey()
-        // Mirror sendChat's per-chat guard BEFORE any side effects: a blocked
-        // send must not run the unconditional conclude below, which would tear
-        // down the RUNNING generation's guard entry and tombstone (e.g. Enter
-        // pressed while an auto-resume is streaming).
-        if ($generationStates.has(genKey)) {
+        const genKey = targetArg?.chatId ? chatGenKey(targetArg.chatId) : currentChatGenKey()
+        const targetChaId = targetArg?.chaId ?? DBState.db.characters[$selectedCharID]?.chaId
+        // Mirror sendChat's per-chat / per-character guard BEFORE any side effects:
+        // a blocked send must not run the unconditional conclude below, which would
+        // tear down the RUNNING generation's guard entry and tombstone.
+        if ($generationStates.has(genKey) || (targetChaId && [...$generationStates.values()].some((e) => e.chaId === targetChaId))) {
             return false
         }
         const abortController = new AbortController()
@@ -651,7 +659,9 @@ import { isMobile } from 'src/ts/platform'
         try {
             generated = await sendChat(-1, {
                 signal:abortController.signal,
-                continue:continued
+                continue:continued,
+                target: targetArg,
+                sendContext: sendContextArg,
             })
         } catch (error) {
             console.error(error)
@@ -684,7 +694,8 @@ import { isMobile } from 'src/ts/platform'
     // server-side CLAIM must succeed — the atomic claim is what makes the
     // re-run at-most-once across devices, tabs and reloads.
     async function resumeInterruptedSend(chatId: string) {
-        if (currentChatGenKey() !== chatId || $generationStates.has(chatId)) {
+        const char = DBState.db.characters[$selectedCharID]
+        if (currentChatGenKey() !== chatId || $generationStates.has(chatId) || (char?.chaId && [...$generationStates.values()].some((e) => e.chaId === char.chaId))) {
             // Not runnable right now (selection moved / something generating)
             // but not concluded either — restore the flag so returning to the
             // chat can retry without waiting for another discovery pass (and
@@ -692,16 +703,18 @@ import { isMobile } from 'src/ts/platform'
             markResumable(chatId)
             return
         }
-        const char = DBState.db.characters[$selectedCharID]
         const chat = char?.chats?.[char.chatPage]
         const last = chat?.message?.[chat.message.length - 1]
         if (!last || last.role !== 'user') return        // tail changed — concluded
         if (!await claimPendingSend(chatId)) return      // another client won (or server unreachable)
-        if (currentChatGenKey() !== chatId || $generationStates.has(chatId)) return
+        if (currentChatGenKey() !== chatId || $generationStates.has(chatId) || (char?.chaId && [...$generationStates.values()].some((e) => e.chaId === char.chaId))) return
         const abortController = new AbortController()
         registerAbort(chatId, abortController)
         try {
-            await sendChat(-1, { signal: abortController.signal })
+            await sendChat(-1, {
+                signal: abortController.signal,
+                target: char?.chaId ? { chaId: char.chaId, chatId } : undefined,
+            })
         } catch (error) {
             console.error(error)
         }
@@ -1271,7 +1284,7 @@ import { isMobile } from 'src/ts/platform'
                             aria-labelledby="cancel"
                             class="order-2 shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors" onclick={abortChat}
                     >
-                        <div class="loadmove chat-process-stage-{$chatProcessStage}"></div>
+                        <div class="loadmove chat-process-stage-{currentChatStage}"></div>
                     </button>
                 {:else}
                     <button

@@ -2,7 +2,7 @@ import { getDatabase, setDatabase } from 'src/ts/storage/database.svelte';
 import { selectedCharID } from 'src/ts/stores.svelte';
 import { get } from 'svelte/store';
 import { sendChat } from '../index.svelte';
-import { endAllGenerations } from '../generationState';
+import { chatGenKey, endGeneration } from '../generationState';
 import { downloadFile } from 'src/ts/globalApi.svelte';
 import { HypaProcesser } from '../memory/hypamemory';
 import { BufferToText as BufferToText, selectMultipleFile } from 'src/ts/util';
@@ -45,8 +45,11 @@ async function sendPofile(arg:sendFileArg){
             })
             currentChar.chats[currentChar.chatPage] = currentChat
             db.characters[get(selectedCharID)] = currentChar
-            endAllGenerations()
-            await sendChat(-1);
+            const genKey = chatGenKey(currentChat?.id)
+            endGeneration(genKey)
+            await sendChat(-1, {
+                target: currentChar?.chaId && currentChat?.id ? { chaId: currentChar.chaId, chatId: currentChat.id } : undefined
+            });
             currentChar = db.characters[get(selectedCharID)]
             currentChat = currentChar.chats[currentChar.chatPage]
             const res = currentChat.message[currentChat.message.length-1]
