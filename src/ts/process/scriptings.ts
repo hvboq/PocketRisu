@@ -2,9 +2,9 @@ import { asBuffer } from 'src/ts/util';
 import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from "../parser/chatVar.svelte";
 import { hasher, type simpleCharacterArgument, risuChatParser } from "../parser/parser.svelte";
 import { LuaEngine, LuaFactory } from "wasmoon";
-import { getCurrentCharacter, getCurrentChat, getDatabase, setDatabase, type Chat, type character, type Message, type triggerscript } from "../storage/database.svelte";
+import { getCurrentCharacter, getCurrentChat, getDatabase, type Chat, type character, type Message, type triggerscript } from "../storage/database.svelte";
 import { get } from "svelte/store";
-import { ReloadChatPointer, ReloadGUIPointer, selectedCharID } from "../stores.svelte";
+import { ReloadChatPointer, ReloadGUIPointer } from "../stores.svelte";
 import { alertSelect, alertError, alertInput, alertNormal, alertConfirm } from "../alert";
 import { HypaProcesser } from "./memory/hypamemory";
 import { generateAIImage, type ImageGenerationOptions } from "./stableDiff";
@@ -17,6 +17,7 @@ import { Mutex } from "../mutex";
 import { tokenize } from "../tokenizer";
 import { fetchNative, readImage } from "../globalApi.svelte";
 import { loadLoreBookV3Prompt } from './lorebook.svelte';
+import { resolveSendTarget, withSendContext, type ActiveSendContext } from './sendContext';
 import { getPersonaPrompt, getUserName, getUserIcon } from '../util';
 let luaFactory:LuaFactory
 let ScriptingSafeIds = new Set<string>()
@@ -28,14 +29,16 @@ let lastRequestsCount = 0
 interface BasicScriptingEngineState {
     code?: string;
     mutex: Mutex;
+    inUse?: number;
+    char?: character | simpleCharacterArgument;
     chat?: Chat;
+    sendContext?: ActiveSendContext;
     setVar?: (key:string, value:string) => boolean|void,
     getVar?: (key:string) => string,
     /**
      * Module that owns the currently running script, for per-module model
-     * binding (db.moduleModelBindings). Engines are cached per `mode`, so this
-     * is re-assigned on every run alongside chat/setVar/getVar — safe because
-     * the whole run is held under `mutex.runExclusive`.
+     * binding (db.moduleModelBindings). Engines are cached per `type:mode:scopeKey`,
+     * and per-call state is re-assigned under `mutex.runExclusive`.
      */
     moduleId?: string,
 }
@@ -53,9 +56,36 @@ interface PythonScriptingEngineState extends BasicScriptingEngineState {
 
 type ScriptingEngineState = LuaScriptingEngineState | PythonScriptingEngineState;
 
+const MAX_SCRIPTING_ENGINES = 16
 let ScriptingEngines = new Map<string, ScriptingEngineState>()
 let luaFactoryPromise: Promise<void> | null = null;
 let pendingEngineCreations = new Map<string, Promise<ScriptingEngineState>>();
+
+function getScriptChar(state: BasicScriptingEngineState): character | simpleCharacterArgument | undefined {
+    if (state.sendContext) {
+        const resolved = resolveSendTarget(state.sendContext)
+        if (resolved) return resolved.char
+    }
+    const chaId = (state.char as character | undefined)?.chaId
+    if (chaId) {
+        const resolved = resolveSendTarget({ chaId, chatId: state.chat?.id })
+        if (resolved) return resolved.char
+    }
+    return state.char ?? getCurrentCharacter()
+}
+
+function getScriptChat(state: BasicScriptingEngineState): Chat | undefined {
+    if (state.sendContext) {
+        const resolved = resolveSendTarget(state.sendContext)
+        if (resolved) return resolved.chat
+    }
+    const chaId = (state.char as character | undefined)?.chaId
+    if (chaId && state.chat?.id) {
+        const resolved = resolveSendTarget({ chaId, chatId: state.chat.id })
+        if (resolved) return resolved.chat
+    }
+    return state.chat ?? getCurrentChat()
+}
 
 export async function runScripted(code:string, arg:{
     char?:character|simpleCharacterArgument,
@@ -67,28 +97,34 @@ export async function runScripted(code:string, arg:{
     meta?: object,
     mode?: string,
     type?: 'lua'|'py',
-    moduleId?: string
+    moduleId?: string,
+    sendContext?: ActiveSendContext
 }){
     const type: 'lua'|'py' = arg.type ?? 'lua'
-    const char = arg.char ?? getCurrentCharacter()
+    const char = arg.char ?? (arg.sendContext ? resolveSendTarget(arg.sendContext)?.char : undefined) ?? getCurrentCharacter()
     const data = arg.data ?? ''
     const setVar = arg.setVar ?? setChatVar
     const getVar = arg.getVar ?? getChatVar
     const meta = arg.meta ?? {}
     const mode = arg.mode ?? 'manual'
 
-    let chat = arg.chat ?? getCurrentChat()
+    let chat = arg.chat ?? (arg.sendContext ? resolveSendTarget(arg.sendContext)?.chat : undefined) ?? getCurrentChat()
     let stopSending = false
     let lowLevelAccess = arg.lowLevelAccess ?? false
 
     if(type === 'lua'){
         await ensureLuaFactory()
     }
-    let ScriptingEngineState = await getOrCreateEngineState(mode, type);
+    const scopeKey = arg.sendContext?.chaId ?? (char as character | undefined)?.chaId ?? 'global'
+    let ScriptingEngineState = await getOrCreateEngineState(mode, type, scopeKey);
 
     return await ScriptingEngineState.mutex.runExclusive(async () => {
+        ScriptingEngineState.inUse = (ScriptingEngineState.inUse ?? 0) + 1
+        try {
         ScriptingEngineState.moduleId = arg.moduleId
+        ScriptingEngineState.char = char
         ScriptingEngineState.chat = chat
+        ScriptingEngineState.sendContext = arg.sendContext
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
         if (code !== ScriptingEngineState.code) {
@@ -290,7 +326,8 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('cbs', (value) => {
-                return risuChatParser(value, { chara: getCurrentCharacter() })
+                const targetChar = getScriptChar(ScriptingEngineState)
+                return withSendContext(ScriptingEngineState.sendContext, () => risuChatParser(value, { chara: targetChar?.type === 'character' ? targetChar : undefined }))
             })
             
             declareAPI('setFullChatMain', (id:string, value:string) => {
@@ -497,14 +534,8 @@ export async function runScripted(code:string, arg:{
 
             declareAPI('getCharacterImageMain', async (id:string) => {
                 try {
-                    const db = getDatabase()
-                    const selectedChar = get(selectedCharID)
-
-                    if (selectedChar < 0 || selectedChar >= db.characters.length) {
-                        return ''
-                    }
-
-                    const character = db.characters[selectedChar]
+                    const targetChar = getScriptChar(ScriptingEngineState)
+                    const character = targetChar && targetChar.type === 'character' ? targetChar : undefined
                     
                     if (!character || !character.image) {
                         return ''
@@ -531,7 +562,7 @@ export async function runScripted(code:string, arg:{
 
             declareAPI('getPersonaImageMain', async (id:string) => {
                 try {
-                    const icon = getUserIcon()
+                    const icon = withSendContext(ScriptingEngineState.sendContext, () => getUserIcon())
 
                     if(!icon) {
                         return ''
@@ -659,9 +690,13 @@ export async function runScripted(code:string, arg:{
                 }
 
                 const options = parseLuaOptions(optionsStr) as { streaming?: boolean }
+                const targetChar = getScriptChar(ScriptingEngineState)
                 const result = await requestChatData({
                     formated: promptbody,
                     bias: {},
+                    currentChar: targetChar?.type === 'character' ? targetChar : undefined,
+                    targetChat: getScriptChat(ScriptingEngineState),
+                    sendContext: ScriptingEngineState.sendContext,
                     useStreaming: options.streaming === true,
                     forceStreaming: options.streaming === true,
                     noMultiGen: true,
@@ -706,12 +741,16 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingLowLevelIds.has(id)){
                     return
                 }
+                const targetChar = getScriptChar(ScriptingEngineState)
                 const result = await requestChatData({
                     formated: [{
                         role: 'user',
                         content: prompt
                     }],
                     bias: {},
+                    currentChar: targetChar?.type === 'character' ? targetChar : undefined,
+                    targetChat: getScriptChat(ScriptingEngineState),
+                    sendContext: ScriptingEngineState.sendContext,
                     useStreaming: false,
                     noMultiGen: true,
                     moduleId: ScriptingEngineState.moduleId,
@@ -738,131 +777,120 @@ export async function runScripted(code:string, arg:{
             })
             
             declareAPI('getName', (id:string) => {
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-                return char.name
+                const char = getScriptChar(ScriptingEngineState)
+                return char && char.type === 'character' ? char.name : ''
             })
 
             declareAPI('setName', (id:string, name:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const char = getScriptChar(ScriptingEngineState)
+                if(!char || char.type !== 'character'){
+                    return
+                }
                 if(typeof name !== 'string'){
                     throw('Invalid data type')
                 }
-                db.characters[selectedChar].name = name
+                char.name = name
             })
 
             declareAPI('getDescription', (id:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-                return char.desc
+                const char = getScriptChar(ScriptingEngineState)
+                return char && char.type === 'character' ? char.desc : ''
             })
 
             declareAPI('setDescription', (id:string, desc:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-                if(!char){
+                const char = getScriptChar(ScriptingEngineState)
+                if(!char || char.type !== 'character'){
                     return
                 }
                 if(typeof desc !== 'string'){
                     throw('Invalid data type')
                 }
                 char.desc = desc
-                db.characters[selectedChar] = char
             })
 
             declareAPI('getCharacterFirstMessage', (id:string) => {
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-                return char.firstMessage
+                const char = getScriptChar(ScriptingEngineState)
+                return char && char.type === 'character' ? char.firstMessage : ''
             })
 
             declareAPI('setCharacterFirstMessage', (id:string, data:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
+                const char = getScriptChar(ScriptingEngineState)
+                if(!char || char.type !== 'character'){
+                    return false
+                }
                 if(typeof data !== 'string'){
                     return false
                 }
                 char.firstMessage = data
-                db.characters[selectedChar] = char
                 return true
             })
 
             declareAPI('getPersonaName', (id:string) => {
-                return getUserName()
+                return withSendContext(ScriptingEngineState.sendContext, () => getUserName())
             })
 
             declareAPI('getPersonaDescription', (id:string) => {
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-
-                return risuChatParser(getPersonaPrompt(), { chara: char })
+                const char = getScriptChar(ScriptingEngineState)
+                return withSendContext(ScriptingEngineState.sendContext, () => risuChatParser(getPersonaPrompt(), { chara: char?.type === 'character' ? char : undefined }))
             })
 
             declareAPI('getAuthorsNote', (id:string) => {
-                return ScriptingEngineState.chat?.note ?? ''
+                return getScriptChat(ScriptingEngineState)?.note ?? ''
             })
 
             declareAPI('getBackgroundEmbedding', (id:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
-                const char = db.characters[selectedChar]
-                return char.backgroundHTML
+                const char = getScriptChar(ScriptingEngineState)
+                return char && char.type === 'character' ? char.backgroundHTML : ''
             })
 
             declareAPI('setBackgroundEmbedding', (id:string, data:string) => {
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                const db = getDatabase()
-                const selectedChar = get(selectedCharID)
+                const char = getScriptChar(ScriptingEngineState)
+                if(!char || char.type !== 'character'){
+                    return false
+                }
                 if(typeof data !== 'string'){
                     return false
                 }
-                db.characters[selectedChar].backgroundHTML = data
+                char.backgroundHTML = data
                 return true
             })
 
             // Lore books
             declareAPI('getLoreBooksMain', (id:string, search:string) => {
-                const db = getDatabase()
-                const selectedChar = db.characters[get(selectedCharID)]
-                if (selectedChar.type !== 'character') {
+                const selectedChar = getScriptChar(ScriptingEngineState)
+                if (!selectedChar || selectedChar.type !== 'character') {
                     return
                 }
 
                 const loreSources = [
-                    selectedChar.chats[selectedChar.chatPage]?.localLore ?? [],
+                    getScriptChat(ScriptingEngineState)?.localLore ?? [],
                     selectedChar.globalLore,
-                    getModuleLorebooks()
+                    withSendContext(ScriptingEngineState.sendContext, () => getModuleLorebooks())
                 ]
 
                 const found = []
                 for (const source of loreSources) {
                     for (const b of source) {
                         if (b.comment === search) {
-                            found.push({ ...b, content: risuChatParser(b.content, { chara: selectedChar }) })
+                            found.push({ ...b, content: withSendContext(ScriptingEngineState.sendContext, () => risuChatParser(b.content, { chara: selectedChar })) })
                         }
                     }
                 }
@@ -883,7 +911,8 @@ export async function runScripted(code:string, arg:{
                     return
                 }
 
-                if (char.type !== 'character') {
+                const targetChar = getScriptChar(ScriptingEngineState)
+                if (!targetChar || targetChar.type !== 'character') {
                     return
                 }
 
@@ -895,9 +924,12 @@ export async function runScripted(code:string, arg:{
                     secondKey = '',
                 } = options
 
-                const currentChat = char.chats[char.chatPage]
+                const currentChat = getScriptChat(ScriptingEngineState)
+                if (!currentChat) {
+                    return
+                }
 
-                const newLocalLoreBooks = currentChat.localLore.filter((book) => book.comment !== name)
+                const newLocalLoreBooks = (currentChat.localLore ?? []).filter((book) => book.comment !== name)
                 newLocalLoreBooks.push({
                     alwaysActive,
                     comment: name,
@@ -918,14 +950,13 @@ export async function runScripted(code:string, arg:{
                 }
 
                 const db = getDatabase()
+                const selectedChar = getScriptChar(ScriptingEngineState)
 
-                const selectedChar = db.characters[get(selectedCharID)]
-
-                if (selectedChar.type !== 'character') {
+                if (!selectedChar || selectedChar.type !== 'character') {
                     return
                 }
 
-                const fullLoreBooks = (await loadLoreBookV3Prompt()).actives
+                const fullLoreBooks = (await loadLoreBookV3Prompt(ScriptingEngineState.sendContext)).actives
                 const maxContext = db.maxContext - reserve
                 if (maxContext < 0) {
                     return JSON.stringify([])
@@ -935,7 +966,7 @@ export async function runScripted(code:string, arg:{
                 const loreBooks = []
 
                 for (const book of fullLoreBooks) {
-                    const parsed = risuChatParser(book.prompt, { chara: selectedChar }).trim()
+                    const parsed = withSendContext(ScriptingEngineState.sendContext, () => risuChatParser(book.prompt, { chara: selectedChar })).trim()
                     if (parsed.length === 0) {
                         continue
                     }
@@ -1032,9 +1063,13 @@ export async function runScripted(code:string, arg:{
                         success: false
                     })
                 }
+                const targetChar = getScriptChar(ScriptingEngineState)
                 const result = await requestChatData({
                     formated: promptbody,
                     bias: {},
+                    currentChar: targetChar?.type === 'character' ? targetChar : undefined,
+                    targetChat: getScriptChat(ScriptingEngineState),
+                    sendContext: ScriptingEngineState.sendContext,
                     useStreaming: options.streaming === true,
                     forceStreaming: options.streaming === true,
                     noMultiGen: true,
@@ -1076,13 +1111,12 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getCharacterLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
+                const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
                 }
 
-                const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
+                const selchar = getScriptChar(ScriptingEngineState)
 
                 let pointer = chat.message.length - 1
                 while (pointer >= 0) {
@@ -1093,11 +1127,11 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return selchar.firstMessage
+                return selchar && selchar.type === 'character' ? selchar.firstMessage : ''
             })
 
             declareAPI('getUserLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
+                const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
                 }
@@ -1115,13 +1149,12 @@ export async function runScripted(code:string, arg:{
             })
 
             declareAPI('getCharacterLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
+                const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
                 }
 
-                const db = getDatabase()
-                const selchar = db.characters[get(selectedCharID)]
+                const selchar = getScriptChar(ScriptingEngineState)
 
                 let pointer = chat.message.length - 1
                 while (pointer >= 0) {
@@ -1132,11 +1165,11 @@ export async function runScripted(code:string, arg:{
                     pointer--
                 }
 
-                return selchar.firstMessage
+                return selchar && selchar.type === 'character' ? selchar.firstMessage : ''
             })
 
             declareAPI('getUserLastMessage', (id: string) => {
-                const chat = ScriptingEngineState.chat
+                const chat = getScriptChat(ScriptingEngineState)
                 if (!chat) {
                     return ''
                 }
@@ -1287,6 +1320,9 @@ export async function runScripted(code:string, arg:{
         return {
             stopSending, chat, res
         }
+        } finally {
+            ScriptingEngineState.inUse = Math.max(0, (ScriptingEngineState.inUse ?? 1) - 1)
+        }
     })
 }
 
@@ -1331,32 +1367,51 @@ async function ensureLuaFactory() {
 }
 
 async function getOrCreateEngineState(
-    mode: string, 
-    type: 'lua'|'py'
+    mode: string,
+    type: 'lua'|'py',
+    scopeKey: string = 'global',
 ): Promise<ScriptingEngineState> {
-    let engineState = ScriptingEngines.get(mode);
+    const key = `${type}:${mode}:${scopeKey}`
+    let engineState = ScriptingEngines.get(key);
     if (engineState) {
+        // Refresh LRU insertion order
+        ScriptingEngines.delete(key);
+        ScriptingEngines.set(key, engineState);
         return engineState;
     }
     
-    let pendingCreation = pendingEngineCreations.get(mode);
+    let pendingCreation = pendingEngineCreations.get(key);
     if (pendingCreation) {
         return pendingCreation;
     }
     
     const creationPromise = (() => {
+        if (ScriptingEngines.size >= MAX_SCRIPTING_ENGINES) {
+            for (const [oldKey, oldState] of ScriptingEngines) {
+                if ((oldState.inUse ?? 0) === 0) {
+                    if (oldState.type === 'lua') {
+                        oldState.engine?.global.close();
+                    } else {
+                        oldState.pyodide?.close();
+                    }
+                    ScriptingEngines.delete(oldKey);
+                    break;
+                }
+            }
+        }
+
         const engineState: ScriptingEngineState = {
             mutex: new Mutex(),
             type: type,
         };
-        ScriptingEngines.set(mode, engineState);
+        ScriptingEngines.set(key, engineState);
 
-        pendingEngineCreations.delete(mode);
+        pendingEngineCreations.delete(key);
 
         return Promise.resolve(engineState);
     })();
     
-    pendingEngineCreations.set(mode, creationPromise);
+    pendingEngineCreations.set(key, creationPromise);
     
     return creationPromise;
 }
@@ -1537,7 +1592,7 @@ ${code}
 `
 }
 
-export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:character|simpleCharacterArgument, mode:string, content:T, meta?:object):Promise<T>{
+export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:character|simpleCharacterArgument, mode:string, content:T, meta?:object, chat?:Chat, sendContext?:ActiveSendContext):Promise<T>{
     switch(mode){
         case 'editinput':
             mode = 'editInput'
@@ -1558,16 +1613,18 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
         const triggers = char.triggerscript.map((v) => {
             v.lowLevelAccess = false
             return v
-        }).concat(getModuleTriggers())
+        }).concat(withSendContext(sendContext, () => getModuleTriggers()))
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){
                 const runResult = await runScripted(trigger.effect[0].code, {
                     char: char,
+                    chat,
                     lowLevelAccess: false,
                     mode: mode,
                     data,
                     meta,
+                    sendContext,
                 })
                 data = runResult.res ?? data
             }
@@ -1580,7 +1637,7 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     }
 }
 
-export async function runLuaInteractionTrigger(type: 'button'|'form', char: character|simpleCharacterArgument, triggerKey: string, meta?: object, chat: Chat = getCurrentChat()): Promise<any> {
+export async function runLuaInteractionTrigger(type: 'button'|'form', char: character|simpleCharacterArgument, triggerKey: string, meta?: object, chat: Chat = getCurrentChat(), sendContext?: ActiveSendContext): Promise<any> {
     const mode = type === 'button' ? 'onButtonClick' : 'onFormSubmit'
     // The caller awaits this while the user can open another chat, so every
     // script here works on, and keeps its variables in, the chat it started on.
@@ -1593,7 +1650,7 @@ export async function runLuaInteractionTrigger(type: 'button'|'form', char: char
         const triggers = char.triggerscript.map<triggerscript>((v) => ({
             ...v,
             lowLevelAccess: char.type !== 'simple' ? char.lowLevelAccess ?? false : false
-        })).concat(getModuleTriggers())
+        })).concat(withSendContext(sendContext, () => getModuleTriggers()))
 
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){
@@ -1607,6 +1664,7 @@ export async function runLuaInteractionTrigger(type: 'button'|'form', char: char
                     meta,
                     mode,
                     moduleId: trigger.moduleId,
+                    sendContext,
                 })
             }
         }

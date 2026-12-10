@@ -4,11 +4,12 @@ use crate::config::DEFAULT_BACKEND_URL;
 ///
 /// The page has zero external network dependencies so it always loads cleanly even when
 /// offline or when the configured PocketRisu backend is unreachable.
-pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
+pub fn render_setup_page(desktop_token: &str, app_version: &str, csp_nonce: &str) -> String {
     let token_json = serde_json::to_string(desktop_token).unwrap_or_else(|_| "\"\"".to_string());
     let default_url_json =
         serde_json::to_string(DEFAULT_BACKEND_URL).unwrap_or_else(|_| "\"http://127.0.0.1:6001\"".to_string());
     let version_escaped = escape_html(app_version);
+    let nonce_escaped = escape_html(csp_nonce);
 
     format!(
         r#"<!DOCTYPE html>
@@ -16,7 +17,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PocketRisu Desktop — Backend Setup</title>
+  <title>PocketRisu — Backend Setup</title>
   <style>
     :root {{
       color-scheme: dark;
@@ -45,7 +46,11 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 24px;
+      padding:
+        max(16px, env(safe-area-inset-top))
+        max(16px, env(safe-area-inset-right))
+        max(16px, env(safe-area-inset-bottom))
+        max(16px, env(safe-area-inset-left));
     }}
     .card {{
       width: 100%;
@@ -133,7 +138,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       border: 1px solid var(--border);
       background: #12151c;
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 16px;
       outline: none;
     }}
     input[type="url"]:focus {{
@@ -203,17 +208,26 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       padding-left: 18px;
     }}
     .guide li {{ margin-bottom: 6px; }}
+    @media (max-width: 520px) {{
+      .card {{
+        padding: 20px 18px;
+      }}
+      .actions button {{
+        flex: 1 1 100%;
+        padding: 11px 15px;
+      }}
+    }}
   </style>
 </head>
 <body>
   <main class="card">
     <div class="header">
-      <h1>PocketRisu Desktop</h1>
+      <h1>PocketRisu</h1>
       <span class="version">v{version_escaped}</span>
     </div>
     <p class="subtitle">
-      Connect the packaged desktop frontend to your self-hosted PocketRisu backend.
-      Your existing authentication, password, assets, and SQLite user data remain on your server untouched.
+      Connect this PocketRisu app to your self-hosted PocketRisu backend server.
+      Your authentication, password, assets, and SQLite data remain on your server.
     </p>
 
     <section id="env-warning" class="status-box warn" hidden>
@@ -246,6 +260,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 
       <div class="actions">
         <button type="submit" id="btn-save" class="primary">Save &amp; Open PocketRisu</button>
+        <button type="button" id="btn-open" hidden>Open Current Server</button>
         <button type="button" id="btn-test">Test Connection</button>
         <button type="button" id="btn-retry">Retry Current</button>
         <button type="button" id="btn-reset">Reset Default</button>
@@ -253,15 +268,19 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     </form>
 
     <section class="guide">
-      <strong>Backend requirements</strong>
+      <strong>Connecting to your server</strong>
       <ul>
         <li>
-          Start your self-hosted Node backend in your PocketRisu data directory (for example,
-          <code>pnpm runserver</code> or <code>node server/node/server.cjs</code>), which listens on
-          <code>http://127.0.0.1:6001</code> by default.
+          <strong>Same PC (Windows / macOS):</strong> Run <code>pnpm runserver</code> or
+          <code>node server/node/server.cjs</code> and use <code>http://127.0.0.1:6001</code>.
         </li>
         <li>
-          Remote LAN, Tailscale, or HTTPS PocketRisu servers are supported — enter their base URL above.
+          <strong>Same Wi-Fi / LAN (Android / another PC):</strong> Enter
+          <code>http://&lt;server-lan-ip&gt;:6001</code> (shown in Server Settings &rarr; Remote Access).
+        </li>
+        <li>
+          <strong>Outside your network:</strong> Enter your Tailscale HTTPS URL
+          (<code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net</code>), HTTPS reverse proxy URL, or Quick Tunnel URL.
         </li>
         <li>
           The experimental Rust prototype server (<code>server/rust</code>) currently only exposes
@@ -271,7 +290,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     </section>
   </main>
 
-  <script>
+  <script nonce="{nonce_escaped}">
     const DESKTOP_TOKEN = {token_json};
     const DEFAULT_BACKEND_URL = {default_url_json};
 
@@ -285,10 +304,12 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
     const sourceHint = document.getElementById('config-source-hint');
     const form = document.getElementById('backend-form');
     const btnSave = document.getElementById('btn-save');
+    const btnOpen = document.getElementById('btn-open');
     const btnTest = document.getElementById('btn-test');
     const btnRetry = document.getElementById('btn-retry');
     const btnReset = document.getElementById('btn-reset');
 
+    let currentTargetOrigin = '';
     let inputDirty = false;
     input.addEventListener('input', () => {{
       inputDirty = true;
@@ -296,9 +317,21 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
 
     function setBusy(busy) {{
       btnSave.disabled = busy;
+      btnOpen.disabled = busy;
       btnTest.disabled = busy;
       btnRetry.disabled = busy;
       btnReset.disabled = busy;
+    }}
+
+    function openBackendOrigin(target) {{
+      const cleanTarget = String(target || window.location.origin).replace(/\/+$/, '');
+      window.location.replace(`${{cleanTarget}}/?force_app=1`);
+    }}
+
+    function updateOpenButton(statusData) {{
+      currentTargetOrigin = statusData.targetOrigin || '';
+      const ready = Boolean(statusData.probe && statusData.probe.kind === 'compatible' && currentTargetOrigin);
+      btnOpen.hidden = !ready;
     }}
 
     function renderProbe(probe, urlLabel) {{
@@ -356,9 +389,9 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
         }}
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
+        updateOpenButton(data);
         if (autoOpenIfReady && data.probe && data.probe.kind === 'compatible') {{
-          const target = data.targetOrigin || window.location.origin;
-          window.location.assign(`${{target}}/`);
+          openBackendOrigin(data.targetOrigin || window.location.origin);
         }}
       }} catch (err) {{
         renderError(`Failed to query desktop bridge status: ${{err}}`);
@@ -396,6 +429,12 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
       }}
     }});
 
+    btnOpen.addEventListener('click', () => {{
+      if (currentTargetOrigin) {{
+        openBackendOrigin(currentTargetOrigin);
+      }}
+    }});
+
     form.addEventListener('submit', async (ev) => {{
       ev.preventDefault();
       setBusy(true);
@@ -405,9 +444,10 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
         inputDirty = false;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
+        updateOpenButton(data);
         const target = data.targetOrigin || window.location.origin;
         if (data.probe && data.probe.kind === 'compatible') {{
-          window.location.assign(`${{target}}/`);
+          openBackendOrigin(target);
         }}
       }} catch (err) {{
         renderError(err.message || String(err));
@@ -428,6 +468,7 @@ pub fn render_setup_page(desktop_token: &str, app_version: &str) -> String {
         inputDirty = false;
         updateSourceHint(data);
         renderProbe(data.probe, data.backendUrl);
+        updateOpenButton(data);
       }} catch (err) {{
         renderError(err.message || String(err));
       }} finally {{
