@@ -8,6 +8,7 @@ describe('assertPluginUrlAllowed', () => {
         for (const bad of [
             '/__desktop/setup',
             '/__desktop/api/config',
+            '/__client/download',
             '/api/test_auth',
             '//evil.example/api',
             'file:///etc/passwd',
@@ -44,6 +45,15 @@ describe('assertPluginUrlAllowed', () => {
         ).toThrow()
         expect(() =>
             assertPluginUrlAllowed('https://example.com/__desktop/setup', APP_HREF),
+        ).toThrow()
+    })
+
+    it('blocks /__client paths on any host or port', () => {
+        expect(() =>
+            assertPluginUrlAllowed('http://127.0.0.1:54321/__client/download', APP_HREF),
+        ).toThrow()
+        expect(() =>
+            assertPluginUrlAllowed('https://example.com/__client/download/123', APP_HREF),
         ).toThrow()
     })
 

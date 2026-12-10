@@ -24,7 +24,7 @@ import {
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
-import { isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
+import { isTauriAndroid, isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
 import { language } from "src/lang";
@@ -226,6 +226,27 @@ export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer |
         a.style.display = 'none'
         a.click()
         a.remove()
+    }
+
+    if (isTauriAndroid) {
+        try {
+            const res = await fetch('/__client/download', {
+                method: 'POST',
+                headers: {
+                    'x-download-filename': encodeURIComponent(name),
+                },
+                body: data,
+            })
+            if (res.ok) {
+                const payload = await res.json().catch(() => null)
+                if (payload && typeof payload.url === 'string' && payload.url.startsWith('/__client/download/')) {
+                    downloadURL(payload.url, typeof payload.filename === 'string' ? payload.filename : name)
+                    return
+                }
+            }
+        } catch (error) {
+            console.warn('Android staged download failed, falling back to Blob URL:', error)
+        }
     }
 
     const blob = new Blob([data], { type: 'application/octet-stream' })

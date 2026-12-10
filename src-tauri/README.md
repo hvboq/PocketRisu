@@ -1,33 +1,39 @@
-# PocketRisu Desktop (Tauri 2)
+# PocketRisu Client Apps (Tauri 2: macOS, Windows, Android)
 
-Tauri 2 desktop shell for PocketRisu's existing Svelte 5 frontend.
+Native Tauri 2 client shells for connecting **macOS**, **Windows**, and **Android** devices to a single self-hosted PocketRisu backend server.
 
-## Architecture & Real Startup Dependencies
+## Architecture: 1 Central Backend + Multi-Platform Clients
 
-PocketRisu's frontend boots directly into Node-server mode (`globalThis.__NODE__ = true`, `globalThis.__PATCH_SYNC__ = true`) and relies on same-origin relative routes on the self-hosted backend:
+All user data (SQLite database, characters, chats, assets, password auth, backups, and AI model jobs) lives on your self-hosted PocketRisu Node backend (`server/node/server.cjs`). Each client app embeds the Svelte frontend (`dist/`) and starts an in-process Rust `axum` loopback bridge (`127.0.0.1:31000..46999`) that proxies `/api/*`, `/proxy*`, `/hub-proxy/*`, SSE streams, and WebSockets to the configured backend URL:
 
-- Auth & session lifecycle: `/api/test_auth`, `/api/crypto`, `/api/set_password`, `/api/login`, `/api/token/refresh`, `/api/session` (`HttpOnly; SameSite=Strict` `risu-session` cookie), `/api/session/lock-status`
-- SQLite KV, patch sync & assets: `/api/read`, `/api/write`, `/api/patch`, `/api/list`, `/api/remove`, `/api/db/flush`, `/api/asset/:hexKey`, `/api/chat-content/*`, `/api/backup/*`, `/api/db/*`
-- Streaming, relays & WebSockets: `/api/model-jobs*`, `/proxy`, `/proxy2`, `/hub-proxy/*`, `/proxy-stream-jobs*` (including `/proxy-stream-jobs/:jobId/ws`)
+- **Stable Per-Backend Loopback Origins & Cookie Isolation**: Each backend URL gets a deterministic loopback port and `__pr_<hash>_` cookie namespace so `localStorage`, IndexedDB, and session cookies stay isolated across multiple servers.
+- **No Native Local Database**: Client apps do not embed SQLite or run local Node processes; connecting another device to the same backend shares the exact same library and active generations.
+- **Server Discovery & Switching**:
+  - When a backend is unreachable (or first launched on mobile/remote devices), the client redirects to the built-in **Backend Setup** page (`/__desktop/setup`).
+  - Inside the app, open **Settings → Remote Access → Backend Server Settings** (or the **Backend Server Settings** button on login/connection error dialogs) at any time to switch servers. On desktop, **PocketRisu → Backend Settings…** in the menu bar also opens it.
+- **Android Downloads**: Server exports (e.g. `/api/backup/export`) and client-generated exports (`.charx`, `.risum`, `.risup`, `.json`, staged via same-origin `/__client/download`) stream natively into Android `Downloads` via `MainActivity.kt`.
 
-The experimental Rust server prototype (`server/rust` on the `rust-backend` branch) currently only serves `/healthz` and static files, returning `404` for `/api/*`. Until a Rust backend implements the full PocketRisu API, connect PocketRisu Desktop to an existing PocketRisu Node backend (`server/node/server.cjs`, default `http://127.0.0.1:6001`) or a remote self-hosted instance.
+> **Note**: The experimental Rust server prototype (`server/rust`) currently only serves `/healthz` and static files, returning `404` for `/api/*`. Connect client apps to `server/node/server.cjs` (via `pnpm runserver`, Docker, or a portable release).
 
-### How the Desktop Shell Works
+---
 
-- **Packaged Frontend**: `tauri.conf.json` bundles `../dist` directly into the Tauri binary (`frontendDist: "../dist"`). In `tauri dev`, frontend requests proxy to Vite (`http://127.0.0.1:5174`) with HMR support.
-- **Stable Per-Backend Loopback Origins & Cookie Isolation**: On startup, `src-tauri` assigns each normalized backend URL a deterministic, persisted loopback port (`127.0.0.1:31000..46999`) so WebView `localStorage` (ToS acceptance, plugin metadata, UI state) and IndexedDB survive relaunches and stay isolated across different servers. Because RFC 6265 scopes browser cookies by host rather than port, the bridge also namespaces `Set-Cookie` headers per backend (`__pr_<hash>_<name>`) and filters incoming `Cookie` headers on both HTTP and WebSocket requests so session cookies from one backend can never be forwarded to another.
-  - Serves the packaged frontend assets and injects `globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = true; globalThis.__POCKETRISU_DESKTOP__ = true;` into `index.html`.
-  - Reverse-proxies `/api/*`, `/proxy`, `/proxy2`, `/hub-proxy/*`, and `/proxy-stream-jobs*` (including 1.18.0 routes such as `/api/asset-manifests/*`, `/api/risu-account/*`, `/api/characters/*/archive`, streaming SSE/NDJSON bodies, binary assets, isolated cookies, and WebSocket upgrades) to the pinned self-hosted backend.
-- **Backend Setup & Failure Handling**: Before serving `/`, the bridge probes `<backend>/api/test_auth`. If the backend is unreachable, misconfigured, or is the limited Rust prototype (`/healthz` ok + `/api/test_auth` 404), it redirects to the isolated Desktop Control Origin's built-in Backend Setup & Diagnostics page (`/__desktop/setup`). App origins return `404` for `/__desktop/*`. Users can also open **PocketRisu → Backend Settings…** from the native menu at any time.
-- **Minimal Native Permissions**: `withGlobalTauri: false`, no filesystem/shell/http/dialog/process plugins, no remote IPC URLs, and only `"core:default"` in `capabilities/default.json`. Desktop setup mutations are served on an isolated loopback control origin and require a per-process random `X-Desktop-Token` plus explicit same-origin loopback `Origin` verification.
+## 1. Central Backend Server Setup
 
-## Entry Points
-
-Start your PocketRisu Node backend (in your desired data directory, or default workspace `save/`):
+Start the PocketRisu Node backend on your host machine or server (binds all interfaces on port `6001` by default; optional `HOST` env var restricts binding):
 
 ```sh
 corepack pnpm run runserver
 ```
+
+At startup the server prints its local and LAN addresses (for example `http://192.168.x.x:6001/`). You can also inspect and copy the detected **Local Network (Same Wi-Fi / LAN)** URLs or start a **Cloudflare Quick Tunnel** from **Settings → Remote Access**.
+
+- **Same PC (macOS / Windows)**: `http://127.0.0.1:6001`
+- **Same Wi-Fi / LAN (Android / other PCs)**: `http://<server-lan-ip>:6001`
+- **Remote / Tailscale**: `https://<machine>.<tailnet>.ts.net` (via `tailscale serve --bg http://localhost:6001`), HTTPS reverse proxy, or Quick Tunnel URL.
+
+---
+
+## 2. Desktop Clients (macOS & Windows)
 
 Run desktop development mode (Vite HMR + Tauri window):
 
@@ -35,7 +41,7 @@ Run desktop development mode (Vite HMR + Tauri window):
 corepack pnpm run tauri:dev
 ```
 
-Build the packaged desktop binary (and installers):
+Build packaged desktop installers (`.dmg`/`.app` on macOS, `.msi`/`.exe` on Windows):
 
 ```sh
 corepack pnpm run tauri:build
@@ -43,18 +49,40 @@ corepack pnpm run tauri:build
 corepack pnpm run tauri:build:nobundle
 ```
 
+---
+
+## 3. Android Client (`.apk`)
+
+Prerequisites:
+- Rust Android targets (`aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`)
+- Java 17/21/25 (e.g. Android Studio JBR, not OpenJDK 27+)
+- Android SDK + NDK `28.2.13676358` (`ANDROID_HOME`, `NDK_HOME`)
+
+Build a release APK (arm64, or universal for all ABIs):
+
+```sh
+corepack pnpm run tauri:android:build
+# Or universal multi-ABI APK:
+corepack pnpm run tauri:android:build:universal
+```
+
+By default, release APKs sign with the Android debug keystore so sideloading works immediately. To sign with a release keystore, set `POCKETRISU_ANDROID_KEYSTORE_PATH`, `POCKETRISU_ANDROID_KEYSTORE_PASSWORD`, `POCKETRISU_ANDROID_KEY_ALIAS`, and `POCKETRISU_ANDROID_KEY_PASSWORD`.
+
+---
+
+## Verification & Environment Variables
+
 Run Rust bridge & config tests (full desktop build, or headless without WebView/GTK system libraries):
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo test --no-default-features --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --no-default-features --manifest-path src-tauri/Cargo.toml
 ```
 
-## Optional Environment Variables
-
+Optional desktop environment variables:
 - `POCKETRISU_BACKEND_URL` — Override the target backend URL on launch (for example `http://127.0.0.1:6123`).
-- `POCKETRISU_BACKEND_CA_CERT` — Path to a PEM-encoded CA certificate to trust for self-hosted/LAN HTTPS backends (applied to both backend probes and HTTP proxy requests).
-- `POCKETRISU_DESKTOP_CONFIG_DIR` — Override where `backend.json` is stored (useful for isolated testing).
-- `POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR` — Override WebView profile storage directory (useful for isolated testing).
-- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Override the deterministic persisted per-backend origin port (`31000..46999`) with an explicit fixed loopback port.
+- `POCKETRISU_BACKEND_CA_CERT` — Path to a PEM-encoded CA certificate to trust for self-hosted/LAN HTTPS backends.
+- `POCKETRISU_DESKTOP_CONFIG_DIR` — Override where `backend.json` is stored.
+- `POCKETRISU_DESKTOP_WEBVIEW_DATA_DIR` — Override WebView profile storage directory.
+- `POCKETRISU_DESKTOP_BRIDGE_PORT` — Override the deterministic per-backend origin port (`31000..46999`).
 - `POCKETRISU_DESKTOP_BRIDGE_ADDR_FILE` — Write the active loopback bridge URL to a file once listening.
