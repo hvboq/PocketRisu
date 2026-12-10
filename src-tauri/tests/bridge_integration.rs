@@ -1807,3 +1807,100 @@ async fn isolates_loopback_ports_and_emits_csp_nonce_and_asset_etag() {
         .unwrap();
     assert_eq!(status_same_site.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn rejects_http_and_ws_subpath_escape_requests_before_contacting_backend() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let outside_hits = Arc::new(AtomicUsize::new(0));
+    let outside_http_hits = Arc::clone(&outside_hits);
+    let outside_ws_hits = Arc::clone(&outside_hits);
+
+    let router = Router::new()
+        .route(
+            "/subpath/api/test_auth",
+            get(|| async { Json(json!({ "status": "success" })) }),
+        )
+        .route(
+            "/secret",
+            get(move || {
+                let hits = Arc::clone(&outside_http_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "outside-secret"
+                }
+            }),
+        )
+        .route(
+            "/other-ws",
+            get(move |ws: WebSocketUpgrade| {
+                let hits = Arc::clone(&outside_ws_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.send(Message::Text("leaked".into())).await;
+                    })
+                }
+            }),
+        );
+
+    let backend_addr = spawn_mock_server(router).await;
+    let backend_url = format!("http://{backend_addr}/subpath");
+    let config_dir = tempfile::tempdir().unwrap();
+    let dist_dir = create_temp_dist();
+
+    let bridge = start_bridge(BridgeOptions {
+        fixed_port: None,
+        config_dir: config_dir.path().to_path_buf(),
+        env_backend_url: Some(backend_url),
+        asset_source: AssetSource::Directory(dist_dir.path().to_path_buf()),
+        app_version: "1.18.0-test".to_string(),
+        addr_file: None,
+    })
+    .await
+    .unwrap();
+
+    let host = format!("127.0.0.1:{}", bridge.addr.port());
+    for raw_path in [
+        "/api/../../secret",
+        "/api/%2e%2e/%2e%2e/secret",
+        "/api/..%2f..%2fsecret",
+    ] {
+        let raw_req = format!("GET {raw_path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for HTTP subpath escape '{raw_path}', got: {resp}"
+        );
+    }
+
+    for ws_path in [
+        "/proxy-stream-jobs/../../other-ws",
+        "/proxy-stream-jobs/%2e%2e/%2e%2e/other-ws",
+    ] {
+        let raw_ws = format!(
+            "GET {ws_path} HTTP/1.1\r\n\
+             Host: {host}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade, close\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let mut sock = TcpStream::connect(bridge.addr).await.unwrap();
+        sock.write_all(raw_ws.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for WS subpath escape '{ws_path}', got: {resp}"
+        );
+    }
+
+    assert_eq!(outside_hits.load(Ordering::SeqCst), 0);
+}

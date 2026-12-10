@@ -898,7 +898,7 @@ describe('model-jobs security and WS heartbeat', () => {
         let appPort = 0
         const store = createModelJobs({
             saveDir: dir,
-            wsHeartbeatMs: 40,
+            wsHeartbeatMs: 250,
             getServerPort: () => appPort,
         })
 
@@ -933,13 +933,15 @@ describe('model-jobs security and WS heartbeat', () => {
         const baseUrl = `http://127.0.0.1:${appPort}`
         const wsBase = `ws://127.0.0.1:${appPort}`
 
-        // Slow upstream that delays first chunk so heartbeat fires during pause
+        // Hold the upstream response until the heartbeat has reached the client.
+        let releaseUpstream!: () => void
+        const waitForHeartbeat = new Promise<void>((resolve) => { releaseUpstream = resolve })
         const slowUpstream = http.createServer((_req, res) => {
             res.writeHead(200, { 'content-type': 'text/plain' })
-            setTimeout(() => {
+            void waitForHeartbeat.then(() => {
                 res.write('delayed-byte')
                 res.end()
-            }, 140)
+            })
         })
         const slowPort = await listen(slowUpstream)
 
@@ -949,7 +951,9 @@ describe('model-jobs security and WS heartbeat', () => {
                 'http://169.254.170.2/v2/credentials',
                 'http://[fd00:ec2::254]/latest/meta-data/',
                 'http://metadata.google.internal/computeMetadata/v1/',
+                'http://[::ffff:100.100.100.200]/',
                 `http://127.0.0.1:${appPort}/api/read`,
+                `http://[::ffff:127.0.0.1]:${appPort}/api/read`,
                 `http://localhost:${appPort}/api/read`,
             ]) {
                 const res = await fetch(`${baseUrl}/api/model-jobs`, {
@@ -996,15 +1000,15 @@ describe('model-jobs security and WS heartbeat', () => {
                         return
                     }
                     const msg = JSON.parse(raw.toString())
-                    if (msg.type === 'ping') pingCount++
+                    if (msg.type === 'ping') { pingCount++; releaseUpstream() }
                     else if (msg.type === 'end') doneStatus = msg.status
                 })
                 ws.on('close', () => resolve({ pings: pingCount, data: Buffer.concat(chunks).toString('utf8'), endStatus: doneStatus }))
                 ws.on('error', reject)
             })
             expect(pings).toBeGreaterThanOrEqual(1)
-            expect(data).toBe('delayed-byte')
             expect(endStatus).toBe('done')
+            expect(data).toBe('delayed-byte')
 
             // Stale session refused on /claim (423), active session allowed (200)
             const staleClaim = await fetch(`${baseUrl}/api/model-jobs/${jobId}/claim`, {
@@ -1019,6 +1023,7 @@ describe('model-jobs security and WS heartbeat', () => {
             })
             expect(okClaim.status).toBe(200)
         } finally {
+            releaseUpstream()
             store.close()
             await new Promise((r) => slowUpstream.close(r))
             await new Promise((r) => server.close(r))

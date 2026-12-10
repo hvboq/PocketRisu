@@ -48,6 +48,21 @@ describe('save request deadlines (#114)', () => {
     beforeEach(() => { vi.useFakeTimers() })
     afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
+    test('an idle backup import reports an unconfirmed restore even when abort fires synchronously', async () => {
+        const storage = setUpStorage(vi.fn())
+        vi.spyOn(storage, 'prepareImport').mockResolvedValue()
+        vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (this: XMLHttpRequest) {
+            this.upload.dispatchEvent(new ProgressEvent('load'))
+        })
+        const abort = vi.spyOn(XMLHttpRequest.prototype, 'abort').mockImplementation(function (this: XMLHttpRequest) {
+            this.dispatchEvent(new ProgressEvent('abort'))
+        })
+        const state = track(storage.importBackup(new Blob(['backup'])))
+        await vi.advanceTimersByTimeAsync(90_000)
+        expect(abort).toHaveBeenCalledOnce()
+        expect((state.error as Error).message).toContain('server did not confirm the restore')
+    })
+
     for (const [name, run] of requests) {
         test(`${name}: no answer fails after the deadline even when fetch ignores the abort`, async () => {
             const fetchMock = silentFetch()

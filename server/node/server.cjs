@@ -11,7 +11,7 @@ const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkS
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit')
+const { rateLimit } = require('express-rate-limit')
 const { WebSocketServer } = require('ws')
 const Vips = require('wasm-vips')
 let _vipsPromise = null
@@ -150,38 +150,14 @@ function computeBufferEtag(buffer) {
 }
 
 function computeDatabaseEtagFromObject(databaseObject) {
-    if (!databaseObject || typeof databaseObject !== 'object' || Array.isArray(databaseObject)) {
-        return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
-    }
-    const keyHashes = databasePatchHashCache.keyHashes(databaseObject);
-    const orderedKeys = Object.keys(keyHashes).sort();
-    const h = nodeCrypto.createHash('md5');
-    for (const k of orderedKeys) {
-        h.update(k);
-        h.update(':');
-        h.update(String(keyHashes[k]));
-        h.update(';');
-    }
-    return h.digest('hex');
+    // Patch hashes can match when nested settings swap values. Full writes
+    // must compare the revision of the serialized client view.
+    return computeBufferEtag(encodeRisuSaveLegacy(databaseObject));
 }
 
 function isLoopbackSocket(req) {
     const addr = String(req?.socket?.remoteAddress || '');
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
-function rateLimitClientKey(req) {
-    if (isLoopbackSocket(req)) {
-        const cfIp = typeof req.headers?.['cf-connecting-ip'] === 'string'
-            ? req.headers['cf-connecting-ip'].trim()
-            : '';
-        if (cfIp) return ipKeyGenerator(cfIp);
-        const xff = typeof req.headers?.['x-forwarded-for'] === 'string'
-            ? req.headers['x-forwarded-for'].split(',')[0].trim()
-            : '';
-        if (xff) return ipKeyGenerator(xff);
-    }
-    return ipKeyGenerator(req.ip || req.socket?.remoteAddress || '127.0.0.1');
 }
 
 function isSameHostBrowserRequest(req) {
@@ -2431,7 +2407,6 @@ const proxyStreamJobs = new Map();
 const loginRouteLimiter = rateLimit({
     windowMs: 30 * 1000,
     max: 10,
-    keyGenerator: rateLimitClientKey,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many attempts. Please wait and try again later.' },
@@ -2441,7 +2416,6 @@ const loginRouteLimiter = rateLimit({
 const refreshRouteLimiter = rateLimit({
     windowMs: 30 * 1000,
     max: 30,
-    keyGenerator: rateLimitClientKey,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many refresh attempts. Please wait and try again later.' },
@@ -3809,7 +3783,8 @@ function isBlockedProxyMetadataHost(hostname) {
         || h === 'metadata.google.internal'
         || h === 'metadata.goog'
         || h === '100.100.100.200'
-        || h === '::ffff:100.100.100.200';
+        || h === '::ffff:100.100.100.200'
+        || h === '::ffff:6464:64c8';
 }
 
 function isSelfServerTargetUrl(parsedTargetUrl) {
@@ -3825,6 +3800,7 @@ function isSelfServerTargetUrl(parsedTargetUrl) {
         || h === '0.0.0.0'
         || h === '::'
         || h === '::ffff:127.0.0.1'
+        || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)
         || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
     ) {
         return true;
@@ -4675,13 +4651,14 @@ app.get('/api/read', async (req, res, next) => {
             if (!dbCache[filePath]) {
                 return res.send();
             }
-            if (!dbEtag) {
-                dbEtag = computeDatabaseEtagFromObject(dbCache[filePath]);
-            }
-            if (req.headers['if-none-match'] === dbEtag) {
+            if (dbEtag && req.headers['if-none-match'] === dbEtag) {
                 return res.status(304).end();
             }
             const value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+            if (!dbEtag) {
+                dbEtag = computeBufferEtag(value);
+                if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
+            }
             res.setHeader('x-db-etag', dbEtag);
             res.setHeader('Content-Type', 'application/octet-stream');
             return res.send(value);

@@ -260,6 +260,41 @@ describe('makeJobFetch', () => {
         })
     })
 
+    test('reattaches when a completed job has unread journal bytes', async () => {
+        const { calls } = setupServer({
+            streamChunksQueue: [['hel'], ['hello world']],
+            job: { status: 'done', bytes: 11 },
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(await drain(res)).toBe('hello world')
+        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(2)
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1))
+    })
+
+    test('ignores a successful intermediary page when reattaching a journal', async () => {
+        const { fetchMock } = setupServer({
+            streamChunksQueue: [['hel'], ['hello world']],
+            jobQueue: [{ status: 'running' }, { status: 'done', bytes: 11 }],
+        })
+        let attaches = 0
+        vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            if (String(input) === '/api/model-jobs/job-1/stream' && ++attaches === 2) {
+                return Promise.resolve(new Response('<html>gateway</html>', { status: 200 }))
+            }
+            return fetchMock(input, init)
+        }))
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(await drain(res)).toBe('hello world')
+        expect(attaches).toBe(3)
+    })
+
+    test('does not claim a completed job when its unread tail cannot be recovered', async () => {
+        const { calls } = setupServer({ streamChunks: ['hel'], job: { status: 'done', bytes: 11 } })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        await expect(drain(res)).rejects.toThrow(ModelJobConnectionLostError)
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
+    })
+
     test('reattach cycles without progress eventually error the body (끊김 ≠ 완료), no claim', async () => {
         // Server accepts every reattach but the job never progresses nor
         // finishes — the no-progress cap must break the loop.

@@ -597,6 +597,10 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                     const res = await fetch(`/api/model-jobs/${jobId}/stream`, { headers: await authHeader(), signal })
                     if (res.status === 404) return false // job rotated/deleted
                     if (!res.ok || !res.body) continue
+                    if (streamRes!.headers.has('x-model-job-id') && res.headers.get('x-model-job-id') !== jobId) {
+                        void res.body.cancel().catch(() => {})
+                        continue
+                    }
                     reader = res.body.getReader()
                     closeActiveTransport = () => { void reader.cancel().catch(() => {}) }
                     skipRemaining = bytesDelivered
@@ -646,7 +650,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         detach()
                         throw abortError()
                     }
-                    let job: { status?: string, error?: string } | null = null
+                    let job: { status?: string, error?: string, bytes?: number } | null = null
                     try {
                         const res = await fetch(`/api/model-jobs/${jobId}`, { headers: await authHeader() })
                         if (res.ok) job = await res.json()
@@ -654,7 +658,7 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                         // Status check unreachable — same as a lost tail; the
                         // reattach path below covers it.
                     }
-                    if (job?.status === 'done') {
+                    if (job?.status === 'done' && (typeof job.bytes !== 'number' || bytesDelivered >= job.bytes)) {
                         detach()
                         controller.close()
                         // Claim fire-and-forget: marks the job as collected so

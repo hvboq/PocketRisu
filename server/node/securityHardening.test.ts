@@ -162,6 +162,17 @@ describe('security and durability hardening regressions', () => {
     })
     expect(nonHttp.status).toBe(400)
 
+    for (const target of [
+      'http://[::ffff:100.100.100.200]/',
+      `http://[::ffff:127.0.0.1]:${srv.port}/api/read`,
+    ]) {
+      const blocked = await fetch(`${srv.baseUrl}/proxy2`, {
+        method: 'POST',
+        headers: { 'risu-auth': srv.jwt, 'risu-url': encodeURIComponent(target) },
+      })
+      expect(blocked.status, target).toBe(400)
+    }
+
     let receivedHeaders: http.IncomingHttpHeaders = {}
     const echoSrv = http.createServer((req, res) => {
       receivedHeaders = req.headers

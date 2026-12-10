@@ -518,7 +518,8 @@ function createModelJobs(opts = {}) {
             hostNoBrackets === 'metadata.google.internal' ||
             hostNoBrackets === 'metadata.goog' ||
             hostNoBrackets === '100.100.100.200' ||
-            hostNoBrackets === '::ffff:100.100.100.200'
+            hostNoBrackets === '::ffff:100.100.100.200' ||
+            hostNoBrackets === '::ffff:6464:64c8'
         ) {
             return true;
         }
@@ -532,6 +533,7 @@ function createModelJobs(opts = {}) {
                     hostNoBrackets === '0.0.0.0' ||
                     hostNoBrackets === '::' ||
                     hostNoBrackets === '::ffff:127.0.0.1' ||
+                    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(hostNoBrackets) ||
                     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostNoBrackets)
                 ) {
                     return true;

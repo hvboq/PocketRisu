@@ -1271,8 +1271,8 @@ export class NodeStorage{
                 if (!uploadComplete || settled) return
                 clearPostUploadTimer()
                 postUploadTimer = setTimeout(() => {
+                    fail(new Error('Backup upload finished, but the server did not confirm the restore. Check the restored data before retrying.'))
                     try { xhr.abort() } catch {}
-                    fail(new Error('backup import timed out waiting for server commit'))
                 }, POST_UPLOAD_IDLE_MS)
             }
 

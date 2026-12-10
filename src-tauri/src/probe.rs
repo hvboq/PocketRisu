@@ -76,6 +76,13 @@ pub fn load_custom_ca_bundle(path: &Path) -> Result<CustomCaBundle, String> {
             path.display()
         ));
     }
+    let mut validator = reqwest::Client::builder();
+    for cert in &reqwest_certs {
+        validator = validator.add_root_certificate(cert.clone());
+    }
+    validator.build().map_err(|err| {
+        format!("Failed to parse PEM CA certificate '{}': {err}", path.display())
+    })?;
     Ok(CustomCaBundle { pem, reqwest_certs })
 }
 
@@ -300,5 +307,12 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
         fs::write(&invalid_path, "not a pem certificate").unwrap();
         let invalid_err = load_custom_ca_cert(&invalid_path).unwrap_err();
         assert!(invalid_err.contains("Failed to parse PEM CA certificate"));
+
+        let corrupt = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        for contents in [corrupt.to_string(), format!("{TEST_CA_PEM}\n{corrupt}")] {
+            fs::write(&invalid_path, contents).unwrap();
+            let err = load_custom_ca_bundle(&invalid_path).unwrap_err();
+            assert!(err.contains("Failed to parse PEM CA certificate"));
+        }
     }
 }
