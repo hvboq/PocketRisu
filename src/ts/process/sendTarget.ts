@@ -1,5 +1,5 @@
 import { get } from 'svelte/store'
-import { requestImmediateSave, trackChatForSave } from '../globalApi.svelte'
+import { requestImmediateSave, trackCharacterForSave, trackChatForSave } from '../globalApi.svelte'
 import { DBState, selectedCharID } from '../stores.svelte'
 
 export type SendTarget = { chaId?: string, chatId?: string }
@@ -22,6 +22,9 @@ export function saveSendTargetIfHidden({ chaId, chatId }: SendTarget) {
     if (!target || target._placeholder) return
     const shown = DBState.db.characters[get(selectedCharID)]
     if (shown?.chaId === chaId && shown?.chats?.[shown.chatPage]?.id === chatId) return
+    if (shown?.chaId !== chaId) {
+        trackCharacterForSave(chaId)
+    }
     trackChatForSave(chaId, chatId)
     void requestImmediateSave()
 }

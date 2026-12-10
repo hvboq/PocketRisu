@@ -2,7 +2,8 @@ import { getDatabase, setDatabase } from 'src/ts/storage/database.svelte';
 import { selectedCharID } from 'src/ts/stores.svelte';
 import { get } from 'svelte/store';
 import { sendChat } from '../index.svelte';
-import { endAllGenerations } from '../generationState';
+import { chatGenKey, isCharacterGenerating, isChatGenerating } from '../generationState';
+import { resolveSendTarget } from '../sendContext';
 import { downloadFile } from 'src/ts/globalApi.svelte';
 import { HypaProcesser } from '../memory/hypamemory';
 import { BufferToText as BufferToText, selectMultipleFile } from 'src/ts/util';
@@ -23,6 +24,7 @@ async function sendPofile(arg:sendFileArg){
     const db = getDatabase()
     let currentChar = db.characters[get(selectedCharID)]
     let currentChat = currentChar.chats[currentChar.chatPage]
+    const target = { chaId: currentChar.chaId, chatId: currentChat.id }
     const lines = arg.file.split('\n')
     for(let i=0;i<lines.length;i++){
         console.log(i)
@@ -39,16 +41,18 @@ async function sendPofile(arg:sendFileArg){
             if(note !== ''){
                 text = `Note: ${note}\n${text}`
             }
+            const resolved = resolveSendTarget(target)
+            if (!resolved || isChatGenerating(chatGenKey(target.chatId)) || isCharacterGenerating(target.chaId)) return
+            currentChat = resolved.chat
             currentChat.message.push({
                 role: 'user',
                 data: text
             })
-            currentChar.chats[currentChar.chatPage] = currentChat
-            db.characters[get(selectedCharID)] = currentChar
-            endAllGenerations()
-            await sendChat(-1);
-            currentChar = db.characters[get(selectedCharID)]
-            currentChat = currentChar.chats[currentChar.chatPage]
+            if (!await sendChat(-1, { target })) return
+            const sentTarget = resolveSendTarget(target)
+            if (!sentTarget) return
+            currentChar = sentTarget.char
+            currentChat = sentTarget.chat
             const res = currentChat.message[currentChat.message.length-1]
             const msgStr = res.data.split('\n').filter((a) => {
                 return a !== ''

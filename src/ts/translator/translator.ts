@@ -1,6 +1,6 @@
 import { get } from "svelte/store"
 import { parseChatML } from "../parser/chatML";
-import { getDatabase, type character, type customscript } from "../storage/database.svelte"
+import { getDatabase, type Chat, type character, type customscript } from "../storage/database.svelte"
 import {
     defaultTranslatorPrompt,
     getCurrentTranslatorPresetFromState,
@@ -10,6 +10,8 @@ import { globalFetch } from "../globalApi.svelte"
 import { notifyError } from "../alert"
 import { requestChatData } from "../process/request/request"
 import { doingChat, type OpenAIChat } from "../process/index.svelte"
+import { isCharacterGenerating } from "../process/generationState"
+import { resolveSendTarget, type ActiveSendContext } from "../process/sendContext"
 import { applyMarkdownToNode, risuChatParser, type simpleCharacterArgument } from "../parser/parser.svelte"
 import { selectedCharID } from "../stores.svelte"
 import { clearPersistentPrefix, listPersistentKeys, makeHashedStorageKey, readPersistentJson, writePersistentJson } from "../storage/persistentKv"
@@ -310,7 +312,10 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
         }
     }
     let db = getDatabase()
-    let DoingChat = get(doingChat)
+    const targetChaId = alwaysExistChar && 'chaId' in alwaysExistChar && alwaysExistChar.chaId !== 'simple'
+        ? alwaysExistChar.chaId
+        : undefined
+    let DoingChat = targetChaId ? isCharacterGenerating(targetChaId) : get(doingChat)
     if(DoingChat){
         if(isExpTranslator()){
             if(!(db.translatorType === 'llm' && await getLLMCache(html) !== null)){
@@ -322,7 +327,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
         const tr = db.translator || 'en'
         const from = db.translatorInputLanguage
         let translated = false
-        const r = await translateLLM(html, {to: tr, from: from, regenerate, onCacheState: (cached) => { translated = !cached }})
+        const r = await translateLLM(html, {to: tr, from: from, regenerate, char: alwaysExistChar, onCacheState: (cached) => { translated = !cached }})
         if(translated && db.playMessageOnTranslateEnd){
             playNotificationSound(db.translateSound, db.translateSoundVolume)
         }
@@ -536,7 +541,16 @@ function needSuperChunkedTranslate(){
     return getDatabase().translatorType === 'deeplX'
 }
 
-async function translateLLM(text:string, arg:{to:string, from:string, regenerate?:boolean,translatorNote?:string, onCacheState?:(cached:boolean) => void}):Promise<string>{
+async function translateLLM(text:string, arg:{
+    to:string,
+    from:string,
+    regenerate?:boolean,
+    translatorNote?:string,
+    onCacheState?:(cached:boolean) => void,
+    char?:character|simpleCharacterArgument,
+    chat?:Chat,
+    sendContext?:ActiveSendContext,
+}):Promise<string>{
     if(!text.trim()){
         return text
     }
@@ -571,8 +585,11 @@ async function translateLLM(text:string, arg:{to:string, from:string, regenerate
     })
 
     const db = getDatabase()
+    const resolvedTarget = arg.sendContext ? resolveSendTarget(arg.sendContext) : null
     const charIndex = get(selectedCharID)
-    const currentChar = db.characters[charIndex]
+    const fallbackChar = db.characters[charIndex]
+    const currentChar = resolvedTarget?.char ?? (arg.char?.type === 'character' ? arg.char : fallbackChar)
+    const targetChat = arg.chat ?? resolvedTarget?.chat
     let translatorNote = ""
     console.log(arg.translatorNote)
     if(arg.translatorNote){
@@ -608,6 +625,9 @@ async function translateLLM(text:string, arg:{to:string, from:string, regenerate
     const rq = await requestChatData({
         formated,
         bias: {},
+        currentChar: currentChar?.type === 'character' ? currentChar : undefined,
+        targetChat,
+        sendContext: arg.sendContext,
         useStreaming: false,
         noMultiGen: true,
         maxTokens: preset.maxResponse,
