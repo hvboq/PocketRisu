@@ -81,11 +81,13 @@
         return null
     })
 
-    // Second-row detail: model · think (when both present) · tok/s. Empty parts dropped.
+    // Second-row detail: character (when present) · model · think · tok/s. Empty parts dropped.
     const detail = $derived.by(() => {
         const e = entry
         if (!e) return ''
-        const parts: string[] = [e.label]
+        const parts: string[] = []
+        if (e.characterName) parts.push(e.characterName)
+        parts.push(e.label)
         if (e.responseTokens > 0 && e.thinkingTokens > 0) parts.push(`${rs?.thinkingTokensLabel ?? 'think'} ${fmt(e.thinkingTokens)}`)
         if (e.tokPerSec > 0) parts.push(`${Math.round(e.tokPerSec)} ${rs?.tokensPerSec ?? 'tok/s'}`)
         return parts.join(' · ')
@@ -131,7 +133,7 @@
             </div>
 
             {#if entry.error}
-                <div class="rs-detail rs-error truncate">{entry.error} · {entry.label}</div>
+                <div class="rs-detail rs-error truncate">{#if entry.characterName}{entry.characterName} · {/if}{entry.error} · {entry.label}</div>
             {:else if detail}
                 <div class="rs-detail truncate">{detail}</div>
             {/if}

@@ -22,6 +22,7 @@ import {
 import { type OpenAIChat } from "../index.svelte";
 import { requestChatData } from "../request/request";
 import { resolveChatMaxResponseTokens, resolveClassicModelId } from "../request/modelPresetBinding";
+import type { ActiveSendContext } from "../sendContext";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { chatCompletion, unloadEngine } from "../webllm";
 import { hypaV3ProgressStore } from "src/ts/stores.svelte";
@@ -103,9 +104,11 @@ export async function hypaMemoryV3(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    abortSignal?: AbortSignal,
+    sendContext?: ActiveSendContext
 ): Promise<HypaV3Result> {
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     try {
         if (settings.useExperimentalImpl) {
@@ -117,7 +120,9 @@ export async function hypaMemoryV3(
                 maxContextTokens,
                 room,
                 char,
-                tokenizer
+                tokenizer,
+                abortSignal,
+                sendContext
             );
         }
 
@@ -127,7 +132,9 @@ export async function hypaMemoryV3(
             maxContextTokens,
             room,
             char,
-            tokenizer
+            tokenizer,
+            abortSignal,
+            sendContext
         );
     } catch (error) {
         if (error instanceof Error) {
@@ -161,10 +168,12 @@ async function hypaMemoryV3MainExp(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    abortSignal?: AbortSignal,
+    sendContext?: ActiveSendContext
 ): Promise<HypaV3Result> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     // Validate settings
     if (settings.recentMemoryRatio + settings.similarMemoryRatio > 1) {
@@ -385,7 +394,7 @@ async function hypaMemoryV3MainExp(
         };
 
         const summarizationTasks = toSummarizeArray.map(
-            (item) => () => summarize(item)
+            (item) => () => summarize(item, false, { char, chat: room, abortSignal, sendContext })
         );
 
         // Start of performance measurement: summarize
@@ -941,10 +950,12 @@ async function hypaMemoryV3Main(
     maxContextTokens: number,
     room: Chat,
     char: character,
-    tokenizer: ChatTokenizer
+    tokenizer: ChatTokenizer,
+    abortSignal?: AbortSignal,
+    sendContext?: ActiveSendContext
 ): Promise<HypaV3Result> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const settings = getCurrentHypaV3Preset(char, room).settings;
 
     // Validate settings
     if (settings.recentMemoryRatio + settings.similarMemoryRatio > 1) {
@@ -1132,7 +1143,7 @@ async function hypaMemoryV3Main(
             );
 
             try {
-                const summarizeResult = await summarize(toSummarize);
+                const summarizeResult = await summarize(toSummarize, false, { char, chat: room, abortSignal, sendContext });
 
                 data.summaries.push({
                     text: summarizeResult,
@@ -1365,7 +1376,7 @@ async function hypaMemoryV3Main(
                 );
 
                 try {
-                    const summarizeResult = await summarize(recentChats);
+                    const summarizeResult = await summarize(recentChats, false, { char, chat: room, abortSignal, sendContext });
 
                     queries.push(summarizeResult);
                 } catch (error) {
@@ -1662,9 +1673,20 @@ function sanitizeSummaryContent(content: string): string {
     return content.replace(inlayTokenRegex, "[Image]");
 }
 
-export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolean = false): Promise<string> {
+export async function summarize(
+    oaiMessages: OpenAIChat[],
+    isResummarize: boolean = false,
+    opts?: {
+        char?: character;
+        chat?: Chat;
+        abortSignal?: AbortSignal;
+        sendContext?: ActiveSendContext;
+    }
+): Promise<string> {
     const db = getDatabase();
-    const settings = getCurrentHypaV3Preset().settings;
+    const targetChar = opts?.char ?? getCurrentCharacter();
+    const targetChat = opts?.chat ?? getCurrentChat();
+    const settings = getCurrentHypaV3Preset(targetChar, targetChat).settings;
 
     const strMessages = oaiMessages
         .map((chat) => `${chat.role}: ${sanitizeSummaryContent(chat.content)}`)
@@ -1696,7 +1718,7 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
         // Match requestChatDataMain's model resolution (a legacy model bound
         // to the chat's memory slot included). A ModelPreset memory slot sends
         // no classic request, so no local-network URL applies.
-        const actualModel = resolveClassicModelId(getCurrentChat(), 'memory');
+        const actualModel = resolveClassicModelId(targetChat, 'memory');
         let subModelUrl = '';
         if (actualModel === 'reverse_proxy') {
             subModelUrl = db.forceReplaceUrl ?? '';
@@ -1708,11 +1730,15 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
             {
                 formated,
                 bias: {},
+                currentChar: targetChar,
+                targetChat,
+                sendContext: opts?.sendContext,
                 useStreaming: false,
                 noMultiGen: true,
                 forceLocalNetwork: isLocalNetworkUrl(subModelUrl),
             },
-            "memory"
+            "memory",
+            opts?.abortSignal
         );
 
         if (response.type === "streaming" || response.type === "multiline") {
@@ -1768,10 +1794,11 @@ export async function summarize(oaiMessages: OpenAIChat[], isResummarize: boolea
     return result;
 }
 
-export function getCurrentHypaV3Preset(): HypaV3Preset {
+export function getCurrentHypaV3Preset(charArg?: character, chatArg?: Chat): HypaV3Preset {
     const db = getDatabase();
-    const char = getCurrentCharacter();
-    const preset = getActiveHypaV3Preset(db, char, char?.chats?.[char.chatPage]);
+    const char = charArg ?? getCurrentCharacter();
+    const chat = chatArg ?? char?.chats?.[char.chatPage];
+    const preset = getActiveHypaV3Preset(db, char, chat);
 
     if (!preset) {
         throw new Error("Preset not found. Please select a valid preset.");

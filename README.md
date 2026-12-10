@@ -38,7 +38,7 @@ PocketRisu is a self-hosted AI roleplay chat platform you run on your PC or pers
 
 ## Documentation
 
-- [Tauri desktop app setup and build](src-tauri/README.md)
+- [Client setup and build for macOS, Windows and Android](src-tauri/README.md)
 - [Installation guide](docs/en/install.md)
 - [RisuAI migration guide](docs/en/migration.md)
 - [Remote access guide](docs/en/remote.md)

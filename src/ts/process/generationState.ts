@@ -15,6 +15,7 @@ import { derived, get, writable, type Readable } from "svelte/store"
 
 export interface GenState {
     generationId: string
+    chaId?: string
     // 'live' = a send running in this client (feeds the global doingChat
     // compat store). 'background' = a server-side job reattached by
     // jobRecovery: it holds the per-chat send guard but must NOT flip the
@@ -22,6 +23,7 @@ export interface GenState {
     // for up to the job-poll deadline).
     kind: 'live' | 'background'
     abortController?: AbortController
+    stage: number
     startedAt: number
 }
 
@@ -34,6 +36,13 @@ export const doingChat = writable(false)
 export const chatProcessStage = writable(0)
 
 export const isAnyGenerating: Readable<boolean> = derived(generationStates, (m) => m.size > 0)
+export const generatingCharacterIds: Readable<Set<string>> = derived(generationStates, (m) => {
+    const ids = new Set<string>()
+    for (const entry of m.values()) {
+        if (entry.chaId) ids.add(entry.chaId)
+    }
+    return ids
+})
 
 // Abort controllers registered by the UI before sendChat creates the map entry
 // (the screen creates the controller, then sendChat registers the generation).
@@ -70,19 +79,48 @@ export function isChatGenerating(chatKey: string): boolean {
     return get(generationStates).has(chatKey)
 }
 
-export function startGeneration(chatKey: string, generationId: string, kind: 'live' | 'background' = 'live'): void {
+export function getCharacterGeneration(chaId: string | undefined): { chatKey: string, state: GenState } | null {
+    if (!chaId) return null
+    for (const [chatKey, state] of get(generationStates)) {
+        if (state.chaId === chaId) return { chatKey, state }
+    }
+    return null
+}
+
+export function isCharacterGenerating(chaId: string | undefined): boolean {
+    return getCharacterGeneration(chaId) !== null
+}
+
+export function getChatGenerationStage(chatKey: string): number {
+    return get(generationStates).get(chatKey)?.stage ?? 0
+}
+
+export function startGeneration(
+    chatKey: string,
+    generationId: string,
+    kindOrOpts: 'live' | 'background' | { kind?: 'live' | 'background', chaId?: string } = 'live'
+): void {
+    const kind = typeof kindOrOpts === 'string' ? kindOrOpts : (kindOrOpts.kind ?? 'live')
+    const chaId = typeof kindOrOpts === 'string' ? undefined : kindOrOpts.chaId
     const abortController = pendingAborts.get(chatKey)
     generationStates.update((m) => {
         const next = new Map(m)
-        next.set(chatKey, { generationId, kind, abortController, startedAt: Date.now() })
+        next.set(chatKey, { generationId, chaId, kind, abortController, stage: 0, startedAt: Date.now() })
         return next
     })
     syncDoingChat()
 }
 
-// Thin wrapper over the global compat store (the per-key stage field had no
-// consumers; last writer wins, same as the previous global-only behavior).
-export function setGenerationStage(_chatKey: string, stage: number): void {
+// Updates both the per-chat stage inside `generationStates` and the global
+// compat store (`chatProcessStage`) for legacy consumers.
+export function setGenerationStage(chatKey: string, stage: number): void {
+    generationStates.update((m) => {
+        const cur = m.get(chatKey)
+        if (!cur || cur.stage === stage) return m
+        const next = new Map(m)
+        next.set(chatKey, { ...cur, stage })
+        return next
+    })
     chatProcessStage.set(stage)
 }
 
@@ -126,7 +164,7 @@ export const STOP_GRACE_MS = 8000
 // Background entries are left alone: their job poll loop owns the release.
 // No inactivity timer on purpose: a long thinking response can stay silent
 // for minutes, so only an explicit Stop escalates.
-export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForceReleased?: (chatKey: string) => void } = {}): void {
+export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForceReleased?: (chatKey: string, generationId: string) => void } = {}): void {
     const target = get(generationStates).get(chatKey)
     abortGeneration(chatKey)
     if (!target || target.kind !== 'live') return
@@ -134,7 +172,7 @@ export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForc
         const current = get(generationStates).get(chatKey)
         if (!current || current.generationId !== target.generationId) return
         if (endGeneration(chatKey, { generationId: target.generationId })) {
-            opts.onForceReleased?.(chatKey)
+            opts.onForceReleased?.(chatKey, target.generationId)
         }
     }, opts.graceMs ?? STOP_GRACE_MS)
 }

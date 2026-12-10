@@ -47,6 +47,7 @@ import type { AdapterChatStreamDelta, AdapterUsage } from 'src/ts/preset/adapter
 export interface ModelJobRecord {
     id: string
     chatId: string
+    characterId?: string | null
     generationId?: string | null
     adapterKind?: string | null
     /** Model id, recorded at job creation (absent on jobs from older builds). */
@@ -558,8 +559,13 @@ export function attachRunningJob(job: ModelJobRecord): void {
     // global doingChat (which would lock every send UI for up to the poll
     // deadline). Survives endAllGenerations cleanup writes for the same reason.
     let controller: AbortController | undefined
+    const db = getDatabase()
+    const ownerChar = (job.characterId
+        ? db.characters?.find((c) => c?.chaId === job.characterId)
+        : undefined)
+        ?? db.characters?.find((c) => c?.chats?.some((ch) => ch?.id === job.chatId))
     if (!get(generationStates).has(genKey)) {
-        startGeneration(genKey, registeredGenId, 'background')
+        startGeneration(genKey, registeredGenId, { kind: 'background', chaId: ownerChar?.chaId ?? job.characterId ?? undefined })
         // Wire the Stop button: aborting DELETEs the job (server aborts the
         // upstream), stops the poll loop, and releases guard + status.
         controller = new AbortController()
@@ -570,6 +576,7 @@ export function attachRunningJob(job: ModelJobRecord): void {
         safeStatus(() => startStatus(statusId, {
             kind: 'main',
             label: job.adapterKind ?? 'model',
+            characterName: ownerChar?.name,
             chatId: job.chatId,
             phase: 'background',
             now: Date.now(),
@@ -697,7 +704,7 @@ export async function evaluatePendingSend(
     }
     const loc = await locateChat(record.chatId)
     if (!loc) {
-        clearPendingSend(record.chatId) // chat deleted — nothing to resume
+        clearPendingSend(record.chatId, record.generationId ?? null) // chat deleted — nothing to resume
         return null
     }
     // Concluded: the send's message made it into the chat (live save or job
@@ -706,14 +713,14 @@ export async function evaluatePendingSend(
     if (record.generationId
         && loc.chat.message.some((m) => m?.generationInfo?.generationId === record.generationId
             || m?.chatId === record.generationId)) {
-        clearPendingSend(record.chatId)
+        clearPendingSend(record.chatId, record.generationId ?? null)
         return null
     }
     // A job for this chat exists (running or awaiting recovery): the main
     // request DID fire, so job recovery owns the outcome — a re-run here would
     // double-generate.
     if (jobChatIds.has(record.chatId)) {
-        clearPendingSend(record.chatId)
+        clearPendingSend(record.chatId, record.generationId ?? null)
         return null
     }
     // Resumable only while the chat still ends with the user's turn. Anything
@@ -721,11 +728,11 @@ export async function evaluatePendingSend(
     // the user moved on — never resend over their changes.
     const last = loc.chat.message.length > 0 ? loc.chat.message[loc.chat.message.length - 1] : undefined
     if (!last || last.role !== 'user') {
-        clearPendingSend(record.chatId)
+        clearPendingSend(record.chatId, record.generationId ?? null)
         return null
     }
     const alreadyFlagged = get(resumableSends).has(record.chatId)
-    markResumable(record.chatId, record.generationId ?? undefined)
+    markResumable(record.chatId, record.generationId, record.createdAt)
     if (alreadyFlagged) return null
     return (loc.char as { name?: string }).name || loc.chat.name || record.chatId
 }

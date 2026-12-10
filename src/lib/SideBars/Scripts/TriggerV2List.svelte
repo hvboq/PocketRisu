@@ -500,8 +500,30 @@
         const input = document.createElement('input')
         input.type = 'file'
         input.accept = '.json'
-        input.onchange = async (event) => {
+        input.tabIndex = -1
+        input.setAttribute('aria-hidden', 'true')
+        input.style.position = 'fixed'
+        input.style.left = '-9999px'
+        input.style.top = '0'
+        input.style.width = '0'
+        input.style.height = '0'
+        input.style.opacity = '0'
+        input.style.pointerEvents = 'none'
+
+        let cleaned = false
+        const cleanup = () => {
+            if (cleaned) return
+            cleaned = true
+            input.removeEventListener('cancel', onCancel)
+            input.removeEventListener('change', onChange)
+            input.remove()
+        }
+        const onCancel = () => {
+            cleanup()
+        }
+        const onChange = async (event: Event) => {
             const file = (event.target as HTMLInputElement)?.files?.[0]
+            cleanup()
             if (!file) return
             
             try {
@@ -531,8 +553,17 @@
                 console.error('Import error:', error)
             }
         }
-        
-        input.click()
+
+        input.addEventListener('cancel', onCancel, { once: true })
+        input.addEventListener('change', onChange, { once: true })
+
+        try {
+            document.body.appendChild(input)
+            input.click()
+        } catch (error) {
+            cleanup()
+            throw error
+        }
     }
 
     const selectTriggerRange = (startIndex: number, endIndex: number) => {

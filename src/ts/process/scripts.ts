@@ -12,6 +12,7 @@ import { HypaProcesser } from "./memory/hypamemory";
 import { runLuaEditTrigger } from "./scriptings";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { runTrigger } from "./triggers";
+import { resolveSendTarget, withSendContext, type ActiveSendContext } from "./sendContext";
 
 const dreg = /{{data}}/g
 const randomness = /\|\|\|/g
@@ -24,8 +25,8 @@ type pScript = {
     actions: string[]
 }
 
-export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}){
-    return (await processScriptFull(char, data, mode, -1, cbsConditions)).data
+export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}, sendContext?: ActiveSendContext){
+    return (await processScriptFull(char, data, mode, -1, cbsConditions, sendContext)).data
 }
 
 export function exportRegex(s?:customscript[]){
@@ -78,8 +79,8 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
 let bestMatchCache = new Map<string, string>()
 let processScriptCache = new Map<string, string>()
 
-function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
-    let hash = data + '|||' + mode + '|||';
+function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}, scopeKey = '') {
+    let hash = scopeKey + '|||' + data + '|||' + mode + '|||';
     for (const script of scripts) {
         if(script.type !== mode){
             continue
@@ -106,20 +107,23 @@ export function resetScriptCache(){
     processScriptCache = new Map()
 }
 
-export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
+export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}, sendContext?: ActiveSendContext){
     let db = getDatabase()
     let emoChanged = false
-    data = await runLuaEditTrigger(char, mode, data, { index:chatID })
+    const ctxTarget = resolveSendTarget(sendContext)
+    data = await runLuaEditTrigger(char, mode, data, { index:chatID, chat: ctxTarget?.chat, sendContext })
 
     if(mode === 'editdisplay'){
-        const currentChar = getCurrentCharacter()
+        const currentChar = ctxTarget?.char ?? (char.type === 'character' ? char : getCurrentCharacter())
+        const currentChat = ctxTarget?.chat ?? getCurrentChat()
         if(currentChar){
             try{
                 const perf = performance.now()
                 const d = await runTrigger(currentChar, 'display', {
-                    chat: getCurrentChat(),
+                    chat: currentChat,
                     displayMode: true,
-                    displayData: data
+                    displayData: data,
+                    sendContext,
                 })
     
                 data = d?.displayData ?? data
@@ -140,15 +144,22 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         }
     }
 
-    const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
+    const scopeKey = `${sendContext?.chaId ?? char.chaId ?? ''}|${sendContext?.chatId ?? ''}`
+    const presetRegex = sendContext?.presetSnapshot?.presetRegex ?? db.presetRegex ?? []
+    const scripts = presetRegex.concat(char.customscript).concat(withSendContext(sendContext, () => getModuleRegexScripts()))
     // Scripts below run the synchronous parser on their own output, so a list
     // token introduced by a script template needs its manifests loaded now.
     await hydrateAssetListsForCbs(char, [
         data,
         ...scripts.filter((script) => script.type === mode).flatMap((script) => [script.in, script.out]),
     ])
-    data = risuChatParser(data, { chatID: chatID, cbsConditions })
-    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
+    const parsedPrep = withSendContext(sendContext, () => {
+        const nextData = risuChatParser(data, { chatID: chatID, cbsConditions })
+        const nextHash = generateScriptCacheKey(scripts, nextData, mode, chatID, cbsConditions, scopeKey)
+        return { nextData, nextHash }
+    })
+    data = parsedPrep.nextData
+    const hash = parsedPrep.nextHash
     const cached = getScriptCache(hash)
     if(cached){
         return {data: cached, emoChanged: false}
@@ -221,8 +232,12 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                         }
                     }
                     else if((outScript.startsWith('@@inject') || pscript.actions.includes('inject')) && chatID !== -1){
-                        const selchar = db.characters[get(selectedCharID)]
-                        selchar.chats[selchar.chatPage].message[chatID].data = data
+                        const target = resolveSendTarget(sendContext)
+                        const selchar = target?.char ?? db.characters[get(selectedCharID)]
+                        const chat = target?.chat ?? selchar?.chats?.[selchar.chatPage]
+                        if(chat?.message?.[chatID]){
+                            chat.message[chatID].data = data
+                        }
                         data = data.replace(reg, "")
                     }
                     else if(
@@ -268,8 +283,9 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
                 else{
                     if((outScript.startsWith('@@repeat_back') || pscript.actions.includes('repeat_back'))  && chatID !== -1){
                         const v = outScript.split(' ', 2)[1]
-                        const selchar = db.characters[get(selectedCharID)]
-                        const chat = selchar.chats[selchar.chatPage]
+                        const target = resolveSendTarget(sendContext)
+                        const selchar = target?.char ?? db.characters[get(selectedCharID)]
+                        const chat = target?.chat ?? selchar.chats[selchar.chatPage]
                         let lastChat = chat.fmIndex === -1 ? selchar.firstMessage : selchar.alternateGreetings[chat.fmIndex]
                         let pointer = chatID - 1
                         while(pointer >= 0){
@@ -351,7 +367,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
     }
     for (const script of parsedScripts){
         try {
-            executeScript(script)            
+            withSendContext(sendContext, () => executeScript(script))
         } catch (error) {
             console.error(error)
         }
@@ -373,13 +389,13 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
             assetNames.push(...items.map((item) => item[0]))
         }
 
-        const moduleAssets = getModuleAssets()
+        const moduleAssets = withSendContext(sendContext, () => getModuleAssets())
         if(moduleAssets.length > 0){
             for(const asset of moduleAssets){
                 assetNames.push(asset[0])
             }
         }
-        for (const module of getModules()) {
+        for (const module of withSendContext(sendContext, () => getModules())) {
             if (!module?.assetManifest) continue
             const items = await loadAssetManifestItems(module.assetManifest)
             assetNames.push(...items.map((item) => item[0]))
