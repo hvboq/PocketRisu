@@ -4060,7 +4060,7 @@ async function hubProxyFunc(req, res) {
 
 app.get('/proxy', asyncRoute(reverseProxyFunc));
 app.get('/proxy2', asyncRoute(reverseProxyFunc));
-app.get('/hub-proxy/*', asyncRoute(hubProxyFunc));
+app.get('/hub-proxy/{*path}', asyncRoute(hubProxyFunc));
 
 app.post('/proxy', asyncRoute(reverseProxyFunc));
 app.post('/proxy2', asyncRoute(reverseProxyFunc));
@@ -4070,7 +4070,7 @@ app.patch('/proxy', asyncRoute(reverseProxyFunc));
 app.patch('/proxy2', asyncRoute(reverseProxyFunc));
 app.delete('/proxy', asyncRoute(reverseProxyFunc));
 app.delete('/proxy2', asyncRoute(reverseProxyFunc));
-app.post('/hub-proxy/*', asyncRoute(hubProxyFunc));
+app.post('/hub-proxy/{*path}', asyncRoute(hubProxyFunc));
 
 // --- Proxy Stream Job endpoints ---
 app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
@@ -5146,8 +5146,8 @@ app.post('/api/patch', async (req, res, next) => {
         return res.status(409).json({ error: 'Another import is already in progress' });
     }
     const filePath = normalizeFilePathHeader(req.headers['file-path']);
-    let patch = req.body.patch;
-    const expectedHash = req.body.expectedHash;
+    let patch = req.body?.patch;
+    const expectedHash = req.body?.expectedHash;
 
     if (!filePath || !patch || !expectedHash) {
         res.status(400).send({ error: 'File path, patch, and expected hash required' });

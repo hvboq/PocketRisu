@@ -22,7 +22,9 @@ const realFetch = globalThis.fetch
 function hubResponse(url, init) {
     switch (url.pathname) {
         case '/echo':
-            return Response.json({ path: url.pathname, headers: Object.fromEntries(new Headers(init.headers)) })
+            return Response.json({ path: url.pathname, search: url.search, body: Buffer.from(init.body || '').toString('base64'), headers: Object.fromEntries(new Headers(init.headers)) })
+        case '/':
+            return new Response('root')
         case '/redirect-out':
             return new Response(null, { status: 302, headers: { location: process.env.FAKE_HUB_OUTSIDE_URL } })
         case '/redirect-in':
@@ -134,6 +136,25 @@ afterAll(async () => {
 })
 
 describe('/hub-proxy', () => {
+    it('preserves the original query and forwards JSON, text and binary bodies', async () => {
+        for (const [contentType, body] of [
+            ['application/json', Buffer.from('{"message":"hello"}')],
+            ['text/plain', Buffer.from('hello')],
+            ['application/octet-stream', Buffer.from([0, 255, 1, 128])],
+        ] as const) {
+            const res = await fetch(`${base}/hub-proxy/echo?a=%2F&a=two`, {
+                method: 'POST', headers: { 'content-type': contentType }, body,
+            })
+            expect(res.status).toBe(200)
+            const forwarded = await res.json()
+            expect(forwarded.search).toBe('?a=%2F&a=two')
+            expect(forwarded.body).toBe(body.toString('base64'))
+        }
+        const root = await fetch(`${base}/hub-proxy/`)
+        expect(root.status).toBe(200)
+        expect(await root.text()).toBe('root')
+    })
+
     it('ignores x-risu-node-path and only fetches the hub', async () => {
         const res = await fetch(`${base}/hub-proxy/echo`, {
             headers: { 'x-risu-node-path': encodeURIComponent(outsideURL) },
