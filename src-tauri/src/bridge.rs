@@ -4,8 +4,11 @@ use crate::config::{
     validate_and_normalize_backend_url, ConfigSource, DEFAULT_BACKEND_URL, ENV_BRIDGE_PORT,
     STABLE_ORIGIN_PORT_BASE, STABLE_ORIGIN_PORT_SPAN,
 };
+#[cfg(not(windows))]
+use crate::probe::build_rustls_client_config;
 use crate::probe::{
-    build_probe_client_with_ca_list, load_custom_ca_bundle_from_env, probe_backend, ProbeOutcome,
+    build_probe_client_with_ca_bundle, configure_client_tls, load_custom_ca_bundle_from_env,
+    probe_backend, ProbeOutcome,
 };
 use crate::setup_page::render_setup_page;
 use axum::body::{Body, Bytes};
@@ -277,40 +280,8 @@ fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, Stri
 
 #[cfg(not(windows))]
 fn build_ws_connector(ca_pem: Option<&[u8]>) -> Result<Option<WsConnector>, String> {
-    use rustls_pki_types::pem::PemObject;
-    use rustls_pki_types::CertificateDer;
-
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(all(not(windows), not(target_os = "android")))]
-    {
-        let native = rustls_native_certs::load_native_certs();
-        if !native.certs.is_empty() {
-            root_store.add_parsable_certificates(native.certs);
-        }
-    }
-    if let Some(pem_bytes) = ca_pem {
-        let mut parsed_count = 0usize;
-        for item in CertificateDer::pem_slice_iter(pem_bytes) {
-            let cert = item.map_err(|err| {
-                format!("Failed to parse custom CA certificate for WebSocket TLS: {err}")
-            })?;
-            root_store.add(cert).map_err(|err| {
-                format!("Failed to add custom CA certificate for WebSocket TLS: {err}")
-            })?;
-            parsed_count += 1;
-        }
-        if parsed_count == 0 {
-            return Err("No PEM certificates found in custom CA bundle for WebSocket TLS".to_string());
-        }
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|err| format!("Failed to configure WebSocket TLS protocol versions: {err}"))?
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
+    let config = build_rustls_client_config(ca_pem)
+        .map_err(|err| format!("Failed to construct WebSocket TLS connector: {err}"))?;
     Ok(Some(WsConnector::Rustls(Arc::new(config))))
 }
 
@@ -331,7 +302,7 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         bind_control_listener(fixed_port, &reserved_for_control).await?;
 
     let ca_bundle = load_custom_ca_bundle_from_env()?;
-    let mut client_builder = reqwest::Client::builder()
+    let client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))
@@ -341,18 +312,11 @@ pub async fn start_bridge(options: BridgeOptions) -> Result<BridgeHandle, String
         .no_brotli()
         .no_deflate()
         .redirect(reqwest::redirect::Policy::none());
-    let ca_certs = ca_bundle
-        .as_ref()
-        .map(|b| b.reqwest_certs.as_slice())
-        .unwrap_or(&[]);
-    for cert in ca_certs {
-        client_builder = client_builder.add_root_certificate(cert.clone());
-    }
-    let proxy_client = client_builder
-        .build()
+    let proxy_client = configure_client_tls(client_builder, ca_bundle.as_ref())
+        .and_then(|builder| builder.build().map_err(|err| err.to_string()))
         .map_err(|err| format!("Failed to construct HTTP proxy client: {err}"))?;
 
-    let probe_client = build_probe_client_with_ca_list(Duration::from_secs(4), ca_certs)?;
+    let probe_client = build_probe_client_with_ca_bundle(Duration::from_secs(4), ca_bundle.as_ref())?;
     let ws_connector = build_ws_connector(ca_bundle.as_ref().map(|b| b.pem.as_slice()))?;
     let desktop_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 

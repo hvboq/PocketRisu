@@ -20,6 +20,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
+/// Test clients use the bridge TLS policy: reqwest is built with `rustls-no-provider` on
+/// non-Windows targets, so a plain `reqwest::Client::new()` has no crypto provider.
+fn test_client_builder() -> reqwest::ClientBuilder {
+    pocketrisu_desktop_lib::probe::configure_client_tls(reqwest::Client::builder(), None).unwrap()
+}
+
 async fn spawn_mock_server(router: Router) -> SocketAddr {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -199,7 +205,7 @@ async fn detects_limited_rust_backend_and_redirects_to_setup() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -262,7 +268,7 @@ async fn switches_backend_via_protected_setup_api_and_proxies_auth_assets_sse_an
     .await
     .unwrap();
 
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -464,7 +470,7 @@ async fn preserves_stable_origin_across_relaunch_and_isolates_cookies_across_bac
 
     let config_dir = tempfile::tempdir().unwrap();
     let dist_dir = create_temp_dist();
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -773,7 +779,7 @@ async fn rewrites_subpath_cookies_and_downgrades_samesite_none() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let session_resp = client
         .post(format!("{}/api/session", bridge.base_url))
         .send()
@@ -824,7 +830,7 @@ async fn surfaces_invalid_env_override_warning_in_desktop_status() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let status: Value = client
         .get(format!("{}/__desktop/api/status", bridge.control_base_url))
         .send()
@@ -863,7 +869,7 @@ async fn preserves_config_and_active_backend_when_switch_or_reset_conflicts() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let switch_resp = client
         .post(format!("{}/__desktop/api/config", bridge.control_base_url))
         .header(DESKTOP_TOKEN_HEADER, &bridge.desktop_token)
@@ -1023,7 +1029,7 @@ async fn drops_malformed_set_cookie_and_rewrites_ws_origin_and_addr_file() {
     );
 
     // Malformed Set-Cookie headers dropped; valid one namespaced
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let cookie_resp = client
         .post(format!("{}/api/bad-cookie", bridge.base_url))
         .send()
@@ -1115,7 +1121,7 @@ async fn subpath_backend_rewrites_redirects_to_relative_bridge_path() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -1309,7 +1315,7 @@ async fn proxies_multiple_concurrent_sse_streams_and_isolates_abort() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let mut resp1 = client
         .get(format!("{}/api/model-jobs/s1/stream", bridge.base_url))
         .send()
@@ -1459,7 +1465,7 @@ async fn proxies_eight_concurrent_model_job_websockets_and_isolates_close() {
     }
 
     // While the 8 WebSockets are running, an HTTP /api/patch through the bridge succeeds promptly.
-    let http_client = reqwest::Client::new();
+    let http_client = test_client_builder().build().unwrap();
     let patch_resp = http_client
         .post(format!("{}/api/patch", bridge.base_url))
         .json(&json!({ "ops": [] }))
@@ -1498,7 +1504,7 @@ async fn open_setup_query_redirects_only_for_top_level_navigation() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -1554,7 +1560,7 @@ async fn stages_one_time_loopback_downloads_with_origin_and_filename_sanitizatio
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
 
     // Missing Origin or cross-origin POST is rejected
     let missing_origin = client
@@ -1646,7 +1652,7 @@ async fn supports_android_two_phase_download_probe_then_consume() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let payload = b"android-backup-bytes".to_vec();
     let stage_resp = client
         .post(format!("{}/__client/download", bridge.base_url))
@@ -1708,7 +1714,7 @@ async fn isolates_loopback_ports_and_emits_csp_nonce_and_asset_etag() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::builder()
+    let client = test_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
