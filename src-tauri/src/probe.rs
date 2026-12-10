@@ -58,12 +58,36 @@ pub fn load_custom_ca_cert(path: &Path) -> Result<reqwest::Certificate, String> 
             path.display()
         )
     })?;
-    reqwest::Certificate::from_pem(&pem).map_err(|err| {
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
         format!(
             "Failed to parse PEM CA certificate '{}': {err}",
             path.display()
         )
-    })
+    })?;
+    if certs.is_empty() {
+        return Err(format!(
+            "Failed to parse PEM CA certificate '{}': no PEM certificate block found",
+            path.display()
+        ));
+    }
+    let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
+        format!(
+            "Failed to parse PEM CA certificate '{}': {err}",
+            path.display()
+        )
+    })?;
+    // reqwest's rustls backend defers X.509 DER parsing until client build;
+    // validate eagerly so malformed PEM/DER fails consistently across platforms.
+    reqwest::Client::builder()
+        .add_root_certificate(cert.clone())
+        .build()
+        .map_err(|err| {
+            format!(
+                "Failed to parse PEM CA certificate '{}': {err}",
+                path.display()
+            )
+        })?;
+    Ok(cert)
 }
 
 pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, String> {
@@ -254,5 +278,14 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
         fs::write(&invalid_path, "not a pem certificate").unwrap();
         let invalid_err = load_custom_ca_cert(&invalid_path).unwrap_err();
         assert!(invalid_err.contains("Failed to parse PEM CA certificate"));
+
+        let corrupt_der_path = dir.path().join("corrupt-der.pem");
+        fs::write(
+            &corrupt_der_path,
+            "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let corrupt_der_err = load_custom_ca_cert(&corrupt_der_path).unwrap_err();
+        assert!(corrupt_der_err.contains("Failed to parse PEM CA certificate"));
     }
 }
