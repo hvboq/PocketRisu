@@ -76,14 +76,77 @@ pub fn load_custom_ca_bundle(path: &Path) -> Result<CustomCaBundle, String> {
             path.display()
         ));
     }
-    let mut validator = reqwest::Client::builder();
-    for cert in &reqwest_certs {
-        validator = validator.add_root_certificate(cert.clone());
+    let bundle = CustomCaBundle { pem, reqwest_certs };
+    configure_client_tls(reqwest::Client::builder(), Some(&bundle))
+        .and_then(|validator| validator.build().map_err(|err| err.to_string()))
+        .map_err(|err| {
+            format!("Failed to parse PEM CA certificate '{}': {err}", path.display())
+        })?;
+    Ok(bundle)
+}
+
+/// Builds the rustls client config shared by HTTP and WebSocket upstream connections:
+/// ring crypto, bundled webpki roots, OS-native roots on desktop (not Android), plus any
+/// custom CA certificates from `ca_pem`.
+#[cfg(not(windows))]
+pub fn build_rustls_client_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::CertificateDer;
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(not(target_os = "android"))]
+    {
+        let native = rustls_native_certs::load_native_certs();
+        if !native.certs.is_empty() {
+            root_store.add_parsable_certificates(native.certs);
+        }
     }
-    validator.build().map_err(|err| {
-        format!("Failed to parse PEM CA certificate '{}': {err}", path.display())
-    })?;
-    Ok(CustomCaBundle { pem, reqwest_certs })
+    if let Some(pem_bytes) = ca_pem {
+        let mut parsed_count = 0usize;
+        for item in CertificateDer::pem_slice_iter(pem_bytes) {
+            let cert = item.map_err(|err| format!("Failed to parse custom CA certificate: {err}"))?;
+            root_store
+                .add(cert)
+                .map_err(|err| format!("Failed to add custom CA certificate: {err}"))?;
+            parsed_count += 1;
+        }
+        if parsed_count == 0 {
+            return Err("No PEM certificates found in custom CA bundle".to_string());
+        }
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| format!("Failed to configure TLS protocol versions: {err}"))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth())
+}
+
+/// Applies the platform TLS trust policy (and optional custom CA bundle) to a reqwest client.
+///
+/// Windows uses native-tls with the OS store. Other targets hand reqwest a preconfigured
+/// rustls config so reqwest 0.13 never falls back to `rustls-platform-verifier` (which needs
+/// JNI initialisation on Android and rejects extra roots there) or to an aws-lc-rs provider.
+pub fn configure_client_tls(
+    builder: reqwest::ClientBuilder,
+    ca_bundle: Option<&CustomCaBundle>,
+) -> Result<reqwest::ClientBuilder, String> {
+    #[cfg(windows)]
+    {
+        Ok(match ca_bundle {
+            Some(bundle) => builder.tls_certs_merge(bundle.reqwest_certs.iter().cloned()),
+            None => builder,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut config = build_rustls_client_config(ca_bundle.map(|b| b.pem.as_slice()))?;
+        // reqwest is built without HTTP/2, so advertise only HTTP/1.1 like reqwest 0.12 did.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(builder.tls_backend_preconfigured(config))
+    }
 }
 
 pub fn load_custom_ca_certs(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
@@ -110,38 +173,23 @@ pub fn load_custom_ca_cert_from_env() -> Result<Option<reqwest::Certificate>, St
     Ok(load_custom_ca_bundle_from_env()?.map(|mut bundle| bundle.reqwest_certs.remove(0)))
 }
 
-pub fn build_probe_client_with_ca_list(
+pub fn build_probe_client_with_ca_bundle(
     timeout: Duration,
-    ca_certs: &[reqwest::Certificate],
+    ca_bundle: Option<&CustomCaBundle>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(timeout)
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none());
-    for cert in ca_certs {
-        builder = builder.add_root_certificate(cert.clone());
-    }
-    builder
-        .build()
+    configure_client_tls(builder, ca_bundle)
+        .and_then(|builder| builder.build().map_err(|err| err.to_string()))
         .map_err(|err| format!("Failed to construct HTTP probe client: {err}"))
 }
 
-pub fn build_probe_client_with_ca(
-    timeout: Duration,
-    ca_cert: Option<reqwest::Certificate>,
-) -> Result<reqwest::Client, String> {
-    match ca_cert {
-        Some(cert) => build_probe_client_with_ca_list(timeout, &[cert]),
-        None => build_probe_client_with_ca_list(timeout, &[]),
-    }
-}
-
 pub fn build_probe_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    let certs = load_custom_ca_bundle_from_env()?
-        .map(|bundle| bundle.reqwest_certs)
-        .unwrap_or_default();
-    build_probe_client_with_ca_list(timeout, &certs)
+    let bundle = load_custom_ca_bundle_from_env()?;
+    build_probe_client_with_ca_bundle(timeout, bundle.as_ref())
 }
 
 pub async fn probe_backend(client: &reqwest::Client, base_url: &str) -> ProbeOutcome {
@@ -289,15 +337,18 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
         let valid_path = dir.path().join("ca.pem");
         fs::write(&valid_path, TEST_CA_PEM).unwrap();
 
-        let cert = load_custom_ca_cert(&valid_path).expect("valid PEM should parse");
-        build_probe_client_with_ca(Duration::from_secs(4), Some(cert))
+        load_custom_ca_cert(&valid_path).expect("valid PEM should parse");
+        let single = load_custom_ca_bundle(&valid_path).expect("valid PEM bundle should parse");
+        build_probe_client_with_ca_bundle(Duration::from_secs(4), Some(&single))
             .expect("client with custom CA should build");
+        build_probe_client_with_ca_bundle(Duration::from_secs(4), None)
+            .expect("client without custom CA should build");
 
         let bundle_path = dir.path().join("bundle.pem");
         fs::write(&bundle_path, format!("{TEST_CA_PEM}\n{TEST_CA_PEM}")).unwrap();
         let bundle = load_custom_ca_bundle(&bundle_path).expect("multi-cert bundle should parse");
         assert_eq!(bundle.reqwest_certs.len(), 2);
-        build_probe_client_with_ca_list(Duration::from_secs(4), &bundle.reqwest_certs)
+        build_probe_client_with_ca_bundle(Duration::from_secs(4), Some(&bundle))
             .expect("client with custom CA bundle should build");
 
         let missing_err = load_custom_ca_cert(&dir.path().join("missing.pem")).unwrap_err();
