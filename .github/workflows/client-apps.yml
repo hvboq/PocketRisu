@@ -123,7 +123,6 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Decode optional release keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -131,19 +130,24 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          # The secrets context is not allowed in step-level `if:`; check inside the script instead.
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; building with the debug signing config."
+            exit 0
+          fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
           {
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks"
-            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
-            echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
-            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+            echo "POCKETRISU_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks"
+            echo "POCKETRISU_ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "POCKETRISU_ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "POCKETRISU_ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
           } >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build Android APK (aarch64)
-        run: pnpm run tauri:android:build -- --target aarch64
+        run: pnpm run tauri:android:build
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
