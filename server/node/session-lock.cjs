@@ -53,7 +53,7 @@
 function createSessionLock(opts = {}) {
     const now = opts.now || Date.now;
     const onActiveChange = typeof opts.onActiveChange === 'function' ? opts.onActiveChange : () => {};
-    const MAX_TRACKED_BOOTS = 50;
+    const MAX_TRACKED_BOOTS = 1024;
 
     let active = storedHolder(opts.initialActive); // { id, lastWriteAt } | null
     function setActive(next) {

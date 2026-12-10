@@ -13,7 +13,7 @@ import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, getFileSr
 import { updateInlayScreen } from "./process/inlayScreen";
 import { parseMarkdownSafe } from "./parser/parser.svelte";
 import { translateHTML } from "./translator/translator";
-import { doingChat } from "./process/index.svelte";
+import { abortGeneration, getCharacterGeneration } from "./process/generationState";
 import { importCharacter } from "./characterCards";
 import { importCharacterPackage } from "./characterPackage";
 import { protonImportDialogOpen } from "./proton/protonImport";
@@ -746,6 +746,8 @@ export async function removeChar(identifier:string|number,name:string, type:'nor
         await archiveCharacter(index, { skipConfirm: true, trash: true, silent: arg.skipConfirm })
         return
     }
+    const activeGen = getCharacterGeneration(chars[index]?.chaId)
+    if (activeGen) abortGeneration(activeGen.chatKey)
     chars.splice(index, 1)
     checkCharOrder()
     db.characters = chars
@@ -796,9 +798,6 @@ export function changeChar(index: number, arg:{
     reseter?:()=>any,
 } = {}) {
     const reseter = arg.reseter ?? (() => {})
-    if(get(doingChat)){
-      return
-    }
     const char = getDatabase().characters[index]
     reseter();
     chatDeselected.set(false)

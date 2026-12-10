@@ -1,7 +1,8 @@
 import { get, writable, type Writable } from "svelte/store"
-import type { Database, Message } from "./storage/database.svelte"
+import type { Chat, Database, Message } from "./storage/database.svelte"
 import { getDatabase } from "./storage/database.svelte"
 import { selectedCharID } from "./stores.svelte"
+import { getActiveSendContext, resolveSendTarget } from "./process/sendContext"
 import { createBlankChar, getCharImage } from "./characters"
 import { isIOS } from "src/ts/platform"
 import PopupList from "src/lib/UI/PopupList.svelte"
@@ -71,13 +72,22 @@ export const replacePlaceholders = (msg:string, name:string) => {
                 .replace(/(\{\{((set)|(get))var::.+?\}\})/gu,'')
 }
 
-export function checkPersonaBinded(){
+export function checkPersonaBinded(targetChat?: Chat){
     try {
         let db = getDatabase()
-        const selectedChar = get(selectedCharID)
-        const character = db.characters[selectedChar]
-        const chat = character.chats[character.chatPage]
-        if(!chat.bindedPersona){
+        let chat = targetChat
+        if(!chat){
+            const target = resolveSendTarget(getActiveSendContext(), db)
+            if(target){
+                chat = target.chat
+            }
+            else{
+                const selectedChar = get(selectedCharID)
+                const character = db.characters[selectedChar]
+                chat = character.chats[character.chatPage]
+            }
+        }
+        if(!chat?.bindedPersona){
             return null
         }
         const persona = db.personas.find(v => v.id === chat.bindedPersona)
@@ -87,8 +97,8 @@ export function checkPersonaBinded(){
     }
 }
 
-export function getUserName(){
-    const bindedPersona = checkPersonaBinded()
+export function getUserName(targetChat?: Chat){
+    const bindedPersona = checkPersonaBinded(targetChat)
     if(bindedPersona){
         return bindedPersona.name
     }
@@ -96,8 +106,8 @@ export function getUserName(){
     return db.username ?? 'User'
 }
 
-export function getUserIcon(){
-    const bindedPersona = checkPersonaBinded()
+export function getUserIcon(targetChat?: Chat){
+    const bindedPersona = checkPersonaBinded(targetChat)
     if(bindedPersona){
         return bindedPersona.icon
     }
@@ -105,8 +115,8 @@ export function getUserIcon(){
     return db.userIcon ?? ''
 }
 
-export function getPersonaPrompt(){
-    const bindedPersona = checkPersonaBinded()
+export function getPersonaPrompt(targetChat?: Chat){
+    const bindedPersona = checkPersonaBinded(targetChat)
     if(bindedPersona){
         return bindedPersona.personaPrompt
     }
@@ -114,9 +124,9 @@ export function getPersonaPrompt(){
     return db.personaPrompt ?? ''
 }
 
-export function getUserIconProtrait(){
+export function getUserIconProtrait(targetChat?: Chat){
     try {
-        const bindedPersona = checkPersonaBinded()
+        const bindedPersona = checkPersonaBinded(targetChat)
         if(bindedPersona){
             return bindedPersona.largePortrait
         }
@@ -132,6 +142,15 @@ export function selectFileByDom(allowedExtensions:string[], multiple:'multiple'|
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
         fileInput.multiple = multiple === 'multiple';
+        fileInput.tabIndex = -1;
+        fileInput.setAttribute('aria-hidden', 'true');
+        fileInput.style.position = 'fixed';
+        fileInput.style.left = '-9999px';
+        fileInput.style.top = '0';
+        fileInput.style.width = '0';
+        fileInput.style.height = '0';
+        fileInput.style.opacity = '0';
+        fileInput.style.pointerEvents = 'none';
         const acceptAll = (getDatabase().allowAllExtentionFiles || isIOS() || allowedExtensions[0] === '*')
         if(!acceptAll){
             if (allowedExtensions && allowedExtensions.length) {
@@ -142,25 +161,44 @@ export function selectFileByDom(allowedExtensions:string[], multiple:'multiple'|
             fileInput.accept = '*'
         }
 
-    
-        fileInput.addEventListener('change', (event) => {
-            if (fileInput.files.length === 0) {
-                resolve([]);
+        let settled = false;
+        const finish = (files: File[]) => {
+            if (settled) return;
+            settled = true;
+            fileInput.removeEventListener('cancel', onCancel);
+            fileInput.removeEventListener('change', onChange);
+            fileInput.remove();
+            resolve(files);
+        };
+
+        const onCancel = () => {
+            finish([]);
+        };
+
+        const onChange = () => {
+            if (!fileInput.files || fileInput.files.length === 0) {
+                finish([]);
                 return;
             }
-    
-            const files = acceptAll ? Array.from(fileInput.files) :(Array.from(fileInput.files).filter(file => {
+
+            const files = acceptAll ? Array.from(fileInput.files) : (Array.from(fileInput.files).filter(file => {
                 const fileExtension = file.name.split('.').pop().toLowerCase();
                 return !allowedExtensions || allowedExtensions.includes(fileExtension);
-            })) 
-    
-            fileInput.remove()
-            resolve(files);
-        });
-    
-        document.body.appendChild(fileInput);
-        fileInput.click();
-        fileInput.style.display = 'none'; // Hide the file input element
+            }));
+
+            finish(files);
+        };
+
+        fileInput.addEventListener('cancel', onCancel, { once: true });
+        fileInput.addEventListener('change', onChange, { once: true });
+
+        try {
+            document.body.appendChild(fileInput);
+            fileInput.click();
+        } catch (error) {
+            finish([]);
+            throw error;
+        }
     });
 }
 
@@ -284,7 +322,7 @@ export async function getEmotion(db:Database,chaEmotion:{[key:string]: [string, 
 
 export function getAuthorNoteDefaultText(){
     const db = getDatabase()
-    const template = db.promptTemplate
+    const template = getActiveSendContext()?.presetSnapshot?.promptTemplate ?? db.promptTemplate
     if(!template){
         return ''
     }

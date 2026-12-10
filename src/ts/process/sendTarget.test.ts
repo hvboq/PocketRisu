@@ -1,12 +1,13 @@
 import { writable } from 'svelte/store'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
+const trackCharacterForSave = vi.fn()
 const trackChatForSave = vi.fn()
 const requestImmediateSave = vi.fn()
 const selectedCharID = writable(0)
 const DBState = { db: { characters: [] as any[] } }
 
-vi.mock('../globalApi.svelte', () => ({ requestImmediateSave, trackChatForSave }))
+vi.mock('../globalApi.svelte', () => ({ requestImmediateSave, trackCharacterForSave, trackChatForSave }))
 vi.mock('../stores.svelte', () => ({ DBState, selectedCharID }))
 
 const { getSendTarget, saveSendTargetIfHidden } = await import('./sendTarget')
@@ -16,6 +17,7 @@ function char(chaId: string, chats: any[], chatPage = 0) {
 }
 
 beforeEach(() => {
+    trackCharacterForSave.mockClear()
     trackChatForSave.mockClear()
     requestImmediateSave.mockClear()
     selectedCharID.set(0)
@@ -45,6 +47,7 @@ describe('reply save for the chat a send wrote to', () => {
         DBState.db.characters.reverse()
         selectedCharID.set(0)
         saveSendTargetIfHidden(target)
+        expect(trackCharacterForSave).toHaveBeenCalledWith('x')
         expect(trackChatForSave).toHaveBeenCalledWith('x', 'a')
     })
 

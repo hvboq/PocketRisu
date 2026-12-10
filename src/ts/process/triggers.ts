@@ -1,6 +1,7 @@
 import { parseChatML } from "../parser/chatML";
-import { risuChatParser } from "../parser/parser.svelte";
+import { risuChatParser as rawRisuChatParser } from "../parser/parser.svelte";
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type Chat, type character } from "../storage/database.svelte";
+import { resolveSendTarget, withSendContext, type ActiveSendContext } from "./sendContext";
 import { tokenize } from "../tokenizer";
 import { getModuleTriggers } from "./modules";
 import { get } from "svelte/store";
@@ -1053,6 +1054,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
     displayMode?: boolean
     displayData?: string
     tempVars?: Record<string, string>
+    sendContext?: ActiveSendContext
 }){
     arg.recursiveCount ??= 0
     char = arg.displayMode ? char : safeStructuredClone(char)
@@ -1060,7 +1062,26 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
     let stopSending = arg.stopSending ?? false
     const CharacterlowLevelAccess = char.lowLevelAccess ?? false
     let sendAIprompt = false
-    const currentChat = getCurrentChat()
+    const baseCtx: ActiveSendContext | null = arg.sendContext ?? (char?.chaId ? {
+        chaId: char.chaId,
+        chatId: arg.chat?.id ?? '',
+    } : null)
+    const triggerCtx: ActiveSendContext | null = baseCtx ? {
+        ...baseCtx,
+        triggerId: arg.triggerId ?? baseCtx.triggerId ?? null,
+    } : null
+    const risuChatParser = (text: string, matcherArg?: Parameters<typeof rawRisuChatParser>[1]) =>
+        withSendContext(triggerCtx, () => rawRisuChatParser(text, matcherArg))
+    const resolveTargetCharAndChat = () => {
+        const db = getDatabase()
+        const resolved = resolveSendTarget(triggerCtx, db)
+        if (resolved) {
+            return { db, char: resolved.char, chat: resolved.chat }
+        }
+        const selectedCharId = get(selectedCharID)
+        const fallbackChar = db.characters?.[selectedCharId]
+        return { db, char: fallbackChar, chat: fallbackChar?.chats?.[fallbackChar.chatPage] }
+    }
     let additonalSysPrompt:additonalSysPrompt = arg.additonalSysPrompt ?? {
         start:'',
         historyend: '',
@@ -1069,13 +1090,14 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
     const triggers = char.triggerscript.map((v) => {
         v.lowLevelAccess = CharacterlowLevelAccess
         return v
-    }).concat(getModuleTriggers())
+    }).concat(withSendContext(triggerCtx, () => getModuleTriggers()))
     const db = getDatabase()
-    const defaultVariables = parseKeyValue(char.defaultVariables).concat(parseKeyValue(db.templateDefaultVariables))
+    const templateDefaultVariables = arg.sendContext?.presetSnapshot?.templateDefaultVariables ?? db.templateDefaultVariables
+    const defaultVariables = parseKeyValue(char.defaultVariables).concat(parseKeyValue(templateDefaultVariables))
     let chat = arg.displayMode ? arg.chat : safeStructuredClone(arg.chat ?? char.chats[char.chatPage])
     
     const previousTriggerId = get(CurrentTriggerIdStore)
-    const shouldSetTriggerId = !arg.displayMode && mode !== 'display'
+    const shouldSetTriggerId = !arg.sendContext && !arg.displayMode && mode !== 'display'
     if (shouldSetTriggerId) {
         CurrentTriggerIdStore.set(arg.triggerId || null)
     }
@@ -1202,9 +1224,6 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
             return setLocalVar(key, value, currentIndent)
         }
         
-        const selectedCharId = get(selectedCharID)
-        const currentCharacter = getCurrentCharacter()
-        const db = getDatabase()
         chat.scriptstate ??= {}
         const stateKey = '$' + key
         if(chat.scriptstate[stateKey] === value){
@@ -1213,9 +1232,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
 
         varChanged = true
         chat.scriptstate[stateKey] = value
-        currentChat.scriptstate = chat.scriptstate
-        currentCharacter.chats[currentCharacter.chatPage].scriptstate = chat.scriptstate
-        db.characters[selectedCharId].chats[currentCharacter.chatPage].scriptstate = chat.scriptstate
+        const live = resolveTargetCharAndChat()
+        if(live.chat){
+            live.chat.scriptstate = chat.scriptstate
+        }
         return true
     }
     
@@ -1398,7 +1418,8 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                             recursiveCount: arg.recursiveCount,
                             additonalSysPrompt,
                             stopSending,
-                            manualName: effect.value
+                            manualName: effect.value,
+                            sendContext: triggerCtx ?? undefined,
                         })
                         if(r){
                             additonalSysPrompt = r.additonalSysPrompt
@@ -1476,9 +1497,13 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     if(!promptbody){
                         promptbody = [{role:'user', content:effectValue}]
                     }
+                    const liveTarget = resolveTargetCharAndChat()
                     const result = await requestChatData({
                         formated: promptbody,
                         bias: {},
+                        currentChar: liveTarget.char ?? char,
+                        targetChat: liveTarget.chat ?? chat,
+                        sendContext: triggerCtx ?? undefined,
                         useStreaming: false,
                         noMultiGen: true,
                         moduleId: trigger.moduleId,
@@ -1554,6 +1579,7 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         char: char,
                         chat: chat,
                         moduleId: trigger.moduleId,
+                        sendContext: triggerCtx ?? undefined,
                     })
 
                     if(triggerCodeResult.stopSending){
@@ -1798,7 +1824,8 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                             recursiveCount: arg.recursiveCount,
                             additonalSysPrompt,
                             stopSending,
-                            manualName: effect.target
+                            manualName: effect.target,
+                            sendContext: triggerCtx ?? undefined,
                         })
                         if(r){
                             additonalSysPrompt = r.additonalSysPrompt
@@ -1905,9 +1932,13 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     if(!promptbody){
                         promptbody = [{role:'user', content:value}]
                     }
+                    const liveTarget = resolveTargetCharAndChat()
                     let result = await requestChatData({
                         formated: promptbody,
                         bias: {},
+                        currentChar: liveTarget.char ?? char,
+                        targetChat: liveTarget.chat ?? chat,
+                        sendContext: triggerCtx ?? undefined,
                         useStreaming: effect.streaming ?? false,
                         noMultiGen: true,
                         moduleId: trigger.moduleId,
@@ -1977,10 +2008,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         char.globalLore[index][1] = value
                     }
 
-                    const db = getDatabase()
-                    const selectedCharId = get(selectedCharID)
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(db.characters[selectedCharId])
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
                     break
                 }
                 case 'v2GetLorebook':{
@@ -2010,10 +2041,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     let value = effect.value
                     char.globalLore[index][2] = value
 
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase()
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
 
                     break
                 }
@@ -2114,10 +2145,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2SetCharacterDesc':{
                     let value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                     char.desc = value
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase();
-                    (db.characters[selectedCharId] as character).desc = value
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.desc = value
+                    }
                     break
                 }
                 case 'v2GetPersonaDesc':{
@@ -2143,10 +2174,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                 case 'v2SetReplaceGlobalNote':{
                     const value = effect.valueType === 'value' ? risuChatParser(effect.value,{chara:char}) : getVar(risuChatParser(effect.value,{chara:char}))
                     char.replaceGlobalNote = value
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase();
-                    (db.characters[selectedCharId] as character).replaceGlobalNote = value
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.replaceGlobalNote = value
+                    }
                     break
                 }
                 case 'v2MakeArrayVar':{
@@ -2520,10 +2551,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         selective: false
                     })
 
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase()
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
                     break
                 }
                 case 'v2ModifyLorebookByIndex':{
@@ -2555,10 +2586,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                         char.globalLore[index].insertorder = insertOrderNum
                     }
 
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase()
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
                     break
                 }
                 case 'v2DeleteLorebookByIndex':{
@@ -2571,10 +2602,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
 
                     char.globalLore.splice(index, 1)
 
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase()
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
                     break
                 }
                 case 'v2GetLorebookCountNew':{
@@ -2592,10 +2623,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
 
                     char.globalLore[index].alwaysActive = effect.value
 
-                    const selectedCharId = get(selectedCharID)
-                    const db = getDatabase()
-                    db.characters[selectedCharId].globalLore = char.globalLore
-                    setCurrentCharacter(char)
+                    const live = resolveTargetCharAndChat()
+                    if(live.char){
+                        live.char.globalLore = char.globalLore
+                    }
                     break
                 }
                 case 'v2RegexTest':{
@@ -2620,12 +2651,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
                     chat.note = value
                     
                     if(!arg.displayMode){
-                        const selectedCharId = get(selectedCharID)
-                        const currentCharacter = getCurrentCharacter()
-                        const db = getDatabase()
-                        currentCharacter.chats[currentCharacter.chatPage].note = value
-                        db.characters[selectedCharId].chats[currentCharacter.chatPage].note = value
-                        setCurrentCharacter(currentCharacter)
+                        const live = resolveTargetCharAndChat()
+                        if(live.chat){
+                            live.chat.note = value
+                        }
                     }
                     break
                 }
@@ -2812,8 +2841,10 @@ export async function runTrigger(char:character,mode:triggerMode, arg:{
         caculatedTokens += await tokenize(additonalSysPrompt.promptend)
     }
     if(varChanged){
-        const currentChat = getCurrentChat()
-        currentChat.scriptstate = chat.scriptstate
+        const live = resolveTargetCharAndChat()
+        if(live.chat){
+            live.chat.scriptstate = chat.scriptstate
+        }
         ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
     }
 
