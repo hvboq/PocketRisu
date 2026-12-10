@@ -44,6 +44,10 @@ const {
     buildReverseProxyHeaders,
     serializeForwardBody,
     validateBackupEntryNameLength,
+    isAlwaysBlockedMetadataOrLinkLocalHost,
+    extractConfiguredLocalOrigins,
+    validateOutboundTargetUrl,
+    requestSafeUpstreamStream,
 } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
@@ -2472,14 +2476,35 @@ function decodeHexMappedIpv4(mapped) {
     return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
+function getServerLoopbackPorts() {
+    const ports = new Set();
+    const addr = activeHttpServer?.address?.();
+    if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
+        ports.add(addr.port);
+    }
+    return ports;
+}
+
+async function getTrustedLocalNetworkOrigins() {
+    if (!dbCache[DB_HEX_KEY]) {
+        await queueStorageOperation(() => loadDbCacheIfMissing());
+    }
+    return extractConfiguredLocalOrigins(dbCache[DB_HEX_KEY], {
+        excludeLoopbackPorts: getServerLoopbackPorts(),
+    });
+}
+
 function isLocalNetworkHost(hostname) {
     if (typeof hostname !== 'string' || hostname.trim() === '') {
+        return false;
+    }
+    if (isAlwaysBlockedMetadataOrLinkLocalHost(hostname)) {
         return false;
     }
     const bare = hostname.startsWith('[') && hostname.endsWith(']')
         ? hostname.slice(1, -1)
         : hostname;
-    const normalizedHost = bare.toLowerCase().replace(/\.$/, '').split('%')[0];
+    const normalizedHost = bare.toLowerCase().replace(/\.+$/, '').split('%')[0];
     if (normalizedHost === 'localhost' || normalizedHost === '::1' || normalizedHost.endsWith('.local')) {
         return true;
     }
@@ -2505,9 +2530,6 @@ function isLocalNetworkHost(hostname) {
             return dotted !== null && isPrivateIPv4Host(dotted);
         }
         if (normalizedHost.startsWith('fc') || normalizedHost.startsWith('fd')) {
-            return true;
-        }
-        if (/^fe[89ab]/.test(normalizedHost)) {
             return true;
         }
         return normalizedHost === '::1';
@@ -2565,71 +2587,24 @@ function normalizeHeartbeatSec(heartbeatSec) {
 
 // --- Proxy Stream: native HTTP request to local target ---
 
-function requestLocalTargetStream(targetUrl, arg) {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(targetUrl);
-        const client = parsedUrl.protocol === 'https:' ? https : http;
-        const headers = normalizeForwardHeaders(arg.headers);
-        if (!headers['host']) {
-            headers['host'] = parsedUrl.host;
-        }
-        if (arg.bodyBuffer && !headers['content-length']) {
-            headers['content-length'] = String(arg.bodyBuffer.length);
-        }
-
-        let settled = false;
-        let cleanupAbort = () => {};
-        const finishReject = (error) => {
-            if (settled) return;
-            settled = true;
-            cleanupAbort();
-            reject(error);
-        };
-
-        const req = client.request(parsedUrl, {
-            method: arg.method,
-            headers
-        }, (res) => {
-            if (settled) {
-                res.destroy();
-                return;
-            }
-            settled = true;
-            cleanupAbort();
-            resolve({
-                status: res.statusCode || 502,
-                headers: normalizeProxyResponseHeaders(res.headers),
-                body: res
-            });
-        });
-
-        req.on('error', (error) => {
-            finishReject(error);
-        });
-
-        req.setTimeout(arg.timeoutMs, () => {
-            req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
-        });
-
-        if (arg.signal) {
-            const onAbort = () => {
-                const abortError = new Error('Proxy stream job aborted');
-                abortError.name = 'AbortError';
-                req.destroy(abortError);
-            };
-            if (arg.signal.aborted) {
-                onAbort();
-                return;
-            }
-            arg.signal.addEventListener('abort', onAbort, { once: true });
-            cleanupAbort = () => arg.signal.removeEventListener('abort', onAbort);
-        }
-
-        if (arg.bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
-            req.write(arg.bodyBuffer);
-        }
-        req.end();
+async function requestLocalTargetStream(targetUrl, arg) {
+    const upstream = await requestSafeUpstreamStream(targetUrl, {
+        method: arg.method,
+        headers: normalizeForwardHeaders(arg.headers),
+        bodyBuffer: arg.bodyBuffer,
+        timeoutMs: arg.timeoutMs,
+        signal: arg.signal,
+        allowPrivateOrigins: arg.allowPrivateOrigins,
+        excludeLoopbackPorts: arg.excludeLoopbackPorts,
+        preValidatedTarget: arg.preValidatedTarget,
+        maxRedirects: 0,
+        abortMessage: 'Proxy stream job aborted',
     });
+    return {
+        status: upstream.status,
+        headers: normalizeProxyResponseHeaders(upstream.headers),
+        body: upstream.body,
+    };
 }
 
 // --- Proxy Stream: job lifecycle ---
@@ -2716,7 +2691,10 @@ async function runProxyStreamJob(job, arg) {
             headers,
             bodyBuffer,
             timeoutMs: job.timeoutMs,
-            signal: job.abortController.signal
+            signal: job.abortController.signal,
+            allowPrivateOrigins: arg.allowPrivateOrigins,
+            excludeLoopbackPorts: arg.excludeLoopbackPorts,
+            preValidatedTarget: arg.preValidatedTarget,
         });
 
         const filteredHeaders = {};
@@ -3607,32 +3585,55 @@ function parseProxyTargetUrl(req) {
     return { url: rawUrl, parsed };
 }
 
+const PROXY_MAX_REDIRECTS = 5;
+const PROXY_STRIP_RESPONSE_HEADERS = new Set([
+    'content-security-policy',
+    'content-security-policy-report-only',
+    'clear-site-data',
+    'set-cookie',
+    'expires',
+    'cdn-cache-control',
+    'cloudflare-cdn-cache-control',
+    'surrogate-control',
+    'edge-control',
+    'x-accel-expires',
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+]);
+
 function sendProxyResponseHeaders(originalResponse, res) {
-    const head = new Headers(originalResponse.headers);
-    head.delete('content-security-policy');
-    head.delete('content-security-policy-report-only');
-    head.delete('clear-site-data');
-    head.delete('set-cookie');
+    const rawHeaders = originalResponse.headers || {};
+    const connRaw = rawHeaders.connection;
+    const connTokens = new Set();
+    if (connRaw) {
+        const joined = Array.isArray(connRaw) ? connRaw.join(',') : String(connRaw);
+        for (const token of joined.split(',')) {
+            const clean = token.trim().toLowerCase();
+            if (clean) connTokens.add(clean);
+        }
+    }
+    const isNullBodyStatus = originalResponse.status === 204 || originalResponse.status === 304;
+    for (const [k, v] of Object.entries(rawHeaders)) {
+        if (v === undefined) continue;
+        const lower = k.toLowerCase();
+        if (PROXY_STRIP_RESPONSE_HEADERS.has(lower) || connTokens.has(lower)) {
+            continue;
+        }
+        if (isNullBodyStatus && (lower === 'content-length' || lower === 'content-encoding')) {
+            continue;
+        }
+        res.setHeader(k, v);
+    }
     // Targets picked by the risu-url header all share the /proxy(2) URL, so
     // no cache (browser or CDN) may store a relay response for reuse, and
     // upstream cache headers (Expires, CDN-only ones) must not override that.
-    head.set('Cache-Control', 'private, no-store');
-    head.delete('Expires');
-    head.delete('CDN-Cache-Control');
-    head.delete('Cloudflare-CDN-Cache-Control');
-    head.delete('Surrogate-Control');
-    head.delete('Edge-Control');
-    head.delete('X-Accel-Expires');
-    head.delete('Content-Encoding');
-    // Node's fetch already decompressed the body, so the upstream
-    // (compressed) Content-Length no longer matches and would truncate the
-    // response. Drop it and let the body stream out chunked.
-    head.delete('Content-Length');
-    const headObj = {};
-    for (const [k, v] of head) {
-        headObj[k] = v;
-    }
-    res.header(headObj);
+    res.setHeader('Cache-Control', 'private, no-store');
     res.status(originalResponse.status);
 }
 
@@ -3640,14 +3641,6 @@ function isAllowedServerRegisterHost(hostname) {
     const h = String(hostname || '').toLowerCase().replace(/\.+$/, '');
     return h === 'sv.risuai.xyz' || h === 'risuai.xyz' || h === 'sionyw.com'
         || h.endsWith('.risuai.xyz') || h.endsWith('.sionyw.com');
-}
-
-function isBlockedProxyMetadataHost(hostname) {
-    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
-    return h === '169.254.169.254'
-        || h === '::ffff:169.254.169.254'
-        || h === '::ffff:a9fe:a9fe'
-        || h === 'metadata.google.internal';
 }
 
 const reverseProxyFunc = async (req, res, next) => {
@@ -3661,21 +3654,30 @@ const reverseProxyFunc = async (req, res, next) => {
         });
         return;
     }
-    if (isBlockedProxyMetadataHost(parsedTargetUrl.hostname)) {
-        return res.status(400).send({ error: 'Disallowed target URL' });
-    }
 
-    let rawHeader;
-    if (req.headers['risu-header']) {
-        try {
-            rawHeader = JSON.parse(decodeURIComponent(req.headers['risu-header']));
-        } catch {
-            return res.status(400).send({ error: 'Invalid risu-header' });
+    // Policy separation:
+    // - /proxy always denies loopback/private/local targets (default-deny).
+    // - /proxy2 only permits loopback/private targets when the user's persisted
+    //   database.bin explicitly enables Local Network Mode AND the target
+    //   origin matches a user-configured local endpoint.
+    // - Cloud metadata hosts/IPs and link-local addresses are ALWAYS blocked.
+    const isProxy2 = req.path === '/proxy2';
+    const allowPrivateOrigins = isProxy2 ? await getTrustedLocalNetworkOrigins() : null;
+    const excludeLoopbackPorts = getServerLoopbackPorts();
+
+    let preValidatedTarget;
+    try {
+        preValidatedTarget = await validateOutboundTargetUrl(urlParam, {
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+        });
+    } catch (err) {
+        if (err?.statusCode === 400 || err?.statusCode === 502) {
+            return res.status(err.statusCode).send({ error: err.message });
         }
-    } else {
-        rawHeader = req.headers;
+        logger.error(`[Proxy] ${req.method} ${urlParam}`, err);
+        return res.status(502).send({ error: 'Failed to resolve proxy target host' });
     }
-    const header = normalizeForwardHeaders(rawHeader);
 
     const timeoutMs = getRequestTimeoutMs(req.headers['risu-timeout-ms']);
     const timeout = createTimeoutController(timeoutMs);
@@ -3708,34 +3710,41 @@ const reverseProxyFunc = async (req, res, next) => {
                 header['authorization'] = `Bearer ${authCode}`;
             }
         }
-        let requestBody = undefined;
+        let requestBodyBuffer = undefined;
         if (req.method !== 'GET' && req.method !== 'HEAD') {
-            if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
-                requestBody = req.body;
-            }
-            else if (req.body !== undefined) {
-                requestBody = JSON.stringify(req.body);
+            if (Buffer.isBuffer(req.body)) {
+                requestBodyBuffer = req.body;
+            } else if (typeof req.body === 'string') {
+                requestBodyBuffer = Buffer.from(req.body, 'utf-8');
+            } else if (req.body !== undefined) {
+                requestBodyBuffer = Buffer.from(JSON.stringify(req.body), 'utf-8');
             }
         }
-        // make request to original server
-        originalResponse = await fetch(urlParam, {
+        // Make request with pinned DNS lookup and per-hop SSRF-validated redirects.
+        originalResponse = await requestSafeUpstreamStream(urlParam, {
             method: req.method,
             headers: header,
-            body: requestBody,
-            signal: idle.signal
+            bodyBuffer: requestBodyBuffer,
+            signal: idle.signal,
+            maxRedirects: PROXY_MAX_REDIRECTS,
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget,
+            abortMessage: 'Proxy request aborted',
         });
         sendProxyResponseHeaders(originalResponse, res);
-        // send response body to client (204/304 responses have null body)
-        if (originalResponse.body) {
-            await pipeline(originalResponse.body, idle.transform(), res);
-        } else {
+        // Send response body to client (204/304/HEAD responses have null body).
+        if (originalResponse.status === 204 || originalResponse.status === 304 || req.method === 'HEAD' || !originalResponse.body) {
+            originalResponse.body?.resume?.();
             res.end();
+        } else {
+            await pipeline(originalResponse.body, idle.transform(), res);
         }
     }
     catch (err) {
-        if (err?.statusCode === 400) {
+        if (err?.statusCode === 400 || err?.statusCode === 502) {
             if (!res.headersSent) {
-                res.status(400).send({ error: err.message });
+                res.status(err.statusCode).send({ error: err.message });
             }
             return;
         }
@@ -3950,6 +3959,18 @@ app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
             res.status(400).send({ error: 'Invalid target URL. Only local/private network http(s) endpoints are allowed.' });
             return;
         }
+        const allowPrivateOrigins = await getTrustedLocalNetworkOrigins();
+        const excludeLoopbackPorts = getServerLoopbackPorts();
+        let preValidatedTarget;
+        try {
+            preValidatedTarget = await validateOutboundTargetUrl(url, {
+                allowPrivateOrigins,
+                excludeLoopbackPorts,
+            });
+        } catch (err) {
+            res.status(err?.statusCode || 400).send({ error: err?.message || 'Disallowed target URL' });
+            return;
+        }
 
         const method = typeof req.body?.method === 'string' ? req.body.method.toUpperCase() : 'POST';
         if (!['POST', 'GET', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
@@ -3978,7 +3999,10 @@ app.post('/proxy-stream-jobs', asyncRoute(async (req, res) => {
             headers,
             method,
             bodyBase64,
-            clientIp: req.ip
+            clientIp: req.ip,
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget,
         });
 
     res.send({
@@ -4008,7 +4032,12 @@ app.delete('/proxy-stream-jobs/:jobId', asyncRoute(async (req, res) => {
 // that disconnects mid-generation can recover the response. All logic lives
 // in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
 const { createModelJobs } = require('./model-jobs.cjs');
-const modelJobs = createModelJobs({ saveDir: savePath, logger });
+const modelJobs = createModelJobs({
+    saveDir: savePath,
+    logger,
+    getAllowedPrivateOrigins: getTrustedLocalNetworkOrigins,
+    getExcludedLoopbackPorts: getServerLoopbackPorts,
+});
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 
 // app.get('/api/password', async(req, res)=> {

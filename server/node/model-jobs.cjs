@@ -13,11 +13,13 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
-const http = require('http');
-const https = require('https');
 const nodeCrypto = require('crypto');
 const { setTimeout: sleep } = require('timers/promises');
-const { normalizeForwardHeaders } = require('./utils.cjs');
+const {
+    normalizeForwardHeaders,
+    validateOutboundTargetUrl,
+    requestSafeUpstreamStream,
+} = require('./utils.cjs');
 
 const MODEL_JOB_DEFAULT_TIMEOUT_MS = 600000;
 const MODEL_JOB_MAX_TIMEOUT_MS = 3600000;
@@ -60,85 +62,17 @@ function normalizeUpstreamHeaders(input) {
     return normalized;
 }
 
-// Native http/https request with abort support — mirrors the approach of
-// requestLocalTargetStream in server.cjs (native client so the body arrives
-// as raw bytes, no implicit decompression like Node's fetch).
-function requestUpstreamStream(targetUrl, arg) {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(targetUrl);
-        const client = parsedUrl.protocol === 'https:' ? https : http;
-        const headers = { ...arg.headers };
-        if (!headers['host']) {
-            headers['host'] = parsedUrl.host;
-        }
-        if (arg.bodyBuffer) {
-            headers['content-length'] = String(arg.bodyBuffer.length);
-        }
-
-        let settled = false;
-        let upstreamRes = null;
-        const finishReject = (error) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-        };
-
-        const req = client.request(parsedUrl, {
-            method: arg.method,
-            headers
-        }, (res) => {
-            if (settled) {
-                res.destroy();
-                return;
-            }
-            settled = true;
-            upstreamRes = res;
-            resolve({
-                status: res.statusCode || 502,
-                headers: res.headers,
-                body: res
-            });
-        });
-
-        // Native Node.js HTTP agents may enable TCP keepalive with a very
-        // short probe interval (1s / 10 retries). If an intermediary stops
-        // answering probes while a model is thinking, Linux can terminate the
-        // connection with read ETIMEDOUT well before the request timeout.
-        // Keep this upstream model-job socket alive via the request timeout
-        // instead of aggressive TCP keepalive probes.
-        req.on('socket', (socket) => {
-            socket.setKeepAlive(false);
-        });
-
-        req.on('error', (error) => {
-            finishReject(error);
-        });
-
-        req.setTimeout(arg.timeoutMs, () => {
-            req.destroy(new Error(`Upstream request timed out after ${arg.timeoutMs}ms`));
-        });
-
-        if (arg.signal) {
-            // Stays registered for the whole request lifetime (not removed at
-            // header time) so an abort also tears down a mid-stream body. The
-            // signal's own lifetime is the job's, so no listener leak.
-            const onAbort = () => {
-                const abortError = new Error('Model job aborted');
-                abortError.name = 'AbortError';
-                if (upstreamRes) upstreamRes.destroy(abortError);
-                req.destroy(abortError);
-            };
-            if (arg.signal.aborted) {
-                onAbort();
-                return;
-            }
-            arg.signal.addEventListener('abort', onAbort, { once: true });
-        }
-
-        if (arg.bodyBuffer) {
-            req.write(arg.bodyBuffer);
-        }
-        req.end();
+// Native http/https request with abort support, pinned DNS lookup, SSRF
+// validation, and no automatic redirect following (maxRedirects defaults to 0).
+// Mirrors requestLocalTargetStream in server.cjs (raw bytes, no implicit
+// decompression like Node's fetch) and disables TCP keepalive on the socket
+// (PR #95) so long-thinking models survive middlebox idle timeouts.
+function requestUpstreamStream(targetUrl, arg = {}) {
+    return requestSafeUpstreamStream(targetUrl, {
+        ...arg,
+        disableKeepAlive: true,
+        maxRedirects: arg.maxRedirects ?? 0,
+        abortMessage: 'Model job aborted',
     });
 }
 
@@ -150,6 +84,13 @@ function requestUpstreamStream(targetUrl, arg) {
 // the two domains independent and testable.
 function createModelJobs(opts = {}) {
     const saveDir = opts.saveDir || path.join(process.cwd(), 'save');
+    const getAllowedPrivateOrigins = typeof opts.getAllowedPrivateOrigins === 'function'
+        ? opts.getAllowedPrivateOrigins
+        : null;
+    const getExcludedLoopbackPorts = typeof opts.getExcludedLoopbackPorts === 'function'
+        ? opts.getExcludedLoopbackPorts
+        : null;
+    const dnsLookup = typeof opts.lookup === 'function' ? opts.lookup : undefined;
     const journalDir = path.join(saveDir, 'model-jobs');
     fs.mkdirSync(journalDir, { recursive: true });
 
@@ -441,7 +382,12 @@ function createModelJobs(opts = {}) {
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
                 timeoutMs: arg.timeoutMs,
-                signal: job.controller.signal
+                signal: job.controller.signal,
+                allowPrivateOrigins: arg.allowPrivateOrigins,
+                excludeLoopbackPorts: arg.excludeLoopbackPorts,
+                preValidatedTarget: arg.preValidatedTarget,
+                lookup: dnsLookup,
+                maxRedirects: 0,
             });
             const contentType = upstream.headers['content-type'] || null;
             stmtSetUpstream.run(upstream.status, contentType, job.id);
@@ -484,27 +430,12 @@ function createModelJobs(opts = {}) {
     // (which carry the provider auth) are consumed here and never persisted.
     // Returns { jobId } or throws { httpStatus, message } style errors are
     // left to the route layer — this returns { error, status } instead.
-    function createJob(arg) {
+    async function createJob(arg) {
         const chatId = typeof arg.chatId === 'string' ? arg.chatId : '';
         if (!chatId) {
             return { error: 'chatId is required', httpStatus: 400 };
         }
         const targetUrl = typeof arg.targetUrl === 'string' ? arg.targetUrl.trim() : '';
-        let parsedTarget;
-        try {
-            parsedTarget = new URL(targetUrl);
-        } catch {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
-        if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
-        const hostNoBrackets = parsedTarget.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-        if (hostNoBrackets === '169.254.169.254'
-            || hostNoBrackets === '::ffff:169.254.169.254'
-            || hostNoBrackets === '::ffff:a9fe:a9fe') {
-            return { error: 'Invalid target URL', httpStatus: 400 };
-        }
         // LLM generation requests are always POST with an optional pre-serialized
         // string body (jobFetch stringifies before sending) — reject anything else.
         const method = typeof arg.method === 'string' ? arg.method.toUpperCase() : 'POST';
@@ -514,6 +445,22 @@ function createModelJobs(opts = {}) {
         if (arg.body !== undefined && arg.body !== null && typeof arg.body !== 'string') {
             return { error: 'Body must be a string', httpStatus: 400 };
         }
+        const allowPrivateOrigins = getAllowedPrivateOrigins ? await getAllowedPrivateOrigins() : null;
+        const excludeLoopbackPorts = getExcludedLoopbackPorts ? getExcludedLoopbackPorts() : null;
+        let validatedTarget;
+        try {
+            validatedTarget = await validateOutboundTargetUrl(targetUrl, {
+                allowPrivateOrigins,
+                excludeLoopbackPorts,
+                ...(dnsLookup ? { lookup: dnsLookup } : {}),
+            });
+        } catch (err) {
+            return {
+                error: err?.code === 'SSRF_BLOCKED' ? err.message : 'Failed to resolve target URL',
+                httpStatus: err?.statusCode || 502,
+            };
+        }
+        const parsedTarget = validatedTarget.url;
         const kind = arg.kind === 'aux' ? 'aux' : 'main';
         // Per-chat single-job guard — one active generation per chat, enforced
         // server-side at creation time (design §3 "중단"). Main jobs only: aux
@@ -564,7 +511,10 @@ function createModelJobs(opts = {}) {
             method,
             headers: normalizeUpstreamHeaders(arg.headers),
             bodyBuffer,
-            timeoutMs: normalizeTimeoutMs(Number(arg.timeoutMs))
+            timeoutMs: normalizeTimeoutMs(Number(arg.timeoutMs)),
+            allowPrivateOrigins,
+            excludeLoopbackPorts,
+            preValidatedTarget: validatedTarget,
         }).catch((err) => {
             // runJob finalizes its own errors; this only guards the guard.
             if (opts.logger) opts.logger.error('[model-jobs] runJob crashed', err);
@@ -698,7 +648,7 @@ function createModelJobs(opts = {}) {
 
         app.post('/api/model-jobs', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
-            const result = createJob({
+            const result = await createJob({
                 targetUrl: req.body?.targetUrl,
                 method: req.body?.method,
                 headers: req.body?.headers,

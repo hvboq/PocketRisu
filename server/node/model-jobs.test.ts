@@ -86,13 +86,6 @@ describe('model-jobs', () => {
 
     beforeAll(async () => {
         saveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-test-'))
-        store = createModelJobs({ saveDir })
-
-        const app = express()
-        app.use(express.json({ limit: '10mb' }))
-        store.registerRoutes(app, { auth: stubAuth })
-        appServer = http.createServer(app)
-        base = `http://127.0.0.1:${await listen(appServer)}`
 
         upstreamServer = http.createServer((req, res) => {
             upstream.lastReq = req
@@ -113,6 +106,18 @@ describe('model-jobs', () => {
             })
         })
         upstreamUrl = `http://127.0.0.1:${await listen(upstreamServer)}`
+
+        // Mirror server.cjs's trusted server-side Local Network Mode allowlist callback.
+        store = createModelJobs({
+            saveDir,
+            getAllowedPrivateOrigins: () => new Set([new URL(upstreamUrl).origin]),
+        })
+
+        const app = express()
+        app.use(express.json({ limit: '10mb' }))
+        store.registerRoutes(app, { auth: stubAuth })
+        appServer = http.createServer(app)
+        base = `http://127.0.0.1:${await listen(appServer)}`
     })
 
     afterAll(async () => {
@@ -726,6 +731,7 @@ describe('model-jobs upstream socket', () => {
                 method: 'GET',
                 headers: {},
                 timeoutMs: 5_000,
+                allowPrivateOrigins: new Set([`http://127.0.0.1:${port}`]),
             })
             result.body.resume()
             expect(result.status).toBe(200)
@@ -733,6 +739,84 @@ describe('model-jobs upstream socket', () => {
         } finally {
             spy.mockRestore()
             await new Promise((r) => upstream.close(r))
+        }
+    })
+})
+
+describe('model-jobs SSRF and redirect protection', () => {
+    it('blocks private/loopback, trailing-dot, IPv6 metadata, and DNS-resolved private targets by default', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-ssrf-'))
+        const defaultStore = createModelJobs({
+            saveDir: dir,
+            lookup: async (host: string) => {
+                if (host === 'rebind-private.example') return [{ address: '10.0.0.5', family: 4 }]
+                if (host === 'rebind-meta-v6.example') return [{ address: 'fd00:ec2::254', family: 6 }]
+                return [{ address: '93.184.216.34', family: 4 }]
+            },
+        })
+        try {
+            for (const targetUrl of [
+                'http://127.0.0.1:11434/v1/chat/completions',
+                'http://localhost.:11434/v1/chat/completions',
+                'http://10.0.0.5:8080/v1/chat/completions',
+                'http://192.168.1.50:8080/v1/chat/completions',
+                'http://169.254.169.254/latest/meta-data/',
+                'http://[fd00:ec2::254]/latest/meta-data/',
+                'http://[fd00:0ec2:0:0:0:0:0:0254]/latest/meta-data/',
+                'http://[fe80::1]/',
+                'http://metadata.google.internal./computeMetadata/v1/',
+                'https://rebind-private.example/v1/chat/completions',
+                'https://rebind-meta-v6.example/v1/chat/completions',
+            ]) {
+                const res = await defaultStore.createJob({
+                    targetUrl,
+                    method: 'POST',
+                    chatId: `chat-${Math.random().toString(36).slice(2)}`,
+                })
+                expect(res.httpStatus, targetUrl).toBe(400)
+                expect(res.error, targetUrl).toBeTruthy()
+            }
+        } finally {
+            defaultStore.close()
+            fs.rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
+    it('does not auto-follow HTTP redirects from an allowed local model upstream', async () => {
+        let secretHits = 0
+        const secretSrv = http.createServer((_req, res) => {
+            secretHits++
+            res.end('secret')
+        })
+        const secretPort = await listen(secretSrv)
+
+        const redirectSrv = http.createServer((_req, res) => {
+            res.writeHead(302, { location: `http://127.0.0.1:${secretPort}/secret` })
+            res.end()
+        })
+        const redirectPort = await listen(redirectSrv)
+
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-jobs-redir-'))
+        const localStore = createModelJobs({
+            saveDir: dir,
+            getAllowedPrivateOrigins: () => new Set([`http://127.0.0.1:${redirectPort}`]),
+        })
+        try {
+            const created = await localStore.createJob({
+                targetUrl: `http://127.0.0.1:${redirectPort}/v1/chat/completions`,
+                method: 'POST',
+                chatId: 'chat-redir-1',
+            })
+            expect(created.jobId).toBeTruthy()
+            await created.runPromise
+            const meta = localStore.getJob(created.jobId)
+            expect(meta.upstreamStatus).toBe(302)
+            expect(secretHits).toBe(0)
+        } finally {
+            localStore.close()
+            await new Promise((r) => redirectSrv.close(r))
+            await new Promise((r) => secretSrv.close(r))
+            fs.rmSync(dir, { recursive: true, force: true })
         }
     })
 })

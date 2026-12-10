@@ -1211,7 +1211,7 @@ async fn handle_websocket_proxy(state: ListenerState, req: Request) -> Response 
 
     let upstream_ws_url = match build_ws_target_url(&upstream_http_base, &path_and_query) {
         Ok(url) => url,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
     let combined_raw_cookie: Vec<&str> = req
@@ -1420,33 +1420,119 @@ where
     }
 }
 
+fn check_subpath_containment(base_path: &str, raw_path: &str) -> Result<(), String> {
+    if raw_path.contains('\0') || raw_path.contains('\\') {
+        return Err("Request path contains disallowed characters".to_string());
+    }
+    let decoded = percent_decode_utf8(raw_path)
+        .ok_or_else(|| "Request path contains invalid percent-encoding".to_string())?;
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return Err("Request path contains disallowed encoded characters".to_string());
+    }
+
+    if !base_path.is_empty() {
+        for candidate in [raw_path, decoded.as_str()] {
+            let mut depth: usize = 0;
+            for segment in candidate.split('/') {
+                match segment {
+                    "" | "." => {}
+                    ".." => {
+                        if depth == 0 {
+                            return Err(format!(
+                                "Request path escapes configured backend subpath '{base_path}'"
+                            ));
+                        }
+                        depth -= 1;
+                    }
+                    _ => {
+                        depth += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn build_scoped_target_url(
+    base_url: &str,
+    path_and_query: &str,
+    websocket: bool,
+) -> Result<String, String> {
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut base_parsed = Url::parse(base_trimmed)
+        .map_err(|err| format!("Invalid backend base URL '{base_url}': {err}"))?;
+    match (base_parsed.scheme(), websocket) {
+        ("http", false) | ("https", false) => {}
+        ("http", true) => {
+            base_parsed
+                .set_scheme("ws")
+                .map_err(|_| format!("Failed to convert backend URL scheme to ws: {base_url}"))?;
+        }
+        ("https", true) => {
+            base_parsed
+                .set_scheme("wss")
+                .map_err(|_| format!("Failed to convert backend URL scheme to wss: {base_url}"))?;
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported backend URL scheme{}: {base_url}",
+                if websocket { " for WebSocket" } else { "" }
+            ));
+        }
+    }
+
+    if !path_and_query.starts_with('/') {
+        return Err("Request path must start with '/'".to_string());
+    }
+    if path_and_query.contains('#') {
+        return Err("Request path must not contain a fragment".to_string());
+    }
+
+    let raw_path = match path_and_query.split_once('?') {
+        Some((p, _)) => p,
+        None => path_and_query,
+    };
+
+    let base_path = base_parsed.path().trim_end_matches('/');
+    check_subpath_containment(base_path, raw_path)?;
+
+    let effective_base = base_parsed.as_str().trim_end_matches('/');
+    let joined = format!("{effective_base}{path_and_query}");
+    let target = Url::parse(&joined).map_err(|err| {
+        format!(
+            "Failed to construct upstream{} URL '{joined}': {err}",
+            if websocket { " WebSocket" } else { "" }
+        )
+    })?;
+
+    if target.origin() != base_parsed.origin()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return Err("Request path escapes configured backend origin".to_string());
+    }
+
+    if !base_path.is_empty() && !matches_segment(target.path(), base_path) {
+        return Err(format!(
+            "Request path escapes configured backend subpath '{base_path}'"
+        ));
+    }
+
+    Ok(target.to_string())
+}
+
 fn build_http_target_url(base_url: &str, uri: &Uri) -> Result<String, String> {
-    let base = base_url.trim_end_matches('/');
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let joined = format!("{base}{path_and_query}");
-    Url::parse(&joined)
-        .map(|u| u.to_string())
-        .map_err(|err| format!("Failed to construct upstream URL '{joined}': {err}"))
+    build_scoped_target_url(base_url, path_and_query, false)
 }
 
 fn build_ws_target_url(base_url: &str, path_and_query: &str) -> Result<String, String> {
-    let base = base_url.trim_end_matches('/');
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        return Err(format!(
-            "Unsupported backend URL scheme for WebSocket: {base_url}"
-        ));
-    };
-    let joined = format!("{ws_base}{path_and_query}");
-    Url::parse(&joined)
-        .map(|u| u.to_string())
-        .map_err(|err| format!("Failed to construct upstream WebSocket URL '{joined}': {err}"))
+    build_scoped_target_url(base_url, path_and_query, true)
 }
 
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {
@@ -1528,7 +1614,7 @@ async fn proxy_http_request(
     let (parts, body) = req.into_parts();
     let target_url = match build_http_target_url(target_base, &parts.uri) {
         Ok(url) => url,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
     let reqwest_method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
@@ -1743,7 +1829,7 @@ async fn serve_vite_injected_html(
 ) -> Response {
     let target_url = match build_http_target_url(dev_url, req.uri()) {
         Ok(u) => u,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
     let is_head = *req.method() == Method::HEAD;
 
@@ -2057,5 +2143,63 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn rejects_subpath_escape_in_http_and_ws_target_urls() {
+        let base = "https://risu.example.com/risu";
+        let nested_base = "https://risu.example.com/a/b";
+
+        // Normal paths and dot segments staying inside the configured subpath remain allowed.
+        assert_eq!(
+            build_http_target_url(base, &"/api/test_auth".parse::<Uri>().unwrap()).unwrap(),
+            "https://risu.example.com/risu/api/test_auth"
+        );
+        assert_eq!(
+            build_http_target_url(base, &"/api/v1/../v2?next=../../other".parse::<Uri>().unwrap())
+                .unwrap(),
+            "https://risu.example.com/risu/api/v2?next=../../other"
+        );
+        assert_eq!(
+            build_ws_target_url(base, "/proxy-stream-jobs/job-1/ws?risu-auth=tok").unwrap(),
+            "wss://risu.example.com/risu/proxy-stream-jobs/job-1/ws?risu-auth=tok"
+        );
+
+        // Same-host dot-segment escapes (raw, encoded, slash-encoded, backslash, prefix-sibling) are rejected.
+        for bad_http in [
+            "/..",
+            "/../admin",
+            "/api/../../admin",
+            "/api/../../risu-admin/secret",
+            "/api/../../risu/api/test",
+            "/api/%2e%2e/%2e%2e/admin",
+            "/api/%2e%2e%2f%2e%2e/admin",
+            "/api/..%5c..%5cadmin",
+        ] {
+            let uri: Uri = bad_http.parse().unwrap();
+            assert!(
+                build_http_target_url(base, &uri).is_err(),
+                "expected HTTP subpath escape to be rejected: {bad_http}"
+            );
+            assert!(
+                build_http_target_url(nested_base, &uri).is_err(),
+                "expected nested HTTP subpath escape to be rejected: {bad_http}"
+            );
+        }
+
+        for bad_ws in [
+            "/..",
+            "/proxy-stream-jobs/../../other/ws",
+            "/proxy-stream-jobs/../../risu-other/ws",
+            "/proxy-stream-jobs/%2e%2e/%2e%2e/other/ws",
+            "/proxy-stream-jobs/..%2f..%2fother/ws",
+            "/proxy-stream-jobs/..\\..\\other/ws",
+            "@evil.example/ws",
+        ] {
+            assert!(
+                build_ws_target_url(base, bad_ws).is_err(),
+                "expected WS subpath escape to be rejected: {bad_ws}"
+            );
+        }
     }
 }
