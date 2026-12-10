@@ -299,53 +299,102 @@ export async function SavePartialLocalBackup(){
     }
 }
 
+/**
+ * Mounts an offscreen `<input type="file">` synchronously before triggering `.click()`
+ * so WebKit / WKWebView retains transient user activation and avoids detached-input bugs.
+ */
+function openHiddenFileInput(accept: string, onFile: (file: File) => void | Promise<void>) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.top = '0';
+    input.style.width = '0';
+    input.style.height = '0';
+    input.style.opacity = '0';
+    input.style.pointerEvents = 'none';
+
+    let cleaned = false;
+    const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        input.removeEventListener('cancel', onCancel);
+        input.removeEventListener('change', onChange);
+        input.remove();
+    };
+    const onCancel = () => {
+        cleanup();
+    };
+    const onChange = () => {
+        const file = input.files?.[0];
+        cleanup();
+        if (!file) {
+            return;
+        }
+        void onFile(file);
+    };
+
+    input.addEventListener('cancel', onCancel, { once: true });
+    input.addEventListener('change', onChange, { once: true });
+
+    try {
+        document.body.appendChild(input);
+        input.click();
+    } catch (error) {
+        cleanup();
+        throw error;
+    }
+}
+
 export function LoadLocalBackup(){
     try {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.bin';
-        input.onchange = async () => {
-            if (!input.files || input.files.length === 0) {
-                input.remove();
-                return;
-            }
-            const file = input.files[0];
-            input.remove();
-            alertWait(`Loading local Backup... (Uploading ${file.name})`);
-            let result: Awaited<ReturnType<typeof forageStorage.importBackup>>
+        openHiddenFileInput('.bin', async (file) => {
             try {
-                result = await forageStorage.importBackup(file, (loaded, total) => {
-                    const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
-                    alertWait(`Loading local Backup... (${progress}%)`)
-                })
-            } catch (error) {
-                // The server rejected the file before replacing the database
-                // (encrypted upstream account backup, corrupt payload, ...).
-                // Explain why instead of surfacing it as an uncaught error.
-                console.error(error)
-                const code = (error as { code?: unknown })?.code
-                alertError(code === 'BACKUP_ENCRYPTED'
-                    ? language.errors.backupEncryptedAccount
-                    : String((error as Error)?.message ?? error))
-                return
-            }
-            const coldStorageWarnings = [
-                result.coldStorageFailed ? `${result.coldStorageFailed} character(s)` : '',
-                result.pluginStorageColdFailed ? `${result.pluginStorageColdFailed} plugin storage item(s)` : '',
-            ].filter(Boolean)
-            if (coldStorageWarnings.length > 0) {
-                alertError(`Warning: ${coldStorageWarnings.join(' and ')} could not be restored from cold storage. The imported save may be incomplete. The app will now reload.`)
-                await waitAlert()
-            } else {
-                alertStore.set({
-                    type: "wait",
-                    msg: "Success, Refreshing your app."
-                });
-            }
-            reloadApp({ clearSearch: true })
-        };
+                // Ask destructive confirmations only after the native picker returns a file,
+                // because waiting on an async modal beforehand expires WebKit user activation.
+                if (!(await alertConfirm(language.backupLoadConfirm))) return;
+                if (!(await alertConfirm(language.backupLoadConfirm2))) return;
 
-        input.click();
+                alertWait(`Loading local Backup... (Uploading ${file.name})`);
+                let result: Awaited<ReturnType<typeof forageStorage.importBackup>>
+                try {
+                    result = await forageStorage.importBackup(file, (loaded, total) => {
+                        const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
+                        alertWait(`Loading local Backup... (${progress}%)`)
+                    })
+                } catch (error) {
+                    // The server rejected the file before replacing the database
+                    // (encrypted upstream account backup, corrupt payload, ...).
+                    // Explain why instead of surfacing it as an uncaught error.
+                    console.error(error)
+                    const code = (error as { code?: unknown })?.code
+                    alertError(code === 'BACKUP_ENCRYPTED'
+                        ? language.errors.backupEncryptedAccount
+                        : String((error as Error)?.message ?? error))
+                    return
+                }
+                const coldStorageWarnings = [
+                    result.coldStorageFailed ? `${result.coldStorageFailed} character(s)` : '',
+                    result.pluginStorageColdFailed ? `${result.pluginStorageColdFailed} plugin storage item(s)` : '',
+                ].filter(Boolean)
+                if (coldStorageWarnings.length > 0) {
+                    alertError(`Warning: ${coldStorageWarnings.join(' and ')} could not be restored from cold storage. The imported save may be incomplete. The app will now reload.`)
+                    await waitAlert()
+                } else {
+                    alertStore.set({
+                        type: "wait",
+                        msg: "Success, Refreshing your app."
+                    });
+                }
+                reloadApp({ clearSearch: true })
+            } catch (error) {
+                console.error(error);
+                alertError('Failed, Is file corrupted?')
+            }
+        });
     } catch (error) {
         console.error(error);
         alertError('Failed, Is file corrupted?')
@@ -354,34 +403,27 @@ export function LoadLocalBackup(){
 
 export async function ImportFromSaveZip() {
     try {
-        const input = document.createElement('input')
-        input.type = 'file'
-        input.accept = '.zip'
-        input.onchange = async () => {
-            if (!input.files || input.files.length === 0) {
-                input.remove()
-                return
+        openHiddenFileInput('.zip', async (file) => {
+            try {
+                if (!(await alertConfirm(language.importSaveFolderConfirmZip(file.name, formatBytes(file.size))))) return
+                if (!(await alertConfirm(language.backupLoadConfirm2))) return
+
+                alertWait(`Uploading ${file.name}...`)
+                const result = await forageStorage.uploadSaveFolderZip(file, (loaded, total) => {
+                    const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
+                    alertWait(`Uploading ${file.name}... (${progress}%)`)
+                })
+
+                alertStore.set({
+                    type: "wait",
+                    msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
+                })
+                reloadApp({ clearSearch: true })
+            } catch (error) {
+                console.error(error)
+                alertError(error instanceof Error ? error.message : 'Import failed')
             }
-            const file = input.files[0]
-            input.remove()
-
-            if (!(await alertConfirm(language.importSaveFolderConfirmZip(file.name, formatBytes(file.size))))) return
-            if (!(await alertConfirm(language.backupLoadConfirm2))) return
-
-            alertWait(`Uploading ${file.name}...`)
-            const result = await forageStorage.uploadSaveFolderZip(file, (loaded, total) => {
-                const progress = total > 0 ? ((loaded / total) * 100).toFixed(2) : '0.00'
-                alertWait(`Uploading ${file.name}... (${progress}%)`)
-            })
-
-            alertStore.set({
-                type: "wait",
-                msg: `${language.importSaveFolderSuccess} (${result.imported} files). Refreshing...`
-            })
-            reloadApp({ clearSearch: true })
-        }
-
-        input.click()
+        })
     } catch (error) {
         console.error(error)
         alertError(error instanceof Error ? error.message : 'Import failed')

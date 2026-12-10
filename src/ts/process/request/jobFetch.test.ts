@@ -42,9 +42,9 @@ interface ServerBehavior {
      *  x-model-job-* headers) before serving — for gateway-timeout tests. */
     streamIntermediaryTimes?: number
     /** GET /api/model-jobs/:id after the stream ends. */
-    job?: { status: string, error?: string }
+    job?: { status: string, error?: string, bytes?: number }
     /** Successive GET /api/model-jobs/:id responses (last repeats). Overrides job. */
-    jobQueue?: { status: string, error?: string }[]
+    jobQueue?: { status: string, error?: string, bytes?: number }[]
     jobReject?: Error
 }
 
@@ -260,6 +260,41 @@ describe('makeJobFetch', () => {
         })
     })
 
+    test('reattaches when a completed job has unread journal bytes', async () => {
+        const { calls } = setupServer({
+            streamChunksQueue: [['hel'], ['hello world']],
+            job: { status: 'done', bytes: 11 },
+        })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(await drain(res)).toBe('hello world')
+        expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(2)
+        await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1))
+    })
+
+    test('ignores a successful intermediary page when reattaching a journal', async () => {
+        const { fetchMock } = setupServer({
+            streamChunksQueue: [['hel'], ['hello world']],
+            jobQueue: [{ status: 'running' }, { status: 'done', bytes: 11 }],
+        })
+        let attaches = 0
+        vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+            if (String(input) === '/api/model-jobs/job-1/stream' && ++attaches === 2) {
+                return Promise.resolve(new Response('<html>gateway</html>', { status: 200 }))
+            }
+            return fetchMock(input, init)
+        }))
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        expect(await drain(res)).toBe('hello world')
+        expect(attaches).toBe(3)
+    })
+
+    test('does not claim a completed job when its unread tail cannot be recovered', async () => {
+        const { calls } = setupServer({ streamChunks: ['hel'], job: { status: 'done', bytes: 11 } })
+        const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', { method: 'POST', body: '{}' })
+        await expect(drain(res)).rejects.toThrow(ModelJobConnectionLostError)
+        expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(0)
+    })
+
     test('reattach cycles without progress eventually error the body (끊김 ≠ 완료), no claim', async () => {
         // Server accepts every reattach but the job never progresses nor
         // finishes — the no-progress cap must break the loop.
@@ -457,5 +492,237 @@ describe('makeJobFetch', () => {
             signal: controller.signal,
         })).rejects.toThrow('aborted')
         expect(opts.fallbackFetch).not.toHaveBeenCalled()
+    })
+
+    test('forwards characterId in POST /api/model-jobs body when provided', async () => {
+        const { calls } = setupServer({
+            create: { status: 200, body: { jobId: 'job-1' } },
+            streamChunks: ['ok'],
+            job: { status: 'done' },
+        })
+        const res = await makeJobFetch(makeOpts({ characterId: 'char-alice' }))('https://provider.example/v1/chat', {
+            method: 'POST',
+            body: '{}',
+        })
+        await res.text()
+        const createCall = callsFor(calls, '/api/model-jobs', 'POST')[0]
+        const sent = JSON.parse(String(createCall.init?.body))
+        expect(sent.characterId).toBe('char-alice')
+        expect(sent.chatId).toBe('chat-1')
+    })
+
+    describe('WebSocket transport', () => {
+        class FakeWebSocket {
+            static CONNECTING = 0
+            static OPEN = 1
+            static CLOSING = 2
+            static CLOSED = 3
+            readyState = 1
+            binaryType = 'blob'
+            url: string
+            onmessage: ((ev: MessageEvent) => void) | null = null
+            onerror: ((ev: Event) => void) | null = null
+            onclose: ((ev: CloseEvent) => void) | null = null
+            closeCalls = 0
+            constructor(url: string, onOpen?: (url: string, ws: FakeWebSocket) => void) {
+                this.url = url
+                if (onOpen) queueMicrotask(() => onOpen(url, this))
+            }
+            sendText(obj: unknown) {
+                this.onmessage?.({ data: JSON.stringify(obj) } as MessageEvent)
+            }
+            sendBytes(text: string) {
+                const bytes = new TextEncoder().encode(text)
+                this.onmessage?.({ data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) } as MessageEvent)
+            }
+            emitClose(code = 1000) {
+                this.readyState = 3
+                this.onclose?.({ code, reason: '' } as CloseEvent)
+            }
+            emitErrorAndClose() {
+                this.readyState = 3
+                this.onerror?.({} as Event)
+                this.onclose?.({ code: 1006, reason: '' } as CloseEvent)
+            }
+            close(code = 1000) {
+                this.closeCalls++
+                if (this.readyState !== 3) {
+                    this.emitClose(code)
+                }
+            }
+        }
+
+        function installWsEnv(onConnect: (url: string, ws: FakeWebSocket) => void) {
+            class BoundFakeWebSocket extends FakeWebSocket {
+                constructor(url: string) {
+                    super(url, onConnect)
+                }
+            }
+            vi.stubGlobal('WebSocket', BoundFakeWebSocket as unknown as typeof WebSocket)
+            vi.stubGlobal('location', { protocol: 'http:', host: '127.0.0.1:6001' } as Location)
+            return BoundFakeWebSocket
+        }
+
+        afterEach(() => {
+            vi.unstubAllGlobals()
+        })
+
+        test('streams binary chunks over /api/model-jobs/:id/ws when wsStream is true', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+            })
+            let connectedUrl = ''
+            installWsEnv((url, ws) => {
+                connectedUrl = url
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/event-stream' })
+                ws.sendBytes('data: one\n\n')
+                ws.sendBytes('data: two\n\n')
+                ws.sendText({ type: 'end', status: 'done' })
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(res.status).toBe(200)
+            expect(res.headers.get('content-type')).toBe('text/event-stream')
+            expect(await res.text()).toBe('data: one\n\ndata: two\n\n')
+            expect(connectedUrl).toContain('ws://127.0.0.1:6001/api/model-jobs/job-1/ws')
+            expect(connectedUrl).toContain('offset=0')
+            expect(connectedUrl).toContain('risu-auth=test-auth')
+            expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(0)
+            expect(callsFor(calls, '/api/model-jobs/job-1/claim', 'POST')).toHaveLength(1)
+        })
+
+        test('reconnects mid-stream drop via ?offset=bytesDelivered', async () => {
+            setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'running' },
+            })
+            const urls: string[] = []
+            installWsEnv((url, ws) => {
+                urls.push(url)
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                if (urls.length === 1) {
+                    ws.sendBytes('hello ')
+                    // Unexpected drop before { type: 'end' }
+                    ws.emitClose(1006)
+                } else {
+                    ws.sendBytes('world')
+                    ws.sendText({ type: 'end', status: 'done' })
+                }
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(await res.text()).toBe('hello world')
+            expect(urls).toHaveLength(2)
+            expect(urls[0]).toContain('offset=0')
+            expect(urls[1]).toContain('offset=6')
+        })
+
+        test('abort closes active WebSocket synchronously before DELETE /api/model-jobs/:id', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+            })
+            let activeWs: { closeCalls: number } | undefined
+            installWsEnv((_url, ws) => {
+                activeWs = ws
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                ws.sendBytes('partial')
+            })
+
+            const controller = new AbortController()
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+                signal: controller.signal,
+            })
+            const reader = res.body!.getReader()
+            await reader.read()
+            controller.abort()
+            expect(activeWs?.closeCalls).toBeGreaterThanOrEqual(1)
+            await vi.waitFor(() => expect(callsFor(calls, '/api/model-jobs/job-1', 'DELETE')).toHaveLength(1))
+        })
+
+        test('falls back to HTTP /stream when WebSocket closes before headers arrive', async () => {
+            const { calls } = setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                streamChunks: ['http-fallback-chunk'],
+                job: { status: 'done' },
+            })
+            installWsEnv((_url, ws) => {
+                ws.emitErrorAndClose()
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(await res.text()).toBe('http-fallback-chunk')
+            expect(callsFor(calls, '/api/model-jobs/job-1/stream')).toHaveLength(1)
+        })
+
+        test('keeps WS alive across ping heartbeats and reconnects on idle timeout', async () => {
+            setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'running' },
+            })
+            const urls: string[] = []
+            installWsEnv((url, ws) => {
+                urls.push(url)
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                if (urls.length === 1) {
+                    ws.sendBytes('part1 ')
+                    setTimeout(() => ws.sendText({ type: 'ping', ts: Date.now() }), 15)
+                    setTimeout(() => ws.sendText({ type: 'ping', ts: Date.now() }), 30)
+                    // After second ping, go silent past wsIdleTimeoutMs (45ms)
+                } else {
+                    ws.sendBytes('part2')
+                    ws.sendText({ type: 'end', status: 'done' })
+                }
+            })
+
+            const res = await makeJobFetch(makeOpts({
+                reconnectBaseDelayMs: 1,
+                wsIdleTimeoutMs: 45,
+            }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(await res.text()).toBe('part1 part2')
+            expect(urls).toHaveLength(2)
+            expect(urls[0]).toContain('offset=0')
+            expect(urls[1]).toContain('offset=6')
+        })
+
+        test('reattaches at offset when WS drops while server job is done with unread tail bytes', async () => {
+            setupServer({
+                create: { status: 200, body: { jobId: 'job-1', wsStream: true } },
+                job: { status: 'done', bytes: 11 },
+            })
+            const urls: string[] = []
+            installWsEnv((url, ws) => {
+                urls.push(url)
+                ws.sendText({ type: 'headers', jobId: 'job-1', status: 'running', upstreamStatus: 200, contentType: 'text/plain' })
+                if (urls.length === 1) {
+                    ws.sendBytes('hello ') // 6 bytes delivered out of 11 total
+                    ws.emitClose(1006)
+                } else {
+                    ws.sendBytes('world') // remaining 5 bytes
+                    ws.sendText({ type: 'end', status: 'done' })
+                }
+            })
+
+            const res = await makeJobFetch(makeOpts({ reconnectBaseDelayMs: 1 }))('https://provider.example/v1/chat', {
+                method: 'POST',
+                body: '{}',
+            })
+            expect(await res.text()).toBe('hello world')
+            expect(urls).toHaveLength(2)
+            expect(urls[1]).toContain('offset=6')
+        })
     })
 })

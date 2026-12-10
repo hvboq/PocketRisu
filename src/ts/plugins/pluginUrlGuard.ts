@@ -95,7 +95,12 @@ export function assertPluginUrlAllowed(url: string, currentLocationHref?: string
         }
     }
 
-    if (parsed.pathname === '/__desktop' || parsed.pathname.startsWith('/__desktop/')) {
+    if (
+        parsed.pathname === '/__desktop' ||
+        parsed.pathname.startsWith('/__desktop/') ||
+        parsed.pathname === '/__client' ||
+        parsed.pathname.startsWith('/__client/')
+    ) {
         throw new Error('Requests to PocketRisu Desktop internal endpoints are blocked.')
     }
 

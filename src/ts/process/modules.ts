@@ -1,6 +1,7 @@
 import { language } from "src/lang"
 import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait, notifySuccess } from "../alert"
-import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
+import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type character, type Chat, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
+import { getActiveSendContext, resolveSendTarget } from "./sendContext"
 import { AppendableBuffer, downloadFile, forageStorage, loadAssetManifestItems, LocalWriter, readImage, saveAsset, VirtualWriter } from "../globalApi.svelte"
 import { checkPersonaBinded, selectSingleFile, sleep } from "../util"
 import { v4 } from "uuid"
@@ -417,8 +418,11 @@ function getModuleById(id:string){
 
 function getModuleByIds(ids:string[]){
     const db = getDatabase()
+    if(!ids || ids.length === 0 || !Array.isArray(db?.modules)){
+        return []
+    }
     const idSet = new Set(ids)
-    const modules = db.modules.filter(m =>
+    const modules = (db.modules ?? []).filter(m =>
         idSet.has(m.id) || (m.namespace && idSet.has(m.namespace))
     )
     // The bound persona's embedded module lives on the persona, not in
@@ -445,12 +449,14 @@ function deduplicateModuleById(modules:RisuModule[]){
     return newModules
 }
 
-let lastModules = ''
-let lastModuleData:RisuModule[] = []
-export function getModules(){
-    const currentChat = getCurrentChat()
-    const character = getCurrentCharacter()
-    const persona = checkPersonaBinded()
+const MODULE_CACHE_MAX = 16
+const moduleCache = new Map<string, RisuModule[]>()
+export function getModules(targetChar?: character, targetChat?: Chat){
+    const ctx = getActiveSendContext()
+    const ctxTarget = resolveSendTarget(ctx)
+    const currentChat = targetChat ?? ctxTarget?.chat ?? getCurrentChat()
+    const character = targetChar ?? ctxTarget?.char ?? getCurrentCharacter()
+    const persona = checkPersonaBinded(currentChat)
     const db = getDatabase()
     let ids = db.enabledModules ?? []
     if (currentChat){
@@ -462,21 +468,26 @@ export function getModules(){
     if(persona && persona.embeddedModule){
         ids = ids.concat([persona.embeddedModule?.id])
     }
-    if(db.moduleIntergration){
-        const intList = db.moduleIntergration.split(',').map((s) => s.trim())
+    const moduleIntegration = ctx?.presetSnapshot?.moduleIntergration ?? db.moduleIntergration
+    if(moduleIntegration){
+        const intList = moduleIntegration.split(',').map((s) => s.trim())
         ids = ids.concat(intList)
     }
     // Every persona's embedded module shares the id '$embedded', so the
     // persona itself has to be part of the cache key or switching personas
     // would keep serving the previous one's module.
     const idsJoined = ids.join('-') + (persona?.embeddedModule ? `|persona:${persona.id ?? persona.name}` : '')
-    if(lastModules === idsJoined){
-        return lastModuleData
+    const cached = moduleCache.get(idsJoined)
+    if(cached){
+        return cached
     }
 
     let modules:RisuModule[] = getModuleByIds(ids)
-    lastModules = idsJoined
-    lastModuleData = modules
+    if(moduleCache.size >= MODULE_CACHE_MAX){
+        const oldestKey = moduleCache.keys().next().value
+        if(oldestKey !== undefined) moduleCache.delete(oldestKey)
+    }
+    moduleCache.set(idsJoined, modules)
     return modules
 
 }
@@ -638,6 +649,5 @@ export function moduleUpdate(){
 }
 
 export function refreshModules(){
-    lastModules = ''
-    lastModuleData = []
+    moduleCache.clear()
 }
