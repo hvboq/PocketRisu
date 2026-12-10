@@ -166,6 +166,7 @@ describe('normalizeForwardHeaders', () => {
             'Risu-Url': 'https://example.com',
             'Risu-Header': '{}',
             'RISU-TIMEOUT-MS': '5000',
+            'Risu-Redirect': 'manual',
             Host: '127.0.0.1:6001',
             Connection: 'keep-alive',
             'Content-Length': '99',
@@ -446,6 +447,16 @@ describe('auth, proxy, and backup import validation', () => {
             },
         })
         expect(okRedirect.status).toBe(200)
+
+        const manual = await fetch(`${base}/proxy2`, {
+            headers: {
+                'risu-auth': authToken,
+                'risu-url': encodeURIComponent(`${upstreamBase}/redirect-ok`),
+                'risu-redirect': 'manual',
+            },
+        })
+        expect(manual.status).toBe(502)
+        expect(manual.headers.get('location')).toBeNull()
 
         // Redirects to unconfigured local port, IPv4/IPv6 metadata, trailing-dot metadata, or exceeding hop limit are blocked.
         for (const pathName of [

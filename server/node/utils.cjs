@@ -628,6 +628,7 @@ function normalizeJSON(value) {
 const FORWARD_HEADER_STRIP_LIST = new Set([
     'risu-auth',
     'risu-timeout-ms',
+    'risu-redirect',
     'risu-url',
     'risu-header',
     'risu-location',
@@ -1412,6 +1413,11 @@ async function requestSafeUpstreamStream(targetUrl, arg = {}) {
             disableKeepAlive: arg.disableKeepAlive,
             abortMessage: arg.abortMessage,
         });
+
+        if (arg.rejectRedirects && REDIRECT_STATUS_CODES.has(response.status)) {
+            response.body.destroy();
+            throw makeSsrfError('Upstream redirects are disabled for this request', 502, 'REDIRECT_DISALLOWED');
+        }
 
         const locationHeader = response.headers?.location;
         const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;

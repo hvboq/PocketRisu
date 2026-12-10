@@ -65,7 +65,9 @@ describe('plugin transport routing', () => {
         const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
         expect(url).toBe('/proxy2')
         expect((init.headers as Record<string, string>)['risu-url']).toBe(encodeURIComponent(target))
+        expect((init.headers as Record<string, string>)['risu-redirect']).toBe('manual')
         expect(init.signal).toBe(controller.signal)
+        expect(init.redirect).toBe('manual')
         expect(mocks.recordRequestLog).toHaveBeenCalledOnce()
     })
 
@@ -92,7 +94,9 @@ describe('plugin transport routing', () => {
         expect(userScriptMock).not.toHaveBeenCalled()
         const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
         expect(url).toBe('/proxy2')
+        expect((init.headers as Record<string, string>)['risu-redirect']).toBe('manual')
         expect(init.signal).toBe(controller.signal)
+        expect(init.redirect).toBe('manual')
         expect(routes).toEqual(['proxy'])
         expect(mocks.setRoute).toHaveBeenCalledWith('proxy')
         expect(mocks.close).toHaveBeenCalledOnce()
@@ -129,6 +133,34 @@ describe('plugin transport routing', () => {
         expect(url).toBe('/proxy2')
         expect((init.headers as Record<string, string>)['risu-url']).toBe(encodeURIComponent(localUrl))
         expect(init.signal).toBe(controller.signal)
+    })
+
+    it('keeps ordinary proxy requests free of the plugin redirect control', async () => {
+        await globalFetch(target, { method: 'GET', headers: {}, plainFetchDeforce: true })
+        const globalInit = fetchMock.mock.calls[0][1] as RequestInit
+        expect(globalInit.redirect).toBeUndefined()
+        expect(globalInit.headers).not.toHaveProperty('risu-redirect')
+        fetchMock.mockRejectedValueOnce(new TypeError('network unavailable'))
+        await fetchNative(target, { method: 'GET' })
+        const nativeInit = fetchMock.mock.calls[2][1] as RequestInit
+        expect(fetchMock.mock.calls[2][0]).toBe('/proxy2')
+        expect(nativeInit.redirect).toBeUndefined()
+        expect(nativeInit.headers).not.toHaveProperty('risu-redirect')
+    })
+
+    it('returns the server refusal for a redirect without retrying through another transport', async () => {
+        const refusal = () => new Response('{"error":"redirect refused"}', { status: 502 })
+        fetchMock.mockResolvedValueOnce(refusal()).mockResolvedValueOnce(refusal())
+        const globalResult = await globalFetch(target, { method: 'GET', omitCredentials: true })
+        expect(globalResult).toMatchObject({ ok: false, status: 502, data: { error: 'redirect refused' } })
+        const nativeResult = await fetchNative(target, { method: 'GET', omitCredentials: true })
+        expect(nativeResult.status).toBe(502)
+        expect(await nativeResult.json()).toEqual({ error: 'redirect refused' })
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+        expect(userScriptMock).not.toHaveBeenCalled()
+        for (const [, init] of fetchMock.mock.calls) {
+            expect((init?.headers as Record<string, string>)['risu-redirect']).toBe('manual')
+        }
     })
 
     it('does not retry a proxy request after abort', async () => {

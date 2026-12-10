@@ -3851,6 +3851,7 @@ const reverseProxyFunc = async (req, res, next) => {
             bodyBuffer: requestBodyBuffer,
             signal: idle.signal,
             maxRedirects: PROXY_MAX_REDIRECTS,
+            rejectRedirects: req.headers['risu-redirect'] === 'manual',
             allowPrivateOrigins,
             excludeLoopbackPorts,
             preValidatedTarget,

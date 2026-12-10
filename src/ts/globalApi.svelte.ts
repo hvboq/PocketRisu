@@ -2088,6 +2088,7 @@ async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<Global
             "risu-header": encodeURIComponent(JSON.stringify(arg.headers)),
             "risu-url": encodeURIComponent(url),
             "Content-Type": arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json",
+            ...(arg.omitCredentials && { "risu-redirect": "manual" }),
             ...(arg.useRisuToken && { "x-risu-tk": "use" }),
             ...(DBState?.db?.requestLocation && { "risu-location": DBState.db.requestLocation }),
         };
@@ -2098,7 +2099,7 @@ async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<Global
         const body = arg.body instanceof URLSearchParams ? arg.body.toString() : JSON.stringify(arg.body);
 
         // no-store: all targets share the /proxy2 URL (see fetchViaProxy2).
-        const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal, cache: 'no-store' });
+        const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal, cache: 'no-store', ...(arg.omitCredentials ? { redirect: 'manual' as const } : {}) });
         const isSuccess = response.ok && response.status >= 200 && response.status < 300;
 
         if (arg.rawResponse) {
@@ -2947,12 +2948,13 @@ export async function fetchViaProxy2(
     url: string,
     headers: Record<string, string>,
     realBody: Uint8Array | undefined,
-    arg: { method?: string, signal?: AbortSignal, useRisuTk?: boolean, requestTimeoutMs?: number }
+    arg: { method?: string, signal?: AbortSignal, useRisuTk?: boolean, requestTimeoutMs?: number, omitCredentials?: boolean }
 ): Promise<Response> {
     const proxyHeaders: Record<string, string> = {
         "risu-header": encodeURIComponent(JSON.stringify(headers)),
         "risu-url": encodeURIComponent(url),
         "risu-auth": await forageStorage.createAuth(),
+        ...(arg.omitCredentials && { "risu-redirect": "manual" }),
         ...(arg.useRisuTk ? { "x-risu-tk": "use" } : {}),
         ...(arg.requestTimeoutMs && { "risu-timeout-ms": Math.max(1, Math.floor(arg.requestTimeoutMs)).toString() }),
         ...(DBState?.db?.requestLocation ? { "risu-location": DBState.db.requestLocation } : {}),
@@ -2970,6 +2972,7 @@ export async function fetchViaProxy2(
         method: arg.method,
         signal: arg.signal,
         cache: 'no-store',
+        ...(arg.omitCredentials ? { redirect: 'manual' as const } : {}),
     })
 
     return new Response(r.body, {
