@@ -24,6 +24,8 @@ import {
     type AssetManifestOperation,
     type AssetManifestTuple,
 } from "./storage/nodeStorage";
+import { downloadFile } from "./downloadFile";
+export { downloadFile };
 import { isTauriDesktop, reloadApp, supportsPatchSync } from "./platform";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -211,31 +213,6 @@ export async function recoverAssetManifestConflict(
     })
     await reload()
     return true
-}
-
-export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer | string) {
-    if (typeof (dat) === 'string') {
-        dat = Buffer.from(dat, 'utf-8')
-    }
-    const data = new Uint8Array(dat)
-    const downloadURL = (data: string, fileName: string) => {
-        const a = document.createElement('a')
-        a.href = data
-        a.download = fileName
-        document.body.appendChild(a)
-        a.style.display = 'none'
-        a.click()
-        a.remove()
-    }
-
-    const blob = new Blob([data], { type: 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-
-    downloadURL(url, name)
-
-    setTimeout(() => {
-        URL.revokeObjectURL(url)
-    }, 10000)
 }
 
 let fileCache: {
@@ -1987,7 +1964,7 @@ export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promi
                 return await fetchWithPlainFetch(url, requestArg);
             }
             //userScriptFetch is provided by userscript
-            if (window.userScriptFetch && !arg.plainFetchDeforce) {
+            if (window.userScriptFetch && !arg.plainFetchDeforce && !arg.omitCredentials) {
                 return await fetchWithUSFetch(url, requestArg);
             }
             return await fetchWithProxy(url, requestArg);
@@ -2062,7 +2039,7 @@ async function fetchWithPlainFetch(url: string, arg: GlobalFetchArgs): Promise<G
             headers,
             method: arg.method ?? "POST",
             signal: arg.abortSignal,
-            ...(arg.omitCredentials ? { credentials: 'omit' as const } : {}),
+            ...(arg.omitCredentials ? { credentials: 'omit' as const, redirect: 'manual' as const } : {}),
         });
         const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
         const ok = response.ok && response.status >= 200 && response.status < 300;
@@ -2105,11 +2082,13 @@ async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<Global
     try {
         const started = Date.now();
         const furl = `/proxy2`;
+        arg.headers ??= {};
         arg.headers["Content-Type"] ??= arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json";
         const headers = {
             "risu-header": encodeURIComponent(JSON.stringify(arg.headers)),
             "risu-url": encodeURIComponent(url),
             "Content-Type": arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json",
+            ...(arg.omitCredentials && { "risu-redirect": "manual" }),
             ...(arg.useRisuToken && { "x-risu-tk": "use" }),
             ...(DBState?.db?.requestLocation && { "risu-location": DBState.db.requestLocation }),
         };
@@ -2120,7 +2099,7 @@ async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<Global
         const body = arg.body instanceof URLSearchParams ? arg.body.toString() : JSON.stringify(arg.body);
 
         // no-store: all targets share the /proxy2 URL (see fetchViaProxy2).
-        const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal, cache: 'no-store' });
+        const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal, cache: 'no-store', ...(arg.omitCredentials ? { redirect: 'manual' as const } : {}) });
         const isSuccess = response.ok && response.status >= 200 && response.status < 300;
 
         if (arg.rawResponse) {
@@ -2898,7 +2877,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
     }
 
     try {
-        if (window.userScriptFetch && !throughProxy) {
+        if (window.userScriptFetch && !throughProxy && !arg.omitCredentials) {
             hooks?.onRoute?.('direct')
             return await window.userScriptFetch(url, {
                 body: realBody as any,
@@ -2928,8 +2907,8 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
             }
         }
 
-        // Local network non-streaming or WS fallback: go through /proxy2 directly
-        if (useLocalNetworkRoute) {
+        // Plugin requests use the configured server route instead of an unguarded direct attempt.
+        if (useLocalNetworkRoute || (arg.omitCredentials && throughProxy)) {
             hooks?.onRoute?.('proxy')
             return await fetchViaProxy2(url, headers, realBody, {
                 ...arg,
@@ -2944,7 +2923,7 @@ async function fetchNativeRaw(url: string, arg: FetchNativeArgs, hooks?: {
                 headers: headers,
                 method: arg.method,
                 signal: requestSignal,
-                ...(arg.omitCredentials ? { credentials: 'omit' as const } : {}),
+                ...(arg.omitCredentials ? { credentials: 'omit' as const, redirect: 'manual' as const } : {}),
             })
             hooks?.onRoute?.('direct')
             return res
@@ -2969,12 +2948,13 @@ export async function fetchViaProxy2(
     url: string,
     headers: Record<string, string>,
     realBody: Uint8Array | undefined,
-    arg: { method?: string, signal?: AbortSignal, useRisuTk?: boolean, requestTimeoutMs?: number }
+    arg: { method?: string, signal?: AbortSignal, useRisuTk?: boolean, requestTimeoutMs?: number, omitCredentials?: boolean }
 ): Promise<Response> {
     const proxyHeaders: Record<string, string> = {
         "risu-header": encodeURIComponent(JSON.stringify(headers)),
         "risu-url": encodeURIComponent(url),
         "risu-auth": await forageStorage.createAuth(),
+        ...(arg.omitCredentials && { "risu-redirect": "manual" }),
         ...(arg.useRisuTk ? { "x-risu-tk": "use" } : {}),
         ...(arg.requestTimeoutMs && { "risu-timeout-ms": Math.max(1, Math.floor(arg.requestTimeoutMs)).toString() }),
         ...(DBState?.db?.requestLocation ? { "risu-location": DBState.db.requestLocation } : {}),
@@ -2992,6 +2972,7 @@ export async function fetchViaProxy2(
         method: arg.method,
         signal: arg.signal,
         cache: 'no-store',
+        ...(arg.omitCredentials ? { redirect: 'manual' as const } : {}),
     })
 
     return new Response(r.body, {
