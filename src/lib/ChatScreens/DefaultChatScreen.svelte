@@ -375,32 +375,45 @@ import { isMobile } from 'src/ts/platform'
             return
         }
 
+        const startChatId = selectedCharObj?.chats?.[selectedCharObj.chatPage]?.id
         const activeChat = await ensureActiveChatReady(selectedChar)
-        if(!activeChat) return
-        const startCharObj = DBState.db.characters[selectedChar]
+        if(!activeChat || draftChaId !== selectedChaId || draftChatId !== (startChatId ?? '')) return
+        const startCharObj = DBState.db.characters.find((char) => char.chaId === selectedChaId)
         const sendTarget: SendTarget = { chaId: startCharObj?.chaId, chatId: activeChat.id }
         const sendContext = startCharObj ? createSendContext(startCharObj, activeChat, DBState.db) : undefined
 
         let cha = activeChat.message
-
-        if(messageInput.startsWith('/')){
-            const commandProcessed = await processMultiCommand(messageInput)
-            if(commandProcessed !== false){
+        const originalInput = messageInput
+        const originalTranslation = messageInputTranslate
+        let input = originalInput
+        const clearSentDraft = () => {
+            if(draftChaId === sendTarget.chaId && draftChatId === (sendTarget.chatId ?? '')){
+                if(messageInput !== originalInput || messageInputTranslate !== originalTranslation) return
                 messageInput = ''
                 messageInputTranslate = ''
-                removeChatDraft(draftChaId, draftChatId)
+            } else if(!draftLoading) {
+                persistDraftNow()
+            }
+            removeChatDraft(sendTarget.chaId ?? '', sendTarget.chatId ?? '')
+        }
+
+        if(input.startsWith('/')){
+            const commandProcessed = await processMultiCommand(input)
+            if(commandProcessed !== false){
+                clearSentDraft()
                 return
             }
+            if(draftChaId !== sendTarget.chaId || draftChatId !== (sendTarget.chatId ?? '')) return
         }
 
         if(fileInput.length > 0){
             for(const file of fileInput){
-                messageInput += `{{inlayed::${file}}}`
+                input += `{{inlayed::${file}}}`
             }
             fileInput = []
         }
 
-        if(messageInput === ''){
+        if(input === ''){
             if(cha.length === 0 || cha[cha.length - 1].role !== 'user'){
                 if(DBState.db.useSayNothing){
                     cha.push({
@@ -421,7 +434,7 @@ import { isMobile } from 'src/ts/platform'
 
                 cha.push({
                     role: 'user',
-                    data: await processScript(char,messageInput,'editinput', {}, sendContext),
+                    data: await processScript(char,input,'editinput', {}, sendContext),
                     time: Date.now(),
                     name: null
                 })
@@ -429,16 +442,15 @@ import { isMobile } from 'src/ts/platform'
             else{
                 cha.push({
                     role: 'user',
-                    data: messageInput,
+                    data: input,
                     time: Date.now(),
                     name: null
                 })
             }
         }
-        messageInput = ''
-        messageInputTranslate = ''
-        removeChatDraft(draftChaId, draftChatId)
-        const targetChatForPush = resolveSendTarget(sendTarget)?.chat ?? activeChat
+        const targetChatForPush = resolveSendTarget(sendTarget)?.chat
+        if(!targetChatForPush) return
+        clearSentDraft()
         targetChatForPush.message = cha
 
         await sleep(10)
@@ -644,7 +656,6 @@ import { isMobile } from 'src/ts/platform'
 
     async function sendChatMain(continued:boolean = false, targetArg?: SendTarget, sendContextArg?: ActiveSendContext) {
 
-        messageInput = ''
         const genKey = targetArg?.chatId ? chatGenKey(targetArg.chatId) : currentChatGenKey()
         const targetChaId = targetArg?.chaId ?? DBState.db.characters[$selectedCharID]?.chaId
         // Mirror sendChat's per-chat / per-character guard BEFORE any side effects:

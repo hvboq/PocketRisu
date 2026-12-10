@@ -6,11 +6,13 @@ const {
     trackChatForSaveMock,
     requestImmediateSaveMock,
     requestChatDataMock,
+    clearPendingSendMock,
 } = vi.hoisted(() => ({
     trackCharacterForSaveMock: vi.fn(),
     trackChatForSaveMock: vi.fn(),
     requestImmediateSaveMock: vi.fn(),
     requestChatDataMock: vi.fn(),
+    clearPendingSendMock: vi.fn(),
 }))
 
 vi.mock('src/ts/stores.svelte', () => {
@@ -143,7 +145,7 @@ vi.mock('src/ts/process/memory/memoryPresets', () => ({
 
 vi.mock('src/ts/process/request/pendingSends', () => ({
     registerPendingSend: () => {},
-    clearPendingSend: () => {},
+    clearPendingSend: clearPendingSendMock,
 }))
 
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
@@ -197,9 +199,10 @@ vi.mock('src/ts/model/modellist', async (importOriginal) => {
 
 import { DBState as DBStateRef, selectedCharID as selectedCharIDRef } from 'src/ts/stores.svelte'
 import { sendChat } from './index.svelte'
-import { abortGeneration, chatGenKey, endAllGenerations, generationStates, isCharacterGenerating } from './generationState'
+import { abortGeneration, chatGenKey, endAllGenerations, generationStates, isCharacterGenerating, startGeneration, stopGeneration } from './generationState'
 import { refreshModules } from './modules'
 import { changeChar } from '../characters'
+import { postChatFile } from './files/multisend'
 
 function deferred<T = void>() {
     let resolve!: (v: T) => void
@@ -462,7 +465,57 @@ describe('concurrent multi-character send isolation', () => {
         trackChatForSaveMock.mockReset()
         requestImmediateSaveMock.mockReset()
         requestChatDataMock.mockReset()
+        clearPendingSendMock.mockReset()
         buildMultiCharDb()
+    })
+
+    it('rejects a deleted target instead of sending to the selected chat', async () => {
+        const before = structuredClone(DBStateRef.db.characters[0].chats[0].message)
+        const result = await sendChat(-1, { target: { chaId: 'char-b', chatId: 'deleted-chat' } })
+        expect(result).toBe(false)
+        expect(requestChatDataMock).not.toHaveBeenCalled()
+        expect(DBStateRef.db.characters[0].chats[0].message).toEqual(before)
+    })
+
+    it('does not clear a newer send tombstone when a stopped request returns late', async () => {
+        const oldRequest = deferred<any>()
+        const newRequest = deferred<any>()
+        requestChatDataMock.mockImplementationOnce(() => oldRequest.promise).mockImplementationOnce(() => newRequest.promise)
+        const oldSend = sendChat(-1)
+        await vi.waitFor(() => expect(requestChatDataMock).toHaveBeenCalledTimes(1))
+        stopGeneration('chat-a1', { graceMs: 0 })
+        await vi.waitFor(() => expect(isCharacterGenerating('char-a')).toBe(false))
+        const newSend = sendChat(-1)
+        await vi.waitFor(() => expect(requestChatDataMock).toHaveBeenCalledTimes(2))
+        clearPendingSendMock.mockClear()
+        oldRequest.resolve({ type: 'success', result: 'Old reply.' })
+        expect(await oldSend).toBe(false)
+        expect(clearPendingSendMock).not.toHaveBeenCalled()
+        expect(isCharacterGenerating('char-a')).toBe(true)
+        newRequest.resolve({ type: 'success', result: 'New reply.' })
+        expect(await newSend).toBe(true)
+    })
+
+    it('does not release an active generation when translating a PO file', async () => {
+        startGeneration('chat-a1', 'existing', { chaId: 'char-a' })
+        const before = structuredClone(DBStateRef.db.characters[0].chats[0].message)
+        await postChatFile({ name: 'sample.po', data: new TextEncoder().encode('msgid "hello"\nmsgstr ""\n\n') })
+        expect(get(generationStates).get('chat-a1')?.generationId).toBe('existing')
+        expect(DBStateRef.db.characters[0].chats[0].message).toEqual(before)
+        expect(requestChatDataMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps PO translation on the originating chat after selection changes', async () => {
+        let calls = 0
+        requestChatDataMock.mockImplementation(async (arg: any) => {
+            expect(arg.currentChar.chaId).toBe('char-a')
+            calls++
+            selectedCharIDRef.set(1)
+            return { type: 'success', result: 'Translated.' }
+        })
+        await postChatFile({ name: 'sample.po', data: new TextEncoder().encode('msgid "one"\nmsgstr ""\n\nmsgid "two"\nmsgstr ""\n\n') })
+        expect(calls).toBe(2)
+        expect(DBStateRef.db.characters[1].chats[0].message).toHaveLength(1)
     })
 
     it('runs two characters concurrently across changeChar with isolated presets, toggles, and streamed replies', async () => {
@@ -551,6 +604,9 @@ describe('concurrent multi-character send isolation', () => {
         // Second request to same chat of Char A must be rejected
         const sameChatSecondA = await sendChat(-1)
         expect(sameChatSecondA).toBe(false)
+
+        // Autopilot uses a non-negative process index and must honor the same guard.
+        expect(await sendChat(0)).toBe(false)
 
         // Second request to a sibling chat of Char A (chat-a2) must also be rejected
         const siblingChatA = await sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a2' } })

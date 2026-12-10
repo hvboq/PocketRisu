@@ -13,7 +13,7 @@
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
     import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import { selectSingleFile } from "src/ts/util";
-    import { chatGenKey, endGeneration, generationStates, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
+    import { chatGenKey, generationStates, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
     import { previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { applyChatTemplate, chatTemplates } from "src/ts/process/templates/chatTemplate";
@@ -51,7 +51,6 @@
         if(previewJoin === 'prompt'){
             md += '### Prompt\n'
             md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endGeneration(previewGenKey)
             alertMd(md)
             return
         }
@@ -83,7 +82,6 @@
 
             md += '### Instruction\n'
             md += '```\n' + instructed.replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endGeneration(previewGenKey)
             alertMd(md)
             return
         }
@@ -107,7 +105,6 @@
 
             md += '```\n' + formated[i].content.replaceAll('```', '\\`\\`\\`') + '\n```\n'
         }
-        endGeneration(previewGenKey)
         alertMd(md)
     }
     
@@ -226,25 +223,15 @@
         }
         const target = startChar.chaId && startChat.id ? { chaId: startChar.chaId, chatId: startChat.id } : undefined
         for(let i=0;i<autopilot.length;i++){
-            const currentChar = db.characters.find((c) => c?.chaId === startChar.chaId) ?? startChar
-            const currentChat = currentChar?.chats?.find((ch) => ch?.id === startChat.id) ?? startChat
+            const currentChar = DBState.db.characters.find((c) => c?.chaId === startChar.chaId)
+            const currentChat = currentChar?.chats?.find((ch) => ch?.id === startChat.id)
+            if(!currentChat || isChatGenerating(genKey) || isCharacterGenerating(currentChar.chaId)) return
             currentChat.message.push({
                 role: 'user',
                 data: autopilot[i]
             })
-            if(isChatGenerating(genKey) || isCharacterGenerating(currentChar.chaId)){
-                return
-            }
-            endGeneration(genKey)
-            try {
-                await sendChat(i, { target });
-            } catch (error) {
-                // A send that throws must not leave the generation guard held
-                endGeneration(genKey)
-                throw error
-            }
+            if (!await sendChat(i, { target })) return
         }
-        endGeneration(genKey)
     }}>Run</Button>
 </Accordion>
 

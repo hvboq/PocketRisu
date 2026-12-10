@@ -64,7 +64,7 @@
             content: replacePlaceholders(prompt, currentChar.name)
         }
         ,{
-            role: 'user', 
+            role: 'user',
             content: lastMessages.map(b=>(b.role==='char'? currentChar.name : getUserName())+":"+b.data).reduce((a,b)=>a+','+b)
         }
         ]

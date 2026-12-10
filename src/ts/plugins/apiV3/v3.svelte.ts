@@ -23,7 +23,7 @@ import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
 import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
-import { chatGenKey, endGeneration, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
+import { chatGenKey, isCharacterGenerating, isChatGenerating } from "src/ts/process/generationState";
 import { sendChat as processSendChat } from "src/ts/process/index.svelte";
 import { processScriptFull, type ScriptMode } from "src/ts/process/scripts";
 import { getModelInfo } from "src/ts/model/modellist";
@@ -1568,17 +1568,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 });
             }
 
-            try {
-                await processSendChat(-1, {
-                    target: char.chaId && chat.id ? { chaId: char.chaId, chatId: chat.id } : undefined
-                });
-            } finally {
-                // Plugin API path does not pass through the UI unlock logic,
-                // so release this chat's generation entry on both success and failure.
-                endGeneration(genKey);
-            }
-
-            return true;
+            return await processSendChat(-1, {
+                target: char.chaId && chat.id ? { chaId: char.chaId, chatId: chat.id } : undefined
+            });
         },
         addPluginChannelListener: (channelName: string, callback: Function) => {
             pluginChannel.set(plugin.name + channelName, callback);

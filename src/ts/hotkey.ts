@@ -7,7 +7,7 @@ import { language } from "src/lang"
 import { updateTextThemeAndCSS } from "./gui/colorscheme"
 import { defaultHotkeys } from "./defaulthotkeys"
 import { previewBody, sendChat } from "./process/index.svelte"
-import { chatGenKey, endGeneration, isCharacterGenerating, isChatGenerating } from "./process/generationState"
+import { chatGenKey, isCharacterGenerating, isChatGenerating } from "./process/generationState"
 import { RISU_SIDEBAR_DRAG_TYPE } from "./dragTypes"
 import { openSettings, SettingsRoute, SystemTab } from "./routing"
 import { deselectCharacter } from "./characters"
@@ -260,10 +260,6 @@ export function initHotkey(){
                         // user trapped in it until a reload.
                         alertClear()
                         throw error
-                    } finally {
-                        // Without this a throw from sendChat/JSON.parse left the
-                        // generation state locked.
-                        endGeneration(previewGenKey)
                     }
                     return
                 }
