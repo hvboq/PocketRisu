@@ -19,7 +19,7 @@
     import { prepareComposerTarget } from "../../ts/process/composerTarget";
     import { createSendContext, resolveSendTarget, type ActiveSendContext } from "../../ts/process/sendContext";
     import type { SendTarget } from "../../ts/process/sendTarget";
-    import { claimPendingSend, clearPendingSend, restoreResumable, resumableSends, takeResumable, type ResumableSend } from "../../ts/process/request/pendingSends";
+    import { clearPendingSend, restoreResumable, resumableSends, takeResumable, type ResumableSend } from "../../ts/process/request/pendingSends";
     import { chatLoadFailures, ensureCurrentChatReady } from "../../ts/storage/chatStorage";
     import { sleep } from "../../ts/util";
     import { language } from "../../lang";
@@ -721,18 +721,13 @@ import { isMobile } from 'src/ts/platform'
         const chat = char?.chats?.[char.chatPage]
         const last = chat?.message?.[chat.message.length - 1]
         if (!char?.chaId || !last || last.role !== 'user') return // tail changed — concluded
-        if (!await claimPendingSend(chatId, flag.generationId)) return      // stale, already claimed, or unavailable
-        const targetChar = DBState.db.characters.find((c) => c?.chaId === char?.chaId)
-        const targetChat = targetChar?.chats?.find((c) => c?.id === chatId)
-        const targetLast = targetChat?.message?.at(-1)
-        if (!targetChar || !targetLast || targetLast.role !== 'user' || $generationStates.has(chatId)
-            || [...$generationStates.values()].some((e) => e.chaId === targetChar.chaId)) return
         const abortController = new AbortController()
         registerAbort(chatId, abortController)
         try {
             await sendChat(-1, {
                 signal: abortController.signal,
-                target: { chaId: targetChar.chaId, chatId },
+                target: { chaId: char.chaId, chatId },
+                resume: { generationId: flag.generationId },
             })
         } catch (error) {
             console.error(error)
@@ -746,7 +741,7 @@ import { isMobile } from 'src/ts/platform'
         const char = DBState.db.characters[$selectedCharID]
         const chatId = char?.chats?.[char.chatPage]?.id
         if (!chatId || !$resumableSends.has(chatId)) return
-        if ($generationStates.has(chatGenKey(chatId))) return
+        if ($generationStates.has(chatGenKey(chatId)) || (char?.chaId && [...$generationStates.values()].some((e) => e.chaId === char.chaId))) return
         const flag = takeResumable(chatId)
         if (!flag) return
         setTimeout(() => { void resumeInterruptedSend(chatId, flag) }, 0)

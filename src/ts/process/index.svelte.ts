@@ -34,7 +34,7 @@ import { getSendTarget, saveSendTargetIfHidden, type SendTarget } from "./sendTa
 import { createSendContext, resolveSendTarget, snapshotPresetForChat, withSendContext, type ActiveSendContext } from "./sendContext";
 import { pluginV2 } from "../plugins/plugins.svelte";
 import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, generationStates, isCharacterGenerating, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
-import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
+import { claimPendingSend, clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
 
 export interface OpenAIChat{
@@ -146,6 +146,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     responseStartedAt?:number
     target?:SendTarget
     sendContext?:ActiveSendContext
+    resume?:{ generationId: string | null }
 } = {}):Promise<boolean> {
 
     // Callers without a signal (multisend, commands, dev tools) get an
@@ -279,6 +280,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     const guardChaId = sendTarget.chaId ?? guardChar?.chaId
     const realChatId = sendTarget.chatId ?? guardChat?.id
     const genKey = chatGenKey(realChatId)
+    const resumeTail = arg.resume ? guardChat?.message?.at(-1) : undefined
+    const resumeTailId = resumeTail?.chatId
+    const resumeTailData = resumeTail?.data
+    if (arg.resume && (!sendTarget.chaId || !realChatId || guardChat?._placeholder || resumeTail?.role !== 'user')) return false
 
     if(isChatGenerating(genKey) || (!arg.preview && !arg.previewPrompt && guardChaId && isCharacterGenerating(guardChaId))){
         return false
@@ -286,9 +291,10 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     const generationId = v4()
     const ownsGeneration = () => get(generationStates).get(genKey)?.generationId === generationId
     let pendingCleared = false
+    let pendingRegistered = false
     const clearOwnPendingSend = () => {
         const owner = get(generationStates).get(genKey)
-        if (!pendingCleared && !arg.preview && !arg.previewPrompt && realChatId && (!owner || owner.generationId === generationId)) {
+        if (pendingRegistered && !pendingCleared && realChatId && (!owner || owner.generationId === generationId)) {
             pendingCleared = true
             clearPendingSend(realChatId, generationId)
         }
@@ -297,6 +303,15 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     startGeneration(genKey, generationId, { chaId: guardChaId })
     try {
     setGenerationStage(genKey, 0)
+    if (arg.resume) {
+        if (!realChatId || abortSignal.aborted) return false
+        const claimed = await claimPendingSend(realChatId, arg.resume.generationId)
+        const target = resolveSendTarget(sendTarget)
+        const last = target?.chat?.message?.at(-1)
+        if (!claimed || abortSignal.aborted || !ownsGeneration() || !target || target.chat._placeholder
+            || last?.role !== 'user' || last.data !== resumeTailData
+            || (resumeTailId ? last.chatId !== resumeTailId : last !== resumeTail)) return false
+    }
     // Resumable-send tombstone (pendingSends.ts): registered BEFORE the
     // pipeline so a tab death anywhere in it (translate → memory → request)
     // leaves the marker; cleared on every conclude path. Previews never
@@ -304,6 +319,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     // No-op unless the server-side requests toggle is on.
     if (realChatId && !arg.preview && !arg.previewPrompt) {
         registerPendingSend(realChatId, generationId)
+        pendingRegistered = true
     }
     // Module-scoped result of the last preview: cleared up front so a failed
     // preview cannot hand the previous prompt to the caller as if it were new.

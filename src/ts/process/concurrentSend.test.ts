@@ -7,12 +7,16 @@ const {
     requestImmediateSaveMock,
     requestChatDataMock,
     clearPendingSendMock,
+    claimPendingSendMock,
+    registerPendingSendMock,
 } = vi.hoisted(() => ({
     trackCharacterForSaveMock: vi.fn(),
     trackChatForSaveMock: vi.fn(),
     requestImmediateSaveMock: vi.fn(),
     requestChatDataMock: vi.fn(),
     clearPendingSendMock: vi.fn(),
+    claimPendingSendMock: vi.fn(),
+    registerPendingSendMock: vi.fn(),
 }))
 
 vi.mock('src/ts/stores.svelte', () => {
@@ -144,8 +148,9 @@ vi.mock('src/ts/process/memory/memoryPresets', () => ({
 }))
 
 vi.mock('src/ts/process/request/pendingSends', () => ({
-    registerPendingSend: () => {},
+    registerPendingSend: registerPendingSendMock,
     clearPendingSend: clearPendingSendMock,
+    claimPendingSend: claimPendingSendMock,
 }))
 
 vi.mock('src/ts/plugins/plugins.svelte', () => ({
@@ -466,6 +471,8 @@ describe('concurrent multi-character send isolation', () => {
         requestImmediateSaveMock.mockReset()
         requestChatDataMock.mockReset()
         clearPendingSendMock.mockReset()
+        registerPendingSendMock.mockReset()
+        claimPendingSendMock.mockReset()
         buildMultiCharDb()
     })
 
@@ -543,6 +550,85 @@ describe('concurrent multi-character send isolation', () => {
         await postChatFile({ name: 'sample.po', data: new TextEncoder().encode('msgid "one"\nmsgstr ""\n\nmsgid "two"\nmsgstr ""\n\n') })
         expect(calls).toBe(2)
         expect(DBStateRef.db.characters[1].chats[0].message).toHaveLength(1)
+    })
+
+    it('holds the character guard while a resume claim is pending', async () => {
+        const claim = deferred<boolean>()
+        claimPendingSendMock.mockReturnValueOnce(claim.promise)
+        requestChatDataMock.mockResolvedValue({ type: 'success', result: 'Reply.' })
+        const resumed = sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, resume: { generationId: 'old-gen' } })
+        await vi.waitFor(() => expect(claimPendingSendMock).toHaveBeenCalledWith('chat-a1', 'old-gen'))
+        expect(isCharacterGenerating('char-a')).toBe(true)
+        expect(registerPendingSendMock).not.toHaveBeenCalled()
+        expect(await sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a2' } })).toBe(false)
+        expect(await sendChat(-1, { target: { chaId: 'char-b', chatId: 'chat-b1' } })).toBe(true)
+        claim.resolve(true)
+        expect(await resumed).toBe(true)
+        expect(claimPendingSendMock).toHaveBeenCalledTimes(1)
+        expect(isCharacterGenerating('char-a')).toBe(false)
+    })
+
+    it('releases the guard without registering or clearing a tombstone when the claim fails', async () => {
+        claimPendingSendMock.mockResolvedValueOnce(false)
+        expect(await sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, resume: { generationId: null } })).toBe(false)
+        expect(isCharacterGenerating('char-a')).toBe(false)
+        expect(registerPendingSendMock).not.toHaveBeenCalled()
+        expect(clearPendingSendMock).not.toHaveBeenCalled()
+        expect(requestChatDataMock).not.toHaveBeenCalled()
+        requestChatDataMock.mockResolvedValueOnce({ type: 'success', result: 'Reply.' })
+        expect(await sendChat(-1)).toBe(true)
+    })
+
+    it('rechecks the original user tail after a blocked resume claim', async () => {
+        const claim = deferred<boolean>()
+        claimPendingSendMock.mockReturnValueOnce(claim.promise)
+        const resumed = sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, resume: { generationId: 'old-gen' } })
+        await vi.waitFor(() => expect(claimPendingSendMock).toHaveBeenCalledTimes(1))
+        DBStateRef.db.characters[0].chats[0].message.push({ role: 'user', data: 'A different turn', chatId: 'new-turn' })
+        claim.resolve(true)
+        expect(await resumed).toBe(false)
+        expect(registerPendingSendMock).not.toHaveBeenCalled()
+        expect(requestChatDataMock).not.toHaveBeenCalled()
+        expect(isCharacterGenerating('char-a')).toBe(false)
+    })
+
+    it('does not resume after its pending claim loses the generation guard', async () => {
+        const claim = deferred<boolean>()
+        const newRequest = deferred<any>()
+        claimPendingSendMock.mockReturnValueOnce(claim.promise)
+        requestChatDataMock.mockReturnValueOnce(newRequest.promise)
+        const resumed = sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, resume: { generationId: 'old-gen' } })
+        await vi.waitFor(() => expect(claimPendingSendMock).toHaveBeenCalledTimes(1))
+        stopGeneration('chat-a1', { graceMs: 0 })
+        await vi.waitFor(() => expect(isCharacterGenerating('char-a')).toBe(false))
+        const next = sendChat(-1)
+        await vi.waitFor(() => expect(requestChatDataMock).toHaveBeenCalledTimes(1))
+        const newId = get(generationStates).get('chat-a1')?.generationId
+        claim.resolve(true)
+        expect(await resumed).toBe(false)
+        expect(get(generationStates).get('chat-a1')?.generationId).toBe(newId)
+        expect(requestChatDataMock).toHaveBeenCalledTimes(1)
+        newRequest.resolve({ type: 'success', result: 'Reply.' })
+        expect(await next).toBe(true)
+    })
+
+    it('claims only once when a resumed response auto-continues', async () => {
+        DBStateRef.db.autoContinueChat = true
+        claimPendingSendMock.mockResolvedValueOnce(true)
+        requestChatDataMock.mockResolvedValueOnce({ type: 'success', result: 'Unfinished' })
+            .mockResolvedValueOnce({ type: 'success', result: ' complete.' })
+        expect(await sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, resume: { generationId: 'old-gen' } })).toBe(true)
+        expect(claimPendingSendMock).toHaveBeenCalledTimes(1)
+        expect(requestChatDataMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not claim a resume that was already stopped', async () => {
+        const controller = new AbortController()
+        controller.abort()
+        expect(await sendChat(-1, { target: { chaId: 'char-a', chatId: 'chat-a1' }, signal: controller.signal, resume: { generationId: 'old-gen' } })).toBe(false)
+        expect(claimPendingSendMock).not.toHaveBeenCalled()
+        expect(registerPendingSendMock).not.toHaveBeenCalled()
+        expect(isCharacterGenerating('char-a')).toBe(false)
     })
 
     it('runs two characters concurrently across changeChar with isolated presets, toggles, and streamed replies', async () => {
