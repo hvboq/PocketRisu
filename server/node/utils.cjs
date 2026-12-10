@@ -1094,6 +1094,19 @@ async function defaultLookupAll(hostname) {
     return await dns.promises.lookup(hostname, { all: true, verbatim: true });
 }
 
+function canonicalizeValidatedIp(ip) {
+    const clean = normalizeHostForSecurity(ip);
+    const v4 = parseIpv4Octets(clean);
+    if (v4) {
+        return { address: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`, family: 4 };
+    }
+    const v6 = parseIpv6Groups(clean);
+    if (v6) {
+        return { address: v6.map((g) => g.toString(16)).join(':'), family: 6 };
+    }
+    return null;
+}
+
 async function validateOutboundTargetUrl(rawUrl, options = {}) {
     const {
         allowPrivateOrigins = null,
@@ -1130,22 +1143,31 @@ async function validateOutboundTargetUrl(rawUrl, options = {}) {
 
     const origin = canonicalOriginFromUrl(parsed, { allowTrailingDot: false });
     const allowPrivate = Boolean(origin && allowPrivateOrigins && allowPrivateOrigins.has(origin));
-    const portNum = Number(parsed.port || (parsed.protocol === 'https:' ? '443' : '80'));
+    const portNum = Number.parseInt(parsed.port || (parsed.protocol === 'https:' ? '443' : '80'), 10);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw makeSsrfError('Invalid target URL', statusCode);
+    }
 
-    const literalFamily = net.isIP(normalizedHost);
-    if (literalFamily) {
-        if (isAlwaysBlockedMetadataOrLinkLocalIp(normalizedHost)) {
+    const requestPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+    const literalCanonical = canonicalizeValidatedIp(normalizedHost);
+    if (literalCanonical) {
+        if (isAlwaysBlockedMetadataOrLinkLocalIp(literalCanonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(normalizedHost)) {
+        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(literalCanonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (!allowPrivate && isPrivateOrLoopbackIp(normalizedHost)) {
+        if (!allowPrivate && isPrivateOrLoopbackIp(literalCanonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
         return {
             url: parsed,
-            addresses: [{ address: normalizedHost, family: literalFamily }],
+            protocol: parsed.protocol,
+            port: portNum,
+            hostHeader: parsed.host,
+            servername: undefined,
+            requestPath,
+            addresses: [literalCanonical],
         };
     }
 
@@ -1169,44 +1191,30 @@ async function validateOutboundTargetUrl(rawUrl, options = {}) {
     const validatedAddresses = [];
     for (const entry of list) {
         const rawAddr = typeof entry === 'string' ? entry : entry?.address;
-        const cleanAddr = normalizeHostForSecurity(rawAddr);
-        const family = net.isIP(cleanAddr);
-        if (!family) {
+        const canonical = canonicalizeValidatedIp(rawAddr);
+        if (!canonical) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (isAlwaysBlockedMetadataOrLinkLocalIp(cleanAddr)) {
+        if (isAlwaysBlockedMetadataOrLinkLocalIp(canonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(cleanAddr)) {
+        if (excludeLoopbackPorts && excludeLoopbackPorts.has(portNum) && isLoopbackIp(canonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        if (!allowPrivate && isPrivateOrLoopbackIp(cleanAddr)) {
+        if (!allowPrivate && isPrivateOrLoopbackIp(canonical.address)) {
             throw makeSsrfError(errorMessage, statusCode);
         }
-        validatedAddresses.push({ address: cleanAddr, family });
+        validatedAddresses.push(canonical);
     }
 
     return {
         url: parsed,
+        protocol: parsed.protocol,
+        port: portNum,
+        hostHeader: parsed.host,
+        servername: parsed.protocol === 'https:' ? normalizedHost : undefined,
+        requestPath,
         addresses: validatedAddresses,
-    };
-}
-
-function createPinnedLookup(addresses) {
-    return (_hostname, options, callback) => {
-        if (typeof options === 'function') {
-            callback = options;
-            options = {};
-        }
-        if (options && options.all) {
-            callback(null, addresses.map((a) => ({ address: a.address, family: a.family })));
-            return;
-        }
-        const family = options && options.family;
-        const chosen = family
-            ? addresses.find((a) => a.family === family) || addresses[0]
-            : addresses[0];
-        callback(null, chosen.address, chosen.family);
     };
 }
 
@@ -1218,15 +1226,16 @@ function deleteHeadersCaseInsensitive(headers, nameSet) {
     }
 }
 
-function singleHttpRequest(validatedTarget, arg) {
+function singleHttpRequestToAddress(validatedTarget, targetAddress, arg) {
     return new Promise((resolve, reject) => {
-        const parsedUrl = validatedTarget.url;
-        const client = parsedUrl.protocol === 'https:' ? https : http;
+        const isHttps = validatedTarget.protocol === 'https:';
+        const client = isHttps ? https : http;
         const headers = { ...(arg.headers || {}) };
         deleteHeadersCaseInsensitive(headers, new Set(['host', 'content-length']));
-        headers['host'] = parsedUrl.host;
-        if (arg.bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
-            headers['content-length'] = String(arg.bodyBuffer.length);
+        headers['host'] = validatedTarget.hostHeader;
+        const bodyBuffer = Buffer.isBuffer(arg.bodyBuffer) ? arg.bodyBuffer : undefined;
+        if (bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
+            headers['content-length'] = String(bodyBuffer.byteLength);
         }
 
         let settled = false;
@@ -1247,11 +1256,19 @@ function singleHttpRequest(validatedTarget, arg) {
             reject(error);
         };
 
-        const req = client.request(parsedUrl, {
+        const requestOptions = {
+            host: targetAddress.address,
+            port: validatedTarget.port,
+            family: targetAddress.family,
+            path: validatedTarget.requestPath,
             method: arg.method,
             headers,
-            lookup: createPinnedLookup(validatedTarget.addresses),
-        }, (res) => {
+        };
+        if (isHttps && validatedTarget.servername) {
+            requestOptions.servername = validatedTarget.servername;
+        }
+
+        const req = client.request(requestOptions, (res) => {
             if (settled) {
                 res.destroy();
                 return;
@@ -1298,11 +1315,32 @@ function singleHttpRequest(validatedTarget, arg) {
             arg.signal.addEventListener('abort', abortListener, { once: true });
         }
 
-        if (arg.bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
-            req.write(arg.bodyBuffer);
+        if (bodyBuffer && arg.method !== 'GET' && arg.method !== 'HEAD') {
+            req.write(bodyBuffer);
         }
         req.end();
     });
+}
+
+async function singleHttpRequest(validatedTarget, arg) {
+    let lastError;
+    for (let i = 0; i < validatedTarget.addresses.length; i++) {
+        try {
+            return await singleHttpRequestToAddress(validatedTarget, validatedTarget.addresses[i], arg);
+        } catch (err) {
+            lastError = err;
+            const retryableConnect = err && (
+                err.code === 'ECONNREFUSED'
+                || err.code === 'ENETUNREACH'
+                || err.code === 'EHOSTUNREACH'
+                || err.code === 'EADDRNOTAVAIL'
+            );
+            if (!retryableConnect || arg.signal?.aborted || i + 1 >= validatedTarget.addresses.length) {
+                throw err;
+            }
+        }
+    }
+    throw lastError;
 }
 
 async function requestSafeUpstreamStream(targetUrl, arg = {}) {
