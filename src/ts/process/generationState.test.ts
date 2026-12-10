@@ -279,7 +279,7 @@ describe('stopGeneration (#85)', () => {
         vi.advanceTimersByTime(1)
         expect(isChatGenerating('c1')).toBe(false)
         expect(get(doingChat)).toBe(false)
-        expect(released).toHaveBeenCalledWith('c1')
+        expect(released).toHaveBeenCalledWith('c1', 'g1')
     })
 
     it('does not release a newer generation that took the key during the grace period', () => {

@@ -506,6 +506,26 @@ describe('model-jobs', () => {
         expect(mine).toHaveLength(1)
         expect(mine[0].generationId).toBe('gen-b')
 
+        const stale = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: 'gen-a' }),
+        })
+        expect((await stale.json()).cleared).toBe(false)
+        const current = await fetch(`${base}/api/pending-sends`, { headers: { 'risu-auth': AUTH_TOKEN } })
+        expect((await current.json()).pendingSends.find((p: any) => p.chatId === 'chat-ps-1')?.generationId).toBe('gen-b')
+        const owned = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: 'gen-b' }),
+        })
+        expect((await owned.json()).cleared).toBe(true)
+
+        await fetch(`${base}/api/pending-sends`, {
+            method: 'POST', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' },
+            body: JSON.stringify({ chatId: 'chat-ps-1' }),
+        })
+        const legacy = await fetch(`${base}/api/pending-sends/chat-ps-1/generations`, {
+            method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ generationId: null }),
+        })
+        expect((await legacy.json()).cleared).toBe(true)
+
         const del = await fetch(`${base}/api/pending-sends/chat-ps-1`, {
             method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN },
         })

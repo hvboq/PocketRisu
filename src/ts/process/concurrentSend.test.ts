@@ -199,7 +199,7 @@ vi.mock('src/ts/model/modellist', async (importOriginal) => {
 
 import { DBState as DBStateRef, selectedCharID as selectedCharIDRef } from 'src/ts/stores.svelte'
 import { sendChat } from './index.svelte'
-import { abortGeneration, chatGenKey, endAllGenerations, generationStates, isCharacterGenerating, startGeneration, stopGeneration } from './generationState'
+import { abortGeneration, chatGenKey, endAllGenerations, endGeneration, generationStates, isCharacterGenerating, startGeneration, stopGeneration } from './generationState'
 import { refreshModules } from './modules'
 import { changeChar } from '../characters'
 import { postChatFile } from './files/multisend'
@@ -477,6 +477,11 @@ describe('concurrent multi-character send isolation', () => {
         expect(DBStateRef.db.characters[0].chats[0].message).toEqual(before)
     })
 
+    it('does not clear pending sends while generating a preview', async () => {
+        expect(await sendChat(-1, { preview: true })).toBe(true)
+        expect(clearPendingSendMock).not.toHaveBeenCalled()
+    })
+
     it('does not clear a newer send tombstone when a stopped request returns late', async () => {
         const oldRequest = deferred<any>()
         const newRequest = deferred<any>()
@@ -494,6 +499,28 @@ describe('concurrent multi-character send isolation', () => {
         expect(isCharacterGenerating('char-a')).toBe(true)
         newRequest.resolve({ type: 'success', result: 'New reply.' })
         expect(await newSend).toBe(true)
+    })
+
+    it('scopes a late cleanup even when the newer generation has detached', async () => {
+        const oldRequest = deferred<any>()
+        const newRequest = deferred<any>()
+        requestChatDataMock.mockImplementationOnce(() => oldRequest.promise).mockImplementationOnce(() => newRequest.promise)
+        const oldSend = sendChat(-1)
+        await vi.waitFor(() => expect(requestChatDataMock).toHaveBeenCalledTimes(1))
+        const oldId = get(generationStates).get('chat-a1')!.generationId
+        stopGeneration('chat-a1', { graceMs: 0 })
+        await vi.waitFor(() => expect(isCharacterGenerating('char-a')).toBe(false))
+        const newSend = sendChat(-1)
+        await vi.waitFor(() => expect(requestChatDataMock).toHaveBeenCalledTimes(2))
+        const newId = get(generationStates).get('chat-a1')!.generationId
+        endGeneration('chat-a1', { generationId: newId })
+        clearPendingSendMock.mockClear()
+        oldRequest.resolve({ type: 'success', result: 'Old reply.' })
+        expect(await oldSend).toBe(false)
+        expect(clearPendingSendMock).toHaveBeenCalledWith('chat-a1', oldId)
+        expect(clearPendingSendMock).not.toHaveBeenCalledWith('chat-a1', newId)
+        newRequest.resolve({ type: 'success', result: 'New reply.' })
+        expect(await newSend).toBe(false)
     })
 
     it('does not release an active generation when translating a PO file', async () => {

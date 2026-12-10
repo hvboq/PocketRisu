@@ -293,6 +293,7 @@ function createModelJobs(opts = {}) {
         ON CONFLICT(chat_id) DO UPDATE SET generation_id = excluded.generation_id, created_at = excluded.created_at
     `);
     const stmtPendingDelete = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ?`);
+    const stmtPendingDeleteGeneration = db.prepare(`DELETE FROM pending_sends WHERE chat_id = ? AND generation_id IS ?`);
     const stmtPendingList = db.prepare(`SELECT * FROM pending_sends ORDER BY created_at ASC`);
     // A pending send this old is noise (the one-shot resume window has long
     // passed); swept by the same out-of-band cleanup timer as terminal jobs.
@@ -416,6 +417,10 @@ function createModelJobs(opts = {}) {
     // Atomic take: delete-and-report in one statement, so among concurrent
     // claimers exactly one sees claimed=true — the cross-device at-most-once
     // guarantee for resuming an interrupted send.
+    function clearPendingSendGeneration(chatId, generationId) {
+        return { cleared: stmtPendingDeleteGeneration.run(chatId, generationId).changes > 0 };
+    }
+
     function claimPendingSend(chatId) {
         const info = stmtPendingDelete.run(chatId);
         return { claimed: info.changes > 0 };
@@ -1037,6 +1042,14 @@ function createModelJobs(opts = {}) {
         app.delete('/api/pending-sends/:chatId', asyncHandler(async (req, res) => {
             if (!await auth(req, res)) return;
             res.send(clearPendingSend(req.params.chatId));
+        }));
+
+        app.delete('/api/pending-sends/:chatId/generations', asyncHandler(async (req, res) => {
+            if (!await auth(req, res)) return;
+            if (req.body?.generationId !== null && typeof req.body?.generationId !== 'string') {
+                return res.status(400).send({ error: 'generationId is required' });
+            }
+            res.send(clearPendingSendGeneration(req.params.chatId, req.body.generationId));
         }));
 
         app.post('/api/pending-sends/:chatId/claim', asyncHandler(async (req, res) => {

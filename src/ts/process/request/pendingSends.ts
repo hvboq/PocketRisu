@@ -57,17 +57,21 @@ export function registerPendingSend(chatId: string, generationId: string): void 
 /** Clear the tombstone (send concluded) and drop any local resume flag.
  *  NOT gated on the toggle: a record made before the toggle was switched off
  *  must still be clearable. */
-export function clearPendingSend(chatId: string): void {
+export function clearPendingSend(chatId: string, generationId?: string | null): void {
     resumableSends.update((m) => {
-        if (!m.has(chatId)) return m
+        if (!m.has(chatId) || (generationId !== undefined && (m.get(chatId)?.generationId ?? null) !== generationId)) return m
         const next = new Map(m)
         next.delete(chatId)
         return next
     })
     void chained(chatId, async () => {
-        await fetch(`/api/pending-sends/${encodeURIComponent(chatId)}`, {
+        const path = `/api/pending-sends/${encodeURIComponent(chatId)}`
+        await fetch(generationId !== undefined ? `${path}/generations` : path, {
             method: 'DELETE',
-            headers: await authHeader(),
+            headers: generationId !== undefined
+                ? { 'content-type': 'application/json', ...await authHeader() }
+                : await authHeader(),
+            body: generationId !== undefined ? JSON.stringify({ generationId }) : undefined,
         })
     }, undefined)
 }
@@ -106,7 +110,7 @@ export async function listPendingSends(): Promise<PendingSendRecord[]> {
     }
 }
 
-export function markResumable(chatId: string, generationId?: string): void {
+export function markResumable(chatId: string, generationId?: string | null): void {
     resumableSends.update((m) => {
         const next = new Map(m)
         next.set(chatId, { generationId })

@@ -679,7 +679,7 @@ describe('pending-send evaluation', () => {
         expect(get(pending.resumableSends).has('chat-1')).toBe(true)
         // The record survives until the resume path CLAIMS it — a reload must
         // not evaporate the resume.
-        expect(calls.some((c) => c.url === '/api/pending-sends/chat-1' && c.method === 'DELETE')).toBe(false)
+        expect(calls.some((c) => c.url === '/api/pending-sends/chat-1/generations' && c.method === 'DELETE')).toBe(false)
     })
 
     test('a record younger than the min age is left alone (send may still be running)', async () => {
@@ -733,7 +733,7 @@ describe('pending-send evaluation', () => {
         await recovery.evaluatePendingSend(record(), new Set())
         // clear goes through the per-chat op chain (async) — wait for it
         await vi.waitFor(() => {
-            expect(calls.some((c) => c.url === '/api/pending-sends/chat-1' && c.method === 'DELETE')).toBe(true)
+            expect(calls.some((c) => c.url === '/api/pending-sends/chat-1/generations' && c.method === 'DELETE')).toBe(true)
         })
     })
 
@@ -768,7 +768,7 @@ describe('pending-send evaluation', () => {
         await recovery.evaluatePendingSend(record(), new Set())
         expect(get(pending.resumableSends).size).toBe(0)
         await vi.waitFor(() => {
-            expect(calls.some((c) => c.url === '/api/pending-sends/chat-1' && c.method === 'DELETE')).toBe(true)
+            expect(calls.some((c) => c.url === '/api/pending-sends/chat-1/generations' && c.method === 'DELETE')).toBe(true)
         })
     })
 

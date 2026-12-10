@@ -164,7 +164,7 @@ export const STOP_GRACE_MS = 8000
 // Background entries are left alone: their job poll loop owns the release.
 // No inactivity timer on purpose: a long thinking response can stay silent
 // for minutes, so only an explicit Stop escalates.
-export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForceReleased?: (chatKey: string) => void } = {}): void {
+export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForceReleased?: (chatKey: string, generationId: string) => void } = {}): void {
     const target = get(generationStates).get(chatKey)
     abortGeneration(chatKey)
     if (!target || target.kind !== 'live') return
@@ -172,7 +172,7 @@ export function stopGeneration(chatKey: string, opts: { graceMs?: number, onForc
         const current = get(generationStates).get(chatKey)
         if (!current || current.generationId !== target.generationId) return
         if (endGeneration(chatKey, { generationId: target.generationId })) {
-            opts.onForceReleased?.(chatKey)
+            opts.onForceReleased?.(chatKey, target.generationId)
         }
     }, opts.graceMs ?? STOP_GRACE_MS)
 }

@@ -285,9 +285,13 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
     const generationId = v4()
     const ownsGeneration = () => get(generationStates).get(genKey)?.generationId === generationId
+    let pendingCleared = false
     const clearOwnPendingSend = () => {
         const owner = get(generationStates).get(genKey)
-        if (realChatId && (!owner || owner.generationId === generationId)) clearPendingSend(realChatId)
+        if (!pendingCleared && !arg.preview && !arg.previewPrompt && realChatId && (!owner || owner.generationId === generationId)) {
+            pendingCleared = true
+            clearPendingSend(realChatId, generationId)
+        }
     }
     if (internalAbort) registerAbort(genKey, internalAbort)
     startGeneration(genKey, generationId, { chaId: guardChaId })
@@ -2486,6 +2490,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     return true
     }
     finally {
+        if (!arg.preview && !arg.previewPrompt) clearOwnPendingSend()
         if (get(generationStates).get(genKey)?.generationId === generationId) {
             endGeneration(genKey, { generationId })
         }

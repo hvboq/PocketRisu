@@ -16,6 +16,7 @@
     import { getCharImage } from "../../ts/characters";
     import { chatProcessStage, sendChat } from "../../ts/process/index.svelte";
     import { chatGenKey, endGeneration, generationStates, getCharacterGeneration, registerAbort, stopGeneration } from "../../ts/process/generationState";
+    import { prepareComposerTarget } from "../../ts/process/composerTarget";
     import { createSendContext, resolveSendTarget, type ActiveSendContext } from "../../ts/process/sendContext";
     import type { SendTarget } from "../../ts/process/sendTarget";
     import { claimPendingSend, clearPendingSend, markResumable, resumableSends, takeResumable } from "../../ts/process/request/pendingSends";
@@ -375,42 +376,48 @@ import { isMobile } from 'src/ts/platform'
             return
         }
 
-        const startChatId = selectedCharObj?.chats?.[selectedCharObj.chatPage]?.id
-        const activeChat = await ensureActiveChatReady(selectedChar)
-        if(!activeChat || draftChaId !== selectedChaId || draftChatId !== (startChatId ?? '')) return
-        const startCharObj = DBState.db.characters.find((char) => char.chaId === selectedChaId)
-        const sendTarget: SendTarget = { chaId: startCharObj?.chaId, chatId: activeChat.id }
-        const sendContext = startCharObj ? createSendContext(startCharObj, activeChat, DBState.db) : undefined
-
-        let cha = activeChat.message
         const originalInput = messageInput
         const originalTranslation = messageInputTranslate
+        const originalFiles = [...fileInput]
+        if(!selectedCharObj) return
+        const prepared = await prepareComposerTarget(selectedCharObj)
+        if(!prepared) return
+        const { target: sendTarget, char: startCharObj, chat: activeChat } = prepared
+        const sendContext = createSendContext(startCharObj, activeChat, DBState.db)
+        const targetIsSelected = () => {
+            const selected = DBState.db.characters[$selectedCharID]
+            return selected?.chaId === sendTarget.chaId && selected.chats?.[selected.chatPage]?.id === sendTarget.chatId
+        }
+
+        let cha = activeChat.message
         let input = originalInput
-        const clearSentDraft = () => {
-            if(draftChaId === sendTarget.chaId && draftChatId === (sendTarget.chatId ?? '')){
+        const clearSentDraft = async () => {
+            if(!targetIsSelected()){
+                const saved = await loadChatDraft(sendTarget.chaId, sendTarget.chatId)
+                if(saved && (saved.m !== originalInput || saved.t !== originalTranslation)) return
+            }
+            if(targetIsSelected()){
                 if(messageInput !== originalInput || messageInputTranslate !== originalTranslation) return
                 messageInput = ''
                 messageInputTranslate = ''
-            } else if(!draftLoading) {
-                persistDraftNow()
             }
-            removeChatDraft(sendTarget.chaId ?? '', sendTarget.chatId ?? '')
+            removeChatDraft(sendTarget.chaId, sendTarget.chatId)
         }
 
         if(input.startsWith('/')){
+            if(!targetIsSelected()) return
             const commandProcessed = await processMultiCommand(input)
             if(commandProcessed !== false){
-                clearSentDraft()
+                await clearSentDraft()
                 return
             }
-            if(draftChaId !== sendTarget.chaId || draftChatId !== (sendTarget.chatId ?? '')) return
+            if(!targetIsSelected()) return
         }
 
-        if(fileInput.length > 0){
-            for(const file of fileInput){
-                input += `{{inlayed::${file}}}`
-            }
-            fileInput = []
+        for(const file of originalFiles){
+            input += `{{inlayed::${file}}}`
+            const index = fileInput.indexOf(file)
+            if(index !== -1) fileInput.splice(index, 1)
         }
 
         if(input === ''){
@@ -450,8 +457,8 @@ import { isMobile } from 'src/ts/platform'
         }
         const targetChatForPush = resolveSendTarget(sendTarget)?.chat
         if(!targetChatForPush) return
-        clearSentDraft()
         targetChatForPush.message = cha
+        await clearSentDraft()
 
         await sleep(10)
         updateInputSizeAll()
@@ -685,7 +692,6 @@ import { isMobile } from 'src/ts/platform'
         }
         // Send concluded on THIS client (success, failure or abort alike) —
         // drop the resumable-send tombstone so no later boot re-runs it.
-        clearPendingSend(genKey)
         if(DBState.db.playMessage){
             playNotificationSound(DBState.db.messageSound, DBState.db.messageSoundVolume)
         }
@@ -729,9 +735,7 @@ import { isMobile } from 'src/ts/platform'
         } catch (error) {
             console.error(error)
         }
-        if(endGeneration(chatId, { controller: abortController })){
-            clearPendingSend(chatId)
-        }
+        endGeneration(chatId, { controller: abortController })
     }
 
     // One-shot via takeResumable; the timeout escapes the effect before the
@@ -752,8 +756,8 @@ import { isMobile } from 'src/ts/platform'
     // Stop was pressed but the generation never wound down (#85): its entry
     // was dropped so sending works again. The stuck send is over for the
     // user, so its resumable tombstone goes too.
-    function onGenerationForceReleased(chatKey: string){
-        clearPendingSend(chatKey)
+    function onGenerationForceReleased(chatKey: string, generationId: string){
+        clearPendingSend(chatKey, generationId)
         notifyWarning(language.errors.generationForceReleased)
     }
 

@@ -60,6 +60,19 @@ describe('pendingSends', () => {
         await vi.waitFor(() => expect(calls).toEqual(['DELETE']))
     })
 
+    test('stale generation cleanup keeps a newer recovery flag and uses a conditional server endpoint', async () => {
+        const calls: [string, unknown][] = []
+        vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            calls.push([String(input), JSON.parse(String(init?.body))])
+            return new Response('{}', { status: 200 })
+        }))
+        const pending = await loadModule()
+        pending.markResumable('chat-1', 'gen-new')
+        pending.clearPendingSend('chat-1', 'gen-old')
+        expect(get(pending.resumableSends).get('chat-1')?.generationId).toBe('gen-new')
+        await vi.waitFor(() => expect(calls).toEqual([['/api/pending-sends/chat-1/generations', { generationId: 'gen-old' }]]))
+    })
+
     test('claim returns true only on a confirmed server claim', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => new Response('{"claimed":true}', { status: 200 })))
         const pending = await loadModule()
