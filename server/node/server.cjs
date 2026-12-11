@@ -1482,7 +1482,15 @@ app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     immutable: true,
 }));
 app.use(express.static(path.join(process.cwd(), 'dist'), {index: false, maxAge: 0}));
-app.use(express.json({ limit: '100mb' }));
+app.use(async (req, res, next) => {
+    const p = req.path;
+    const protectedBinary = ['/api/write', '/proxy', '/proxy2'].includes(p) || p.startsWith('/api/chat-content/');
+    if (protectedBinary && !await checkAuth(req, res)) return;
+    next();
+});
+const parseJson = express.json({ limit: '100mb' });
+const parsePublicHubJson = express.json({ limit: '1mb' });
+app.use((req, res, next) => (req.path.startsWith('/hub-proxy/') ? parsePublicHubJson : parseJson)(req, res, next));
 
 // PocketRisu -> Termux native Android notification
 app.post('/api/termux-notify', async (req, res) => {
@@ -1574,9 +1582,11 @@ app.use((req, res, next) => {
     const p = req.path;
     const needsRaw = RAW_BINARY_EXACT_PATHS.has(p) || RAW_BINARY_PREFIX_PATHS.some((prefix) => p.startsWith(prefix));
     if (!needsRaw) return next();
-    return express.raw({ type: 'application/octet-stream', limit: '2gb' })(req, res, next);
+    return express.raw({ type: 'application/octet-stream', limit: p.startsWith('/hub-proxy/') ? '1mb' : '100mb' })(req, res, next);
 });
-app.use(express.text({ limit: '100mb' }));
+const parseText = express.text({ limit: '100mb' });
+const parsePublicHubText = express.text({ limit: '1mb' });
+app.use((req, res, next) => (req.path.startsWith('/hub-proxy/') ? parsePublicHubText : parseText)(req, res, next));
 const {pipeline} = require('stream/promises')
 const sslPath = path.join(process.cwd(), 'server/node/ssl/certificate');
 const hubURL = 'https://sv.risuai.xyz';
@@ -1718,7 +1728,9 @@ const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
 const hexRegex = /^[0-9a-fA-F]+$/;
-const BACKUP_IMPORT_MAX_BYTES = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES ?? '0');
+const configuredBackupLimit = Number(process.env.RISU_BACKUP_IMPORT_MAX_BYTES);
+const BACKUP_IMPORT_MAX_BYTES = Number.isSafeInteger(configuredBackupLimit) && configuredBackupLimit > 0
+    ? Math.min(configuredBackupLimit, 512 * 1024 * 1024) : 512 * 1024 * 1024;
 const BACKUP_ENTRY_NAME_MAX_BYTES = 1024;
 // Backup uploads are cut off once the client has sent nothing for this long
 // (upload-stall.cjs).
@@ -4595,12 +4607,21 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 
 app.post('/api/set_password', asyncRoute(async (req, res) => {
     if(password === ''){
+        const remote = String(req.socket.remoteAddress || '');
+        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote) || req.headers.forwarded || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
+            return res.status(403).send({ error: 'Initial setup requires a local connection' });
+        }
         const rawPw = typeof req.body?.password === 'string' ? req.body.password : '';
         if (rawPw.trim().length === 0) {
             return res.status(400).send({ error: 'Invalid password' });
         }
+        try {
+            writeFileSync(passwordPath, rawPw, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+        } catch (error) {
+            if (error.code === 'EEXIST') return res.status(409).send({ error: 'Password already set' });
+            throw error;
+        }
         password = rawPw;
-        writeFileSync(passwordPath, password, { encoding: 'utf-8', mode: 0o600 });
         res.send({status: 'success'})
     }
     else{
@@ -9335,10 +9356,7 @@ app.get('/api/update-check', async (req, res) => {
     const result = await fetchLatestRelease(req.query.lang);
     const response = result || { currentVersion, hasUpdate: false, severity: 'none' };
     response.deploymentType = deploymentType;
-    response.canSelfUpdate = deploymentType === 'portable'
-        && !!response.hasUpdate
-        && !response.manualOnly
-        && !!getSelfUpdateAssetInfo(response.latestVersion);
+    response.canSelfUpdate = false;
     res.json(response);
 });
 
@@ -9348,6 +9366,7 @@ let selfUpdateInProgress = false;
 app.post('/api/self-update', async (req, res) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    return res.status(503).json({ error: 'Automatic updates are unavailable until release authenticity verification is supported. Install updates manually.' });
     if (importInProgress) {
         res.status(409).json({ error: 'Another import is already in progress' });
         return;
@@ -9812,25 +9831,8 @@ app.post('/api/tunnel/start', async (req, res) => {
 
     let cfPath = findCloudflaredBinary();
 
-    // Auto-download if not found
     if (!cfPath) {
-        tunnelStatus = 'downloading';
-        tunnelError = null;
-        res.json({ status: 'downloading' });
-
-        try {
-            cfPath = await downloadCloudflared();
-        } catch (e) {
-            logger.error('[Tunnel] Download failed:', e.message);
-            tunnelStatus = 'error';
-            tunnelError = `Failed to download cloudflared: ${e.message}`;
-            return;
-        }
-        // Respect stopTunnel() called while downloading.
-        if (tunnelStatus !== 'downloading') return;
-        // After download, start the tunnel (response already sent)
-        startTunnelProcess(cfPath);
-        return;
+        return res.status(503).json({ error: 'Install cloudflared manually before starting a tunnel.' });
     }
 
     tunnelStatus = 'starting';

@@ -233,6 +233,12 @@ describe('auth, proxy, and backup import validation', () => {
     }
 
     it('rejects non-string/empty passwords on /api/set_password and non-string on /api/login', async () => {
+        const forwarded = await fetch(`${base}/api/set_password`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.1' },
+            body: JSON.stringify({ password: pwHash }),
+        })
+        expect(forwarded.status).toBe(403)
         for (const badBody of [{}, { password: '' }, { password: '   ' }, { password: 12345 }]) {
             const badSet = await fetch(`${base}/api/set_password`, {
                 method: 'POST',
@@ -265,6 +271,15 @@ describe('auth, proxy, and backup import validation', () => {
         const loginData = await okLogin.json() as { token: string }
         expect(typeof loginData.token).toBe('string')
         token = loginData.token
+    })
+
+    it('rejects unauthenticated binary uploads before parsing', async () => {
+        const response = await fetch(`${base}/api/write`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/octet-stream' },
+            body: Buffer.from('test'),
+        })
+        expect(response.status).toBe(400)
     })
 
     it('handles 204 null-body responses on /proxy2 without crashing and strips fallback credentials', async () => {

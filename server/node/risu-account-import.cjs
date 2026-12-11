@@ -208,6 +208,7 @@ function createRisuAccountImport({
     let lastError = null;
     let lastResult = null;
     let nextRequestAt = 0;
+    let downloadedBytes = 0;
     // { accountId, startedAt, summary, files } from the confirmation until the
     // import is applied or cancelled. files: how many files the import has.
     let started = null;
@@ -261,7 +262,25 @@ function createRisuAccountImport({
                 redirect: 'manual',
                 signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             });
-            const body = Buffer.from(await response.arrayBuffer());
+            const maxBytes = 100 * 1024 * 1024;
+            const declared = Number(response.headers.get('content-length'));
+            if (Number.isFinite(declared) && declared > maxBytes) {
+                await response.body?.cancel();
+                throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
+            }
+            const chunks = [];
+            let total = 0;
+            if (response.body) {
+                for await (const chunk of response.body) {
+                    total += chunk.length;
+                    downloadedBytes += chunk.length;
+                    if (total > maxBytes || downloadedBytes > 1024 * 1024 * 1024) {
+                        throw new AccountImportError('Account response exceeds size limit', 'ACCOUNT_RESPONSE_TOO_LARGE', 413);
+                    }
+                    chunks.push(chunk);
+                }
+            }
+            const body = Buffer.concat(chunks, total);
             return { status: response.status, headers: response.headers, body };
         } finally {
             nextRequestAt = Date.now() + requestGapMs;
@@ -459,6 +478,7 @@ function createRisuAccountImport({
         };
         // Any earlier plan is replaced; its staged files stay for reuse.
         job = null;
+        downloadedBytes = 0;
         state = 'preparing';
         lastError = null;
         lastResult = null;
