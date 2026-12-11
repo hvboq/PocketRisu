@@ -162,17 +162,19 @@ async function checkCompressionStreams() {
  * @returns {Promise<Uint8Array>}
  */
 async function gunzipStream(data) {
-    return new Uint8Array(require('node:zlib').gunzipSync(data, { maxOutputLength: 256 * 1024 * 1024 }));
+    const gunzip = require('node:util').promisify(require('node:zlib').gunzip);
+    return new Uint8Array(await gunzip(data, { maxOutputLength: 256 * 1024 * 1024 }));
 }
 
-function boundedDecompress(data) {
+async function boundedDecompress(data) {
     const zlib = require('node:zlib');
+    const { promisify } = require('node:util');
     const options = { maxOutputLength: 256 * 1024 * 1024 };
     try {
-        return zlib.unzipSync(data, options);
+        return await promisify(zlib.unzip)(data, options);
     } catch (error) {
         if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
-        return zlib.inflateRawSync(data, options);
+        return promisify(zlib.inflateRaw)(data, options);
     }
 }
 
@@ -451,7 +453,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         switch (header) {
             case "compressed":
                 data = data.slice(magicCompressedHeader.length);
-                return decode(boundedDecompress(data));
+                return decode(await boundedDecompress(data));
             case "raw":
                 data = data.slice(magicHeader.length);
                 return unpackr.decode(data);
@@ -474,7 +476,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
             const dec = unpackr.decode(realData);
             return dec;
         } catch (error) {
-            const buf = boundedDecompress(Buffer.from(data));
+            const buf = await boundedDecompress(Buffer.from(data));
             try {
                 return JSON.parse(buf.toString('utf-8'));
             } catch (error) {
