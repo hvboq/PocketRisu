@@ -8,6 +8,71 @@ import { hubURL } from "../characterCards";
 // File size and chunk size constants
 const MAX_ASSET_SIZE_BYTES = 50 * 1024 * 1024; // 50MB
 const CHUNK_SIZE_BYTES = 1024 * 1024; // 1MB
+export const MAX_ARCHIVE_INPUT_BYTES = 100 * 1024 * 1024;
+const MAX_ARCHIVE_OUTPUT_BYTES = 128 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 1024;
+const ARCHIVE_FEED_BYTES = 4096;
+
+class ArchiveBudget {
+    private entries = 0;
+    private output = 0;
+    private names = new Set<string>();
+
+    start(file: fflate.UnzipFile) {
+        if (++this.entries > MAX_ARCHIVE_ENTRIES || file.name.length > 1024 ||
+            this.names.has(file.name) || file.name.split(/[\\/]/).includes('..') ||
+            file.name.startsWith('/') || file.name.includes('\\')) {
+            throw new Error('Archive contains too many or invalid entries');
+        }
+        this.names.add(file.name);
+        if ((file.originalSize ?? 0) > MAX_ASSET_SIZE_BYTES ||
+            (file.size !== undefined && file.size > 0 && (file.originalSize ?? 0) > Math.max(1024 * 1024, file.size * 200))) {
+            throw new Error('Archive entry exceeds the size limit');
+        }
+    }
+
+    add(size: number, entrySize: number) {
+        this.output += size;
+        if (entrySize > MAX_ASSET_SIZE_BYTES || this.output > MAX_ARCHIVE_OUTPUT_BYTES) {
+            throw new Error('Archive exceeds the expanded size limit');
+        }
+    }
+}
+
+export function unzipImportArchive(data: Uint8Array): fflate.Unzipped {
+    if (data.byteLength > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit');
+    const budget = new ArchiveBudget();
+    const result: fflate.Unzipped = Object.create(null);
+    let activeEntries = 0;
+    const unzip = new fflate.Unzip((file) => {
+        budget.start(file);
+        activeEntries++;
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        file.ondata = (error, chunk, final) => {
+            if (error) throw error;
+            length += chunk.byteLength;
+            budget.add(chunk.byteLength, length);
+            chunks.push(chunk);
+            if (final) {
+                activeEntries--;
+                const bytes = new Uint8Array(length);
+                let offset = 0;
+                for (const part of chunks) { bytes.set(part, offset); offset += part.byteLength; }
+                result[file.name] = bytes;
+            }
+        };
+        file.start();
+    });
+    unzip.register(fflate.UnzipInflate);
+    for (let offset = 0; offset < data.length; offset += ARCHIVE_FEED_BYTES) {
+        const end = Math.min(offset + ARCHIVE_FEED_BYTES, data.length);
+        unzip.push(data.subarray(offset, end), end === data.length);
+    }
+    if (!data.length) throw new Error('Empty archive');
+    if (activeEntries !== 0) throw new Error('Incomplete archive entry');
+    return result;
+}
 
 // Queue management constants
 const MAX_CONCURRENT_ASSET_SAVES = 10;
@@ -17,12 +82,7 @@ const HTTP_STATUS_OK_MIN = 200;
 const HTTP_STATUS_OK_MAX = 300;
 
 export async function processZip(dataArray: Uint8Array): Promise<string> {
-    const unzipped = await new Promise<fflate.Unzipped>((resolve, reject) => {
-        fflate.unzip(dataArray, (err, data) => {
-            if (err) reject(err);
-            else resolve(data);
-        });
-    });
+    const unzipped = unzipImportArchive(dataArray);
 
     const imageFile = Object.keys(unzipped).find(fileName => /\.(jpg|jpeg|png)$/i.test(fileName));
     if (imageFile) {
@@ -160,6 +220,9 @@ export class CharXWriter{
 export class CharXImporter{
     // ZIP streaming parser
     unzip:fflate.Unzip
+    private budget = new ArchiveBudget()
+    private inputBytes = 0
+    private activeEntries = 0
 
     // Asset save semaphore
     private semaphore: Semaphore
@@ -233,6 +296,10 @@ export class CharXImporter{
      * ```
      */
     async parse(data:Uint8Array|File|ReadableStream<Uint8Array>){
+        if ((data instanceof Uint8Array && data.byteLength > MAX_ARCHIVE_INPUT_BYTES) ||
+            (typeof File !== 'undefined' && data instanceof File && data.size > MAX_ARCHIVE_INPUT_BYTES)) {
+            throw new Error('Archive exceeds the input size limit')
+        }
         // Create completion promise at the start of parsing
         this.completionPromise = this.#awaitCompletion()
 
@@ -240,16 +307,23 @@ export class CharXImporter{
         const stream = this.#toStream(data)
 
         const reader = stream.getReader()
-        while(true){
+        try { while(true){
             const {done, value} = await reader.read()
             if(value){
-                await this.#feedChunk(value, false)
+                this.inputBytes += value.byteLength
+                if (this.inputBytes > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit')
+                for (let offset = 0; offset < value.byteLength; offset += ARCHIVE_FEED_BYTES) {
+                    await this.#feedChunk(value.subarray(offset, offset + ARCHIVE_FEED_BYTES), false)
+                }
             }
             if(done){
                 await this.#feedChunk(new Uint8Array(0), true)
                 break
             }
-        }
+        } } catch (error) {
+            await reader.cancel(error).catch(() => {})
+            throw error
+        } finally { reader.releaseLock() }
     }
 
     /**
@@ -260,6 +334,7 @@ export class CharXImporter{
         this.unzip.push(data, final)
 
         if(final){
+            if (this.activeEntries !== 0) throw new Error('Incomplete archive entry')
             await this.#finalize()
         }
     }
@@ -333,15 +408,15 @@ export class CharXImporter{
      * Sets up streaming handlers and starts processing if file size is acceptable.
      */
     #handleFile(file: fflate.UnzipFile) {
+        this.budget.start(file)
+        this.activeEntries++
         const assetIndex = file.name
         this.assetBuffers[assetIndex] = new AppendableBuffer()
-
-        file.ondata = (_err, dat, final) => this.#handleFileData(assetIndex, dat, final)
-
-        // Only process files smaller than MAX_ASSET_SIZE_BYTES (50MB)
-        if(file.originalSize ?? 0 < MAX_ASSET_SIZE_BYTES){
-            file.start()
+        file.ondata = (err, dat, final) => {
+            if (err) throw err
+            this.#handleFileData(assetIndex, dat, final)
         }
+        file.start()
     }
 
     /**
@@ -349,8 +424,10 @@ export class CharXImporter{
      * Accumulates chunks into buffer until file is complete.
      */
     #handleFileData(fileName: string, data: Uint8Array, final: boolean) {
+        this.budget.add(data.byteLength, this.assetBuffers[fileName].length() + data.byteLength)
         this.assetBuffers[fileName].append(data)
         if(final){
+            this.activeEntries--
             this.#handleFileComplete(fileName)
         }
     }
