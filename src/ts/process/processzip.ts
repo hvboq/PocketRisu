@@ -12,6 +12,23 @@ export const MAX_ARCHIVE_INPUT_BYTES = 100 * 1024 * 1024;
 const MAX_ARCHIVE_OUTPUT_BYTES = 128 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 1024;
 const ARCHIVE_FEED_BYTES = 4096;
+const ARCHIVE_YIELD_BYTES = 256 * 1024;
+const ARCHIVE_TIMEOUT_MS = 60_000;
+
+class ArchiveDeadline {
+    private readonly expires = performance.now() + ARCHIVE_TIMEOUT_MS;
+    constructor(private readonly signal?: AbortSignal) {}
+
+    check() {
+        this.signal?.throwIfAborted();
+        if (performance.now() >= this.expires) throw new Error('Archive import timed out');
+    }
+
+    async yield() {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        this.check();
+    }
+}
 
 class ArchiveBudget {
     private entries = 0;
@@ -39,8 +56,10 @@ class ArchiveBudget {
     }
 }
 
-export function unzipImportArchive(data: Uint8Array): fflate.Unzipped {
+export async function unzipImportArchive(data: Uint8Array, signal?: AbortSignal): Promise<fflate.Unzipped> {
     if (data.byteLength > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit');
+    const deadline = new ArchiveDeadline(signal);
+    deadline.check();
     const budget = new ArchiveBudget();
     const result: fflate.Unzipped = Object.create(null);
     let activeEntries = 0;
@@ -66,8 +85,10 @@ export function unzipImportArchive(data: Uint8Array): fflate.Unzipped {
     });
     unzip.register(fflate.UnzipInflate);
     for (let offset = 0; offset < data.length; offset += ARCHIVE_FEED_BYTES) {
+        deadline.check();
         const end = Math.min(offset + ARCHIVE_FEED_BYTES, data.length);
         unzip.push(data.subarray(offset, end), end === data.length);
+        if (end < data.length && end % ARCHIVE_YIELD_BYTES === 0) await deadline.yield();
     }
     if (!data.length) throw new Error('Empty archive');
     if (activeEntries !== 0) throw new Error('Incomplete archive entry');
@@ -82,7 +103,7 @@ const HTTP_STATUS_OK_MIN = 200;
 const HTTP_STATUS_OK_MAX = 300;
 
 export async function processZip(dataArray: Uint8Array): Promise<string> {
-    const unzipped = unzipImportArchive(dataArray);
+    const unzipped = await unzipImportArchive(dataArray);
 
     const imageFile = Object.keys(unzipped).find(fileName => /\.(jpg|jpeg|png)$/i.test(fileName));
     if (imageFile) {
@@ -295,11 +316,13 @@ export class CharXImporter{
      * await saveCharacter(card, importer.assets)
      * ```
      */
-    async parse(data:Uint8Array|File|ReadableStream<Uint8Array>){
+    async parse(data:Uint8Array|File|ReadableStream<Uint8Array>, options: { signal?: AbortSignal } = {}){
         if ((data instanceof Uint8Array && data.byteLength > MAX_ARCHIVE_INPUT_BYTES) ||
             (typeof File !== 'undefined' && data instanceof File && data.size > MAX_ARCHIVE_INPUT_BYTES)) {
             throw new Error('Archive exceeds the input size limit')
         }
+        options.signal?.throwIfAborted()
+        const deadline = new ArchiveDeadline(options.signal)
         // Create completion promise at the start of parsing
         this.completionPromise = this.#awaitCompletion()
 
@@ -307,13 +330,32 @@ export class CharXImporter{
         const stream = this.#toStream(data)
 
         const reader = stream.getReader()
+        const timeoutError = new Error('Archive import timed out')
+        let stopReason: unknown
+        const stop = (reason: unknown) => {
+            stopReason = reason
+            void reader.cancel(reason).catch(() => {})
+        }
+        const onAbort = () => stop(options.signal?.reason)
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+        const timeout = setTimeout(() => stop(timeoutError), ARCHIVE_TIMEOUT_MS)
+        let sinceYield = 0
         try { while(true){
+            deadline.check()
             const {done, value} = await reader.read()
+            if (stopReason !== undefined) throw stopReason
+            deadline.check()
             if(value){
                 this.inputBytes += value.byteLength
                 if (this.inputBytes > MAX_ARCHIVE_INPUT_BYTES) throw new Error('Archive exceeds the input size limit')
                 for (let offset = 0; offset < value.byteLength; offset += ARCHIVE_FEED_BYTES) {
+                    deadline.check()
                     await this.#feedChunk(value.subarray(offset, offset + ARCHIVE_FEED_BYTES), false)
+                    sinceYield += Math.min(ARCHIVE_FEED_BYTES, value.byteLength - offset)
+                    if (sinceYield >= ARCHIVE_YIELD_BYTES) {
+                        sinceYield = 0
+                        await deadline.yield()
+                    }
                 }
             }
             if(done){
@@ -321,9 +363,13 @@ export class CharXImporter{
                 break
             }
         } } catch (error) {
-            await reader.cancel(error).catch(() => {})
+            void reader.cancel(error).catch(() => {})
             throw error
-        } finally { reader.releaseLock() }
+        } finally {
+            clearTimeout(timeout)
+            options.signal?.removeEventListener('abort', onAbort)
+            reader.releaseLock()
+        }
     }
 
     /**

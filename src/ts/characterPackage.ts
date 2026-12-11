@@ -151,7 +151,7 @@ async function selectPackageFile(): Promise<{ name: string, data: Uint8Array } |
 async function parseAndValidatePackage(file: { name: string, data: Uint8Array }): Promise<{ unzipped: fflate.Unzipped, manifest: PackageManifest } | null> {
     alertWait(language.characterPackageProgressReading)
 
-    const unzipped = unzipImportArchive(file.data)
+    const unzipped = await unzipImportArchive(file.data)
 
     const manifestBytes = unzipped['manifest.json']
     if (!manifestBytes) {
