@@ -130,6 +130,17 @@ async function startServer(): Promise<StartedServer> {
 }
 
 describe('security and durability hardening regressions', () => {
+  it('enforces the public body limit before dispatching a JSON request', async () => {
+    const { baseUrl } = await startServer()
+    const response = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'fixture', padding: 'x'.repeat(1024 * 1024) }),
+    })
+    expect(response.status).toBe(413)
+    await response.text()
+  })
+
   it('returns 400 on non-string POST /api/login password without crashing', async () => {
     const srv = await startServer()
     const badRes = await fetch(`${srv.baseUrl}/api/login`, {

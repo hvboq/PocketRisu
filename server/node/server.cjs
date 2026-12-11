@@ -1482,15 +1482,21 @@ app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     immutable: true,
 }));
 app.use(express.static(path.join(process.cwd(), 'dist'), {index: false, maxAge: 0}));
+const authenticatedBody = Symbol('authenticatedBody');
 app.use(async (req, res, next) => {
     const p = req.path;
     const protectedBinary = ['/api/write', '/proxy', '/proxy2'].includes(p) || p.startsWith('/api/chat-content/');
-    if (protectedBinary && !await checkAuth(req, res)) return;
+    if (protectedBinary) {
+        if (!await checkAuth(req, res)) return;
+        req[authenticatedBody] = true;
+    } else if (req.headers['risu-auth'] && !p.startsWith('/hub-proxy/') && req.is(['application/json', 'text/plain'])) {
+        req[authenticatedBody] = await checkAuth(req, null, true);
+    }
     next();
 });
 const parseJson = express.json({ limit: '100mb' });
-const parsePublicHubJson = express.json({ limit: '1mb' });
-app.use((req, res, next) => (req.path.startsWith('/hub-proxy/') ? parsePublicHubJson : parseJson)(req, res, next));
+const parsePublicJson = express.json({ limit: '1mb' });
+app.use((req, res, next) => (req[authenticatedBody] ? parseJson : parsePublicJson)(req, res, next));
 
 // PocketRisu -> Termux native Android notification
 app.post('/api/termux-notify', async (req, res) => {
@@ -1585,8 +1591,8 @@ app.use((req, res, next) => {
     return express.raw({ type: 'application/octet-stream', limit: p.startsWith('/hub-proxy/') ? '1mb' : '100mb' })(req, res, next);
 });
 const parseText = express.text({ limit: '100mb' });
-const parsePublicHubText = express.text({ limit: '1mb' });
-app.use((req, res, next) => (req.path.startsWith('/hub-proxy/') ? parsePublicHubText : parseText)(req, res, next));
+const parsePublicText = express.text({ limit: '1mb' });
+app.use((req, res, next) => (req[authenticatedBody] ? parseText : parsePublicText)(req, res, next));
 const {pipeline} = require('stream/promises')
 const sslPath = path.join(process.cwd(), 'server/node/ssl/certificate');
 const hubURL = 'https://sv.risuai.xyz';
