@@ -194,7 +194,7 @@ describe('auth, proxy, and backup import validation', () => {
             await fetch(`${base}/api/set_password`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ password: pwHash }),
+                body: JSON.stringify({ password: pwHash, setupCode: stderr.match(/Initial setup code \(valid for 15 minutes\): ([0-9a-f]+)/)?.[1] }),
             })
         }
         const loginRes = await fetch(`${base}/api/login`, {
@@ -233,17 +233,19 @@ describe('auth, proxy, and backup import validation', () => {
     }
 
     it('rejects non-string/empty passwords on /api/set_password and non-string on /api/login', async () => {
-        const forwarded = await fetch(`${base}/api/set_password`, {
+        const invalidCode = await fetch(`${base}/api/set_password`, {
             method: 'POST',
             headers: { 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.1' },
             body: JSON.stringify({ password: pwHash }),
         })
-        expect(forwarded.status).toBe(403)
+        expect(invalidCode.status).toBe(403)
+        const setupCode = stderr.match(/Initial setup code \(valid for 15 minutes\): ([0-9a-f]+)/)?.[1]
+        expect(setupCode).toBeTruthy()
         for (const badBody of [{}, { password: '' }, { password: '   ' }, { password: 12345 }]) {
             const badSet = await fetch(`${base}/api/set_password`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(badBody),
+                body: JSON.stringify({ ...badBody, setupCode }),
             })
             expect(badSet.status).toBe(400)
         }
@@ -251,7 +253,7 @@ describe('auth, proxy, and backup import validation', () => {
         const okSet = await fetch(`${base}/api/set_password`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ password: pwHash }),
+            body: JSON.stringify({ password: pwHash, setupCode }),
         })
         expect(okSet.status).toBe(200)
 

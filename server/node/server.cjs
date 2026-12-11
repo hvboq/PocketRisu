@@ -1697,6 +1697,9 @@ const passwordPath = path.join(process.cwd(), 'save', '__password')
 if(existsSync(passwordPath)){
     password = readFileSync(passwordPath, 'utf-8')
 }
+let setupCode = password ? null : nodeCrypto.randomBytes(32).toString('hex');
+const setupCodeExpiresAt = Date.now() + 15 * 60 * 1000;
+if (setupCode) process.stderr.write(`[Setup] Initial setup code (valid for 15 minutes): ${setupCode}\n`);
 
 // ── NodeOnly: server-side JWT (HMAC-SHA256) ─────────────────────────────────
 // Upstream uses client-side ECDSA JWT via crypto.subtle, which requires
@@ -4196,7 +4199,7 @@ modelJobs.registerRoutes(app, {
 app.get('/api/test_auth', asyncRoute(async(req, res) => {
     res.setHeader('cache-control', 'no-store');
     if(!password){
-        res.send({status: 'unset'})
+        res.send({status: 'unset', setupCodeRequired: true})
     }
     else if(!await checkAuth(req, res, true)){
         // JWT missing/invalid – fall back to session cookie (survives page refresh)
@@ -4605,11 +4608,10 @@ app.post('/api/model-preset/google-service-account/token', async (req, res) => {
 })
 
 
-app.post('/api/set_password', asyncRoute(async (req, res) => {
+app.post('/api/set_password', loginRouteLimiter, asyncRoute(async (req, res) => {
     if(password === ''){
-        const remote = String(req.socket.remoteAddress || '');
-        if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote) || req.headers.forwarded || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
-            return res.status(403).send({ error: 'Initial setup requires a local connection' });
+        if (!setupCode || Date.now() >= setupCodeExpiresAt || typeof req.body?.setupCode !== 'string' || !timingSafeStringEqual(req.body.setupCode, setupCode)) {
+            return res.status(403).send({ error: 'Invalid or expired setup code. Restart the server to generate a new code.' });
         }
         const rawPw = typeof req.body?.password === 'string' ? req.body.password : '';
         if (rawPw.trim().length === 0) {
@@ -4622,6 +4624,7 @@ app.post('/api/set_password', asyncRoute(async (req, res) => {
             throw error;
         }
         password = rawPw;
+        setupCode = null;
         res.send({status: 'success'})
     }
     else{
