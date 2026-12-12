@@ -61,7 +61,7 @@
     "crc": "^4.3.2",
     "diff": "^7.0.0",
     "dompurify": "^3.3.3",
-    "express": "^4.22.1",
+    "express": "^5.3.0",
     "express-rate-limit": "^8.3.1",
     "fast-json-patch": "^3.1.1",
     "fflate": "^0.8.2",
