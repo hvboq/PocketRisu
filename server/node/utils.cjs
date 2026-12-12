@@ -162,15 +162,20 @@ async function checkCompressionStreams() {
  * @returns {Promise<Uint8Array>}
  */
 async function gunzipStream(data) {
-    await checkCompressionStreams();
-    const cs = new DecompressionStream('gzip');
-    const writer = cs.writable.getWriter();
-    const [buf] = await Promise.all([
-        new Response(cs.readable).arrayBuffer(),
-        writer.write(data),
-        writer.close(),
-    ]);
-    return new Uint8Array(buf);
+    const gunzip = require('node:util').promisify(require('node:zlib').gunzip);
+    return new Uint8Array(await gunzip(data, { maxOutputLength: 256 * 1024 * 1024 }));
+}
+
+async function boundedDecompress(data) {
+    const zlib = require('node:zlib');
+    const { promisify } = require('node:util');
+    const options = { maxOutputLength: 256 * 1024 * 1024 };
+    try {
+        return await promisify(zlib.unzip)(data, options);
+    } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
+        return promisify(zlib.inflateRaw)(data, options);
+    }
 }
 
 /**
@@ -243,6 +248,7 @@ class RisuSaveDecoder {
         // `onBlockError({ name, type, error })` is told about every block that
         // could not be read or applied and was skipped.
         const { resolveRemote = null, onBlockError = null } = options;
+        let decodedBytes = 0;
         let offset = magicRisuSaveHeader.length;
         let db = {};
 
@@ -283,6 +289,12 @@ class RisuSaveDecoder {
                 if (compression) {
                     blockData = await gunzipStream(blockData);
                 }
+                decodedBytes += blockData.length;
+                if (decodedBytes > 256 * 1024 * 1024) {
+                    const error = new Error('Decoded database exceeds size limit');
+                    error.code = 'ERR_BUFFER_TOO_LARGE';
+                    throw error;
+                }
 
                 this.blocks.push({
                     name,
@@ -291,6 +303,7 @@ class RisuSaveDecoder {
                     content: new TextDecoder().decode(blockData)
                 });
             } catch (error) {
+                if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
                 onBlockError?.({ name, type, error });
                 continue;
             }
@@ -440,7 +453,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         switch (header) {
             case "compressed":
                 data = data.slice(magicCompressedHeader.length);
-                return decode(fflate.decompressSync(data));
+                return decode(await boundedDecompress(data));
             case "raw":
                 data = data.slice(magicHeader.length);
                 return unpackr.decode(data);
@@ -455,6 +468,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
         }
         return unpackr.decode(data);
     } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error;
         logger.error('Error decoding RisuSave data:', error);
         try {
             const risuSaveHeader = new Uint8Array(Buffer.from("\u0000\u0000RISU", 'utf-8'));
@@ -462,7 +476,7 @@ async function _decodeRisuSaveInternal(data, options = {}) {
             const dec = unpackr.decode(realData);
             return dec;
         } catch (error) {
-            const buf = Buffer.from(fflate.decompressSync(Buffer.from(data)));
+            const buf = await boundedDecompress(Buffer.from(data));
             try {
                 return JSON.parse(buf.toString('utf-8'));
             } catch (error) {
