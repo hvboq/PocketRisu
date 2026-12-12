@@ -34,7 +34,7 @@ pub fn decode_key(kv_key: &str) -> String {
     let encoded = kv_key.strip_prefix(PREFIX).unwrap_or(kv_key);
     let base64 = encoded.replace('-', "+").replace('_', "/");
     let mut padded = base64;
-    while padded.len() % 4 != 0 {
+    while !padded.len().is_multiple_of(4) {
         padded.push('=');
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(&padded).unwrap_or_default();

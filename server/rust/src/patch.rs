@@ -100,6 +100,12 @@ impl PatchCache {
     }
 }
 
+impl Default for PatchCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// clonePatchSnapshot: root stays independent; untouched branches are shared
 /// (deep clone here — Rust shares nothing, so the result is always safe).
 pub fn clone_patch_snapshot(database: &Value, patch: &Value) -> Value {

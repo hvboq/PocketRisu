@@ -160,6 +160,12 @@ impl RateLimiter {
     }
 }
 
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct DbCache {
     pub loaded: bool,
     pub hash: u32,
@@ -199,6 +205,12 @@ impl DbCache {
             gen: 0,
             reported_unlisted: Default::default(),
         }
+    }
+}
+
+impl Default for DbCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

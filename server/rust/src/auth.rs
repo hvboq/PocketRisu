@@ -253,7 +253,7 @@ pub fn is_same_host_browser_request(headers: &HeaderMap, host: Option<&str>) -> 
 }
 
 pub fn set_session_cookie(headers: &mut HeaderMap, token: &str, expires_at: u64, secure: bool) {
-    let max_age = (expires_at - now_ms() / 1000).max(0);
+    let max_age = expires_at.saturating_sub(now_ms()) / 1000;
     let secure_flag = if secure { "; Secure" } else { "" };
     let value = format!(
         "risu-session={token}; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={max_age}; Path=/"

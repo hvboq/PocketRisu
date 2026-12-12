@@ -85,7 +85,7 @@ impl SessionLock {
         };
         let value = match &holder {
             Some(h) => json!({ "id": h.id, "lastWriteAt": h.last_write_at }),
-            None => json!({ "id": null, "lastWriteAt": holder_last(&self) }),
+            None => json!({ "id": null, "lastWriteAt": holder_last(self) }),
         };
         let holder_value = match &holder {
             Some(h) => json!({ "id": h.id, "lastWriteAt": h.last_write_at }),

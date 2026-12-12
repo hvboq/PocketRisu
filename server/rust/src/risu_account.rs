@@ -490,7 +490,7 @@ impl RisuAccountImport {
 }
 
 fn estimate_seconds(requests: u64, gap_ms: u64) -> u64 {
-    (requests.saturating_mul(gap_ms + 700) + 999) / 1000
+    requests.saturating_mul(gap_ms + 700).div_ceil(1000)
 }
 
 fn url_origin(url: &str) -> String {
@@ -547,7 +547,7 @@ fn http_date_ms(value: &str) -> Option<u128> {
     let minute: u32 = time.next()?.parse().ok()?;
     let second: u32 = time.next()?.parse().ok()?;
     let (y, m, d) = days_from_civil(year, month + 1, day);
-    Some(((y as u128) * 366 + (m as u128) * 30 + d as u128) * 0 + civil_to_epoch_ms(y, m, d, hour, minute, second))
+    Some(civil_to_epoch_ms(y, m, d, hour, minute, second))
 }
 
 fn days_from_civil(_y: u32, _m: u32, _d: u32) -> (u32, u32, u32) {
@@ -561,7 +561,7 @@ fn civil_to_epoch_ms(y: u32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> u128 
     let yoe = (y - era * 400) as u32;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era as i64 * 146_097 + doe as i64 - 719_468;
+    let days = era * 146_097 + doe as i64 - 719_468;
     ((days as u128) * 86_400_000) + (hh as u128) * 3_600_000 + (mm as u128) * 60_000 + (ss as u128) * 1000
 }
 
@@ -653,11 +653,14 @@ impl RisuAccountImport {
                 let reason = failure.map(|f| f.message).unwrap_or_else(|| format!("HTTP {}", result.as_ref().map(|r| r.status).unwrap_or(0)));
                 return Err(AccountError::new(&format!("RisuAI account request failed ({label}): {reason}"), "ACCOUNT_REQUEST_FAILED", 424));
             }
-            let mut delay = RETRY_DELAYS_MS[attempt] as u128;
+            let Some(&base_delay) = RETRY_DELAYS_MS.get(attempt) else {
+                unreachable!()
+            };
+            let mut delay = base_delay as u128;
             if let Some(retry_after) = parse_retry_after(result.as_ref().and_then(|r| r.retry_after.as_deref())) {
                 if retry_after > MAX_RETRY_AFTER_MS as u128 {
                     return Err(AccountError::new(
-                        &format!("RisuAI asked to wait {} min before more requests", (retry_after + 59_999) / 60_000),
+                        &format!("RisuAI asked to wait {} min before more requests", retry_after.div_ceil(60_000)),
                         "ACCOUNT_RATE_LIMITED",
                         424,
                     ));
@@ -689,7 +692,7 @@ fn unexpected_status(label: &str, status: u16) -> AccountError {
 impl RisuAccountImport {
     pub async fn prepare(self: &Arc<Self>, new_token: String, id: Option<String>) -> Result<Value, AccountError> {
         let abort = Arc::new(AtomicBool::new(false));
-        let current = {
+        {
             let mut inner = self.inner.lock().await;
             if inner.cancelling || matches!(inner.state.as_str(), "preparing" | "downloading" | "applying") {
                 return Err(AccountError::new(
@@ -725,7 +728,6 @@ impl RisuAccountImport {
         if let Some(preparing) = self.inner.lock().await.preparing.as_mut() {
             preparing.handle = Some(handle);
         }
-        let _ = current;
         Ok(json!({ "ok": true }))
     }
 
@@ -881,7 +883,7 @@ impl RisuAccountImport {
             .blocking_lock()
             .preparing
             .as_ref()
-            .map(|p| p.progress.clone())
+            .map(|p| p.progress)
             .unwrap_or(Progress { done: 0, total: None, bytes: 0, phase: Some("database") });
         let mut progress = base;
         let db = {
@@ -1118,7 +1120,7 @@ impl RisuAccountImport {
             job.phase = Some("cold".to_string());
             let mut ordered = job.cold.clone();
             // Plugin storage items first: the index names the other ids.
-            ordered.sort_by(|a, b| job.plugin_cold.contains(b).cmp(&job.plugin_cold.contains(a)));
+            ordered.sort_by_key(|id| std::cmp::Reverse(job.plugin_cold.contains(id)));
             ordered
         };
         let mut seen: HashSet<String> = queue.iter().cloned().collect();
@@ -1160,8 +1162,7 @@ impl RisuAccountImport {
                     }
                 }
             }
-            if item.is_some() {
-                let item = item.as_ref().unwrap();
+            if let Some(item) = item.as_ref() {
                 let refs = list_plugin_index_cold_keys(item);
                 let character = item.get("character").cloned();
                 let mut inner = self.inner.blocking_lock();

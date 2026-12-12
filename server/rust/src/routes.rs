@@ -2025,9 +2025,7 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
         assets = state.db.kv_list_with_sizes("assets/").unwrap_or_default();
         let now = now_ms();
         asset_victims = assets
-            .iter()
-            .cloned()
-            .filter(|(key, _)| {
+            .iter().filter(|&(key, _)| {
                 let bn = stats_basename(&json!(key)).unwrap_or_default();
                 if uncleanable.contains(&bn) {
                     return false;
@@ -2039,7 +2037,7 @@ fn compute_asset_sweep(state: &AppState, include_assets: bool, asset_grace_ms: u
                     }
                 }
                 true
-            })
+            }).cloned()
             .collect();
     } else {
         if let Err(fail) = load_db_cache_if_missing(state) {
@@ -2589,7 +2587,7 @@ async fn db_snapshot_limits_put_route(State(state): State<Arc<AppState>>, header
     let max_bytes = raw_bytes as i64;
     let _ = state.db.kv_set(SNAPSHOT_LIMIT_COUNT_KEY, max_count.to_string().as_bytes());
     let _ = state.db.kv_set(SNAPSHOT_LIMIT_BYTES_KEY, max_bytes.to_string().as_bytes());
-    let removed = state.db.trim_snapshots_to_limits().unwrap_or((0, 0)).1 as usize;
+    let removed = state.db.trim_snapshots_to_limits().unwrap_or((0, 0)).1;
     let usage = snapshot_usage(&state);
     Json(json!({ "maxCount": max_count, "maxBytes": max_bytes, "currentCount": usage.0, "currentBytes": usage.1, "logicalBytes": usage.2, "removed": removed })).into_response()
 }
@@ -2951,7 +2949,7 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     let Ok(stat) = std::fs::metadata(&path) else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
-    let required = stat.len() as u64 * 2;
+    let required = stat.len() * 2;
     let (ok, free) = check_disk_space(&state.save_dir, required);
     if !ok {
         return err_json_with(StatusCode::INSUFFICIENT_STORAGE, "Insufficient disk space", json!({ "available": free, "required": required }));
@@ -3535,7 +3533,7 @@ async fn character_archive_route(State(state): State<Arc<AppState>>, headers: He
     // server.cjs writeArchiveRow leaves fullChatStore alone: the next persist
     // rebuilds it from the database and the character drops out there.
     let result = write_archive_row(&state, &db, &cha_id, accept_lost_chats);
-    archive_result_response(result.map(|v| v.clone()))
+    archive_result_response(result)
 }
 
 async fn character_archive_batch_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -3609,7 +3607,7 @@ async fn character_activate_route(State(state): State<Arc<AppState>>, headers: H
         return err_json_with(StatusCode::CONFLICT, "Character is already active", json!({ "code": "ARCHIVE_ALREADY_ACTIVE" }));
     }
     let requested = body.get("archivedAt").and_then(crate::hash::as_i64);
-    let stub_archived = archived_stubs_of(&db).into_iter().find(|s| s.cha_id == cha_id).and_then(|s| Some(s.archived_at));
+    let stub_archived = archived_stubs_of(&db).into_iter().find(|s| s.cha_id == cha_id).map(|s| s.archived_at);
     let archived_at = requested.or(stub_archived);
     let Some(archived_at) = archived_at.filter(|v| *v > 0) else {
         return err_json_with(StatusCode::NOT_FOUND, "Character is not deactivated", json!({ "code": "ARCHIVE_PAYLOAD_MISSING" }));
@@ -3843,7 +3841,7 @@ async fn self_update_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     let state3 = state.clone();
     tokio::spawn(async move {
         send(json!({ "step": "checking", "progress": 0, "message": "Checking for updates..." })).await;
-        let resp = state2.client.get(&update_check_url()).send().await;
+        let resp = state2.client.get(update_check_url()).send().await;
         let info: Value = match resp { Ok(r) => r.json::<Value>().await.ok(), Err(_) => None }.unwrap_or(Value::Null);
         if info.get("hasUpdate").and_then(|v| v.as_bool()) != Some(true) {
             send(json!({ "step": "done", "progress": 100, "message": "Already up to date." })).await;
@@ -3867,7 +3865,7 @@ async fn self_update_route(State(state): State<Arc<AppState>>, headers: HeaderMa
                         let Ok(chunk) = chunk else { return false };
                         downloaded += chunk.len() as u64;
                         buffer.extend_from_slice(&chunk);
-                        let pct = if total > 0 { (downloaded * 60 / total).min(60) as u64 } else { 30 };
+                        let pct = (downloaded * 60).checked_div(total).map_or(30, |v| v.min(60));
                         let _ = tx2.send(format!("{}\n", serde_json::to_string(&json!({ "step": "downloading", "progress": pct, "message": "Downloading..." })).unwrap())).await;
                     }
                     let _ = state4;

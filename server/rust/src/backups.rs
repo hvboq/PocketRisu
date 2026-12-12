@@ -93,7 +93,7 @@ pub fn parse_inlay_sidecar_backup_name(name: &str) -> Option<String> {
 }
 
 pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
-    if name.as_bytes().len() > BACKUP_ENTRY_NAME_MAX_BYTES {
+    if name.len() > BACKUP_ENTRY_NAME_MAX_BYTES {
         return Err(format!("Backup entry name too long: {}", &name[..64.min(name.len())]));
     }
     if name == "database.risudat" {
@@ -104,7 +104,7 @@ pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
     }
     if name.starts_with("assets/") {
         let basename = name.rsplit('/').next().unwrap();
-        if is_invalid_backup_path_segment(basename) || basename != name.split('/').last().unwrap() {
+        if is_invalid_backup_path_segment(basename) || basename != name.split('/').next_back().unwrap() {
             return Err(format!("Invalid asset backup entry name: {name}"));
         }
         return Ok(basename.to_string());
@@ -129,9 +129,11 @@ pub fn resolve_backup_storage_key(name: &str) -> Result<String, String> {
     Ok(format!("assets/{name}"))
 }
 
+type ParsedBackupChunk = (Vec<(String, Vec<u8>)>, Vec<u8>);
+
 /// parseBackupChunk: walk framed entries, returning consumed length and
 /// calling out per entry. Returns (entries, leftover).
-pub fn parse_backup_chunk(buffer: &[u8], on_entry: &mut impl FnMut(String, &[u8]) -> Result<(), String>) -> Result<(Vec<(String, Vec<u8>)>, Vec<u8>), String> {
+pub fn parse_backup_chunk(buffer: &[u8], on_entry: &mut impl FnMut(String, &[u8]) -> Result<(), String>) -> Result<ParsedBackupChunk, String> {
     let mut offset = 0usize;
     let mut entries = Vec::new();
     while offset + 4 <= buffer.len() {
@@ -619,8 +621,10 @@ pub async fn export_backup_route(State(state): State<Arc<AppState>>, headers: He
             state.sessions.blocking_entries().into_iter().any(|s| s.token == token && s.expires_at > now)
         })
         .unwrap_or(false);
-    if ok.is_err() && !cookie_ok {
-        return ok.unwrap_err().into_response();
+    if let Err(err) = ok {
+        if !cookie_ok {
+            return err.into_response();
+        }
     }
     // Flush pending patches so the export carries the latest database.
     let _ = crate::routes::flush_pending_db_pub(&state);
@@ -1037,7 +1041,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(hb_ms)).await;
                 if hb.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                let _ = ptx_h.send(format!("{{\"type\":\"heartbeat\"}}\n"));
+                let _ = ptx_h.send("{\"type\":\"heartbeat\"}\n".to_string());
             }
         });
         let stall_ms = upload_stall_ms();
@@ -1070,7 +1074,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
             drop(ptx);
             let _ = ticker.await;
             let mut res = Response::new(axum::body::Body::from_stream(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(|b| Ok::<_, std::io::Error>(b)),
+                tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
             ));
             res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
             if stalled {
@@ -1088,7 +1092,7 @@ pub async fn import_route(State(state): State<Arc<AppState>>, headers: HeaderMap
         drop(ptx);
         let _ = ticker.await;
         let mut res = Response::new(axum::body::Body::from_stream(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(|b| Ok::<_, std::io::Error>(b)),
+            tokio_stream::wrappers::UnboundedReceiverStream::new(prx).map(|line| line.into_bytes()).map(Ok::<_, std::io::Error>),
         ));
         res.headers_mut().insert("content-type", HeaderValue::from_static("application/x-ndjson; charset=utf-8"));
         return res.into_response();

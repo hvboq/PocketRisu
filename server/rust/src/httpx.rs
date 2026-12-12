@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn hex_roundtrip() {
         assert_eq!(string_to_hex("database/database.bin"), DB_HEX_KEY);
-        assert_eq!(hex_to_string(&DB_HEX_KEY).unwrap(), "database/database.bin");
+        assert_eq!(hex_to_string(DB_HEX_KEY).unwrap(), "database/database.bin");
         assert!(is_hex("abcDEF01"));
         assert!(!is_hex("abcz"));
         assert_eq!(normalize_file_path_header(Some(" AbC ")).unwrap(), "abc");

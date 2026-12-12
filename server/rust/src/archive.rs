@@ -333,7 +333,7 @@ pub fn restore_unmerged_archived_chats(state: &crate::state::AppState, full_db: 
             .filter_map(|key| parse_archive_row_key(key, ARCHIVE_PREFIX))
             .filter(|row| row.cha_id == cha_id)
             .collect();
-        rows.sort_by(|a, b| b.archived_at.cmp(&a.archived_at));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.archived_at));
         if rows.is_empty() {
             continue;
         }
@@ -633,7 +633,7 @@ pub fn purge_orphan_archive_rows(db: &Db, db_obj: &Value) -> Value {
 pub fn stats_basename(s: &Value) -> Option<String> {
     let text = s.as_str()?;
     let text = text.replace('\\', "/");
-    text.split('/').last().filter(|b| !b.is_empty()).map(str::to_string)
+    text.split('/').next_back().filter(|b| !b.is_empty()).map(str::to_string)
 }
 
 fn extract_asset_refs_from_text(value: &Value) -> Vec<String> {
@@ -807,7 +807,7 @@ pub fn add_archived_character_refs(uncleanable: &mut Vec<String>, db: &Db, db_ob
         if referenced.contains(&row_id) {
             let has_payload = db.kv_size(&archive_key(&cha_id, archived_at)).unwrap_or(0) > 0;
             if !has_payload {
-                return Err(format!("deactivated character payload missing: {}", meta.get("name").and_then(|v| v.as_str()).unwrap_or(&row_id).to_string()));
+                return Err(format!("deactivated character payload missing: {}", meta.get("name").and_then(|v| v.as_str()).unwrap_or(&row_id)));
             }
         }
         for ref_ in meta.get("assetRefs").and_then(|a| a.as_array()).unwrap_or(&Vec::new()) {

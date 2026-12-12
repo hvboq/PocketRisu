@@ -190,11 +190,10 @@ pub fn resolve_inlay_file_path(save_dir: &Path, id: &str) -> Option<PathBuf> {
     let prefix = format!("{id}.");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && name != format!("{id}.meta.json") {
-            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        if name.starts_with(&prefix) && name != format!("{id}.meta.json")
+            && entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
                 return Some(entry.path());
             }
-        }
     }
     None
 }

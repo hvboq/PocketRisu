@@ -383,7 +383,7 @@ impl RequestLogs {
         let mut rows = stmt.query(rusqlite::params_from_iter(params.into_iter().chain(std::iter::once(limit.into())))).unwrap();
         let mut out = Vec::new();
         while let Ok(Some(row)) = rows.next() {
-            out.push(row_to_value(&row, with_bodies));
+            out.push(row_to_value(row, with_bodies));
         }
         json!(out)
     }
@@ -403,7 +403,7 @@ impl RequestLogs {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT * FROM requests WHERE id = ?").ok()?;
         let mut rows = stmt.query(params![id]).ok()?;
-        rows.next().ok().and_then(|r| r).map(|row| row_to_value(&row, true))
+        rows.next().ok().and_then(|r| r).map(|row| row_to_value(row, true))
     }
 
     pub fn clear(&self) -> rusqlite::Result<()> {

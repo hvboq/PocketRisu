@@ -199,6 +199,7 @@ fn assert_items(items: &Value) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_and_validate_row(
     manifest_id: &str,
     format_version: i64,
@@ -630,7 +631,7 @@ impl ManifestStore {
             } else if op_type == "rename" {
                 let name = operation.get("name").and_then(|v| v.as_str()).ok_or_else(|| StoreError(format!("Invalid rename operation at index: {index}")))?;
                 if let Some(tuple) = next[index].as_array_mut() {
-                    if tuple.len() > 0 {
+                    if !tuple.is_empty() {
                         tuple[0] = Value::String(name.to_string());
                     }
                 }

@@ -335,7 +335,7 @@ pub fn count_logs(store: &LogStore, filter: &LogFilter) -> i64 {
     let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
     let conn = store.conn.lock().unwrap();
     let sql = format!("SELECT COUNT(*) FROM logs {where_sql}");
-    conn.query_row(&sql, rusqlite::params_from_iter(params.into_iter()), |r| r.get(0)).unwrap_or(0)
+    conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0)).unwrap_or(0)
 }
 
 pub fn server_platform_label() -> String {
@@ -372,7 +372,7 @@ impl ServerLogger {
             level: level.into(),
             origin: "server".into(),
             message: mask_sensitive(message),
-            description: description.map(|d| mask_sensitive(d)),
+            description: description.map(mask_sensitive),
             source: Some("server".into()),
             count: 1,
             platform: Some(self.platform.clone()),

@@ -34,7 +34,7 @@ const PENDING_SEND_WINDOW_MS: u64 = 30_000;
 
 pub fn normalize_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     match timeout_ms {
-        Some(v) if v.is_finite() && v > 0.0 => std::cmp::min(MODEL_JOB_MAX_TIMEOUT_MS, std::cmp::max(1, v.floor() as u64)),
+        Some(v) if v.is_finite() && v > 0.0 => (v.floor() as u64).clamp(1, MODEL_JOB_MAX_TIMEOUT_MS),
         _ => MODEL_JOB_DEFAULT_TIMEOUT_MS,
     }
 }
@@ -297,6 +297,7 @@ pub fn create_job(state: &AppState, args: &CreateJobArgs) -> CreateJobResult {
     CreateJobResult { status: StatusCode::OK, body: json!({ "jobId": job_id }), job_id: Some(job_id) }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_run_job(state: Arc<AppState>, handle: Arc<ModelJobHandle>, job_id: String, target: String, method: String, headers: Vec<(String, String)>, body: Option<String>, timeout_ms: u64) {
     let state = state.clone();
     let handle2 = handle.clone();
@@ -309,6 +310,7 @@ pub fn spawn_run_job(state: Arc<AppState>, handle: Arc<ModelJobHandle>, job_id: 
     *slot = Some(task.abort_handle());
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_job(
     state: &AppState,
     handle: &ModelJobHandle,
@@ -429,7 +431,7 @@ pub fn delete_job(state: &AppState, job_id: &str) -> (StatusCode, Value) {
     let Some(status) = running else {
         return (StatusCode::NOT_FOUND, json!({ "error": "Job not found" }));
     };
-    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(&job_id[..]).cloned();
+    let handle = state.model_jobs.map.lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned();
     let active = handle;
     if let Some(handle) = active {
         if let Some(abort) = handle.abort.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -486,7 +488,7 @@ pub async fn stream_job(state: Arc<AppState>, job_id: String) -> Response {
         }
     }
     let headers = job_headers(&state, &job, None);
-    let body = Body::from_stream(journal_stream(state.clone(), job_id.clone()).map(|b| Ok::<_, std::io::Error>(b)));
+    let body = Body::from_stream(journal_stream(state.clone(), job_id.clone()).map(Ok::<_, std::io::Error>));
     let mut out = Response::new(body);
     *out.status_mut() = StatusCode::OK;
     *out.headers_mut() = headers;
@@ -561,10 +563,7 @@ pub async fn create_model_job_route(State(state): State<Arc<AppState>>, headers:
         streaming: body.get("streaming").and_then(|v| v.as_bool()).unwrap_or(false),
         timeout_ms: body.get("timeoutMs").and_then(|v| v.as_f64()),
     };
-    match auth {
-        Err(fail) => return (fail.status, Json(fail.body)).into_response(),
-        Ok(_) => {}
-    }
+    if let Err(fail) = auth { return (fail.status, Json(fail.body)).into_response() }
     let result = create_job(&state, &args);
     if result.job_id.is_some() {
         let job_id = result.job_id.clone().unwrap();

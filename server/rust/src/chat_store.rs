@@ -298,7 +298,7 @@ impl ChatStore {
                     .chars
                     .get_or_insert_with(IndexMap::new)
                     .entry(cha_id)
-                    .or_insert_with(IndexMap::new)
+                    .or_default()
                     .insert(chat_id, body);
             }
         }
@@ -338,7 +338,7 @@ impl ChatStore {
             .chars
             .get_or_insert_with(IndexMap::new)
             .entry(cha_id.to_string())
-            .or_insert_with(IndexMap::new)
+            .or_default()
             .insert(chat_id.to_string(), chat);
     }
 
@@ -400,6 +400,12 @@ impl ChatStore {
     pub fn reported_once(&self, cha_id: &str, chat_id: &str) -> bool {
         let mut inner = lock(&self.inner);
         inner.reported.insert((cha_id.to_string(), chat_id.to_string()))
+    }
+}
+
+impl Default for ChatStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -18,7 +18,7 @@ pub fn calculate_hash(node: &Value) -> u32 {
         Value::Bool(b) => SEED_BOOLEAN.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(if *b { 1 } else { 0 }),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                if i >= -2_147_483_648 && i <= 2_147_483_647 {
+                if (-2_147_483_648..=2_147_483_647).contains(&i) {
                     return SEED_NUMBER.wrapping_mul(PRIME_MULTIPLIER).wrapping_add(i as u32);
                 }
             } else if let Some(u) = n.as_u64() {
@@ -136,7 +136,7 @@ pub fn canon(v: &Value) -> String {
         Value::Number(n) => {
             let f = n.as_f64().unwrap();
             if f.is_finite() {
-                json_number_to_string(n).into()
+                json_number_to_string(n)
             } else {
                 "null".into()
             }

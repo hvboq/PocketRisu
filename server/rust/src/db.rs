@@ -61,8 +61,8 @@ fn backup_interval_ms() -> u64 {
 /// chunkStore.cjs GEAR: GEAR[i] = imul(i + 1, 2654435761) >>> 0.
 fn gear_table() -> [u32; 256] {
     let mut table = [0u32; 256];
-    for i in 0..256 {
-        table[i] = ((i as u32) + 1).wrapping_mul(2654435761);
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = ((i as u32) + 1).wrapping_mul(2654435761);
     }
     table
 }
@@ -536,7 +536,7 @@ impl Db {
 
     /// gc: reclaim unreferenced chunks. Returns the number deleted.
     pub fn gc_chunks(&self) -> rusqlite::Result<usize> {
-        self.with(|c| gc_chunks_tx(c))
+        self.with(gc_chunks_tx)
     }
 
     /// Bytes the next gc would reclaim right now.
@@ -608,7 +608,7 @@ impl Db {
         let mut entries: Vec<(String, usize, i64)> = Vec::new();
         for key in self.list_snapshot_keys() {
             let size = self.snapshot_cost(&key).unwrap_or(0)
-                + crate::plugin_storage::PluginStorage::snapshot_bytes(self, &snapshot_id_of(&key)) as usize;
+                + crate::plugin_storage::PluginStorage::snapshot_bytes(self, &snapshot_id_of(&key));
             let ts = snapshot_stamp_of(&key).unwrap_or(0) as i64;
             entries.push((key, size, ts));
         }
@@ -710,7 +710,7 @@ mod tests {
             .with(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(data)),0) FROM chunks", [], |r| Ok((r.get(0)?, r.get(1)?))))
             .unwrap();
         assert!(count > 1 && bytes == big.len() as i64);
-        assert!(db.is_db_blob_chunked().unwrap() == false);
+        assert!(!db.is_db_blob_chunked().unwrap());
         db.kv_set("database/database.bin", &big).unwrap();
         assert!(db.is_db_blob_chunked().unwrap());
         assert_eq!(db.kv_size("database/database.bin").unwrap(), big.len());

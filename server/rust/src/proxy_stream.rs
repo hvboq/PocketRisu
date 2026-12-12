@@ -346,8 +346,8 @@ pub async fn reverse_proxy(
     let resp = match req.send().await {
         Ok(resp) => resp,
         Err(err) => {
-            let message = if err.is_timeout() && timeout_ms.is_some() {
-                format!("Proxy request timed out after {}ms", timeout_ms.unwrap())
+            let message = if let (true, Some(ms)) = (err.is_timeout(), timeout_ms) {
+                format!("Proxy request timed out after {ms}ms")
             } else if err.is_timeout() {
                 format!("Proxy upstream sent nothing for {idle_ms}ms")
             } else {
@@ -458,16 +458,14 @@ pub async fn sionyw_access_token(state: &AppState) -> Result<String, String> {
 
 pub fn normalize_proxy_stream_timeout_ms(timeout_ms: Option<f64>) -> u64 {
     match timeout_ms {
-        Some(v) if v.is_finite() && v > 0.0 => std::cmp::min(PROXY_STREAM_MAX_TIMEOUT_MS, std::cmp::max(1, v.floor() as u64)),
+        Some(v) if v.is_finite() && v > 0.0 => (v.floor() as u64).clamp(1, PROXY_STREAM_MAX_TIMEOUT_MS),
         _ => PROXY_STREAM_DEFAULT_TIMEOUT_MS,
     }
 }
 
 pub fn normalize_heartbeat_sec(heartbeat_sec: Option<f64>) -> u64 {
     match heartbeat_sec {
-        Some(v) if v.is_finite() => {
-            std::cmp::min(PROXY_STREAM_HEARTBEAT_MAX_SEC, std::cmp::max(PROXY_STREAM_HEARTBEAT_MIN_SEC, v.floor() as u64))
-        }
+        Some(v) if v.is_finite() => (v.floor() as u64).clamp(PROXY_STREAM_HEARTBEAT_MIN_SEC, PROXY_STREAM_HEARTBEAT_MAX_SEC),
         _ => PROXY_STREAM_DEFAULT_HEARTBEAT_SEC,
     }
 }

@@ -17,9 +17,9 @@ fn estimate(v: &Value) -> usize {
     match v {
         Value::Null => 1,
         Value::Bool(_) => 1,
-        Value::Number(n) => if n.is_f64() { 9 } else { 9 },
+        Value::Number(_) => 9,
         Value::String(s) => 1 + s.len() + s.len() / 8,
-        Value::Array(a) => 1 + a.iter().map(estimate).sum::<usize>() / 1,
+        Value::Array(a) => 1 + a.iter().map(estimate).sum::<usize>(),
         node if crate::hash::as_bin(node).is_some() => {
             let b = crate::hash::as_bin(node).unwrap();
             1 + b.len() + b.len() / 8
@@ -200,20 +200,20 @@ fn read_value(r: &mut Reader) -> Option<Value> {
         0xc0 => Some(Value::Null),
         0xc2 => Some(Value::Bool(false)),
         0xc3 => Some(Value::Bool(true)),
-        0xc4 | 0xc5 | 0xc6 => {
+        0xc4..=0xc6 => {
             let len = match t {
                 0xc4 => r.u8()? as usize,
                 0xc5 => r.bytes(2)? as usize,
                 _ => r.bytes(4)? as usize,
             };
             let s = r.take(len)?;
-            Some(crate::hash::bin_value(&s))
+            Some(crate::hash::bin_value(s))
         }
         0xca => Some(Value::Number(serde_json::Number::from_f64(f32::from_be_bytes(read_arr::<4>(r)?) as f64).unwrap_or(serde_json::Number::from(0)))),
         0xcb => Some(Value::Number(serde_json::Number::from_f64(f64::from_be_bytes(read_arr::<8>(r)?)).unwrap_or(serde_json::Number::from(0)))),
         0xcc => Some(Value::Number(u64::from(r.u8()?).into())),
-        0xcd => Some(Value::Number(u64::from(r.bytes(2)?).into())),
-        0xce => Some(Value::Number(u64::from(r.bytes(4)?).into())),
+        0xcd => Some(Value::Number(r.bytes(2)?.into())),
+        0xce => Some(Value::Number(r.bytes(4)?.into())),
         0xcf => Some(Value::Number(r.bytes(8)?.into())),
         0xd0 => Some(Value::Number(serde_json::Number::from(r.u8()? as i8 as i64))),
         0xd1 => {
@@ -233,13 +233,13 @@ fn read_value(r: &mut Reader) -> Option<Value> {
             let n = match t { 0xd4 => 1, 0xd5 => 2, 0xd6 => 4, 0xd7 => 8, _ => 16 };
             r.u8()?; // ext type
             let s = r.take(n)?;
-            Some(crate::hash::bin_value(&s))
+            Some(crate::hash::bin_value(s))
         }
         0xc7..=0xc9 => {
             let len = match t { 0xc7 => r.u8()? as usize, 0xc8 => r.bytes(2)? as usize, _ => r.bytes(4)? as usize };
             r.u8()?; // ext type
             let s = r.take(len)?;
-            Some(crate::hash::bin_value(&s))
+            Some(crate::hash::bin_value(s))
         }
         0xd9 => {
             let len = r.u8()? as usize;
@@ -269,12 +269,12 @@ fn read_value(r: &mut Reader) -> Option<Value> {
             let len = r.bytes(4)? as usize;
             read_map(r, len)
         }
-        t if t >= 0xa0 && t <= 0xbf => {
+        t if (0xa0..=0xbf).contains(&t) => {
             let len = (t & 0x1f) as usize;
             read_str(r, len)
         }
-        t if t >= 0x90 && t <= 0x9f => read_array(r, (t & 0x0f) as usize),
-        t if t >= 0x80 && t <= 0x8f => read_map(r, (t & 0x0f) as usize),
+        t if (0x90..=0x9f).contains(&t) => read_array(r, (t & 0x0f) as usize),
+        t if (0x80..=0x8f).contains(&t) => read_map(r, (t & 0x0f) as usize),
         t if t <= 0x7f => Some(Value::Number(u64::from(t).into())),
         t if t >= 0xe0 => Some(Value::Number(i64::from(t as i8).into())),
         _ => None,

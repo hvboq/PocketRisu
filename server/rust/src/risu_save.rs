@@ -449,7 +449,6 @@ pub fn encode_risu_save_legacy(value: &Value) -> Vec<u8> {
 }
 
 pub fn encode_risu_save_compressed(value: &Value) -> Vec<u8> {
-    let value = value;
     let encoded = msgpack::encode(value);
     let compressed = compress_zlib(&encoded);
     let mut out = Vec::with_capacity(11 + compressed.len());
@@ -500,11 +499,6 @@ pub fn decode_with_remotes(db: &SharedDb, data: &[u8]) -> Result<Value, String> 
         db.kv_get(&key)
     };
     decode_risu_save_with(data, Some(&mut resolve), &mut on_block_error)
-}
-
-pub fn use_futures_util() {
-    let _ = futures_util::future::ready(());
-
 }
 
 #[cfg(test)]

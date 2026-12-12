@@ -242,11 +242,11 @@ fn child_mut<'a>(node: &'a mut Value, token: &str) -> Result<&'a mut Value, Stri
                 .map_err(|_| format!("invalid array index: {token}"))?;
             items
                 .get_mut(idx)
-                .ok_or_else(|| format!("array index out of range: {idx}").into())
+                .ok_or_else(|| format!("array index out of range: {idx}"))
         }
         Value::Object(map) => map
             .get_mut(token)
-            .ok_or_else(|| format!("object member does not exist: {token}").into()),
+            .ok_or_else(|| format!("object member does not exist: {token}")),
         _ => Err("cannot descend into scalar".into()),
     }
 }
