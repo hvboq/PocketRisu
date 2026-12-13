@@ -39,4 +39,4 @@ image = { version = "0.25", default-features = false, features = ["webp", "png",
 fs4 = "1.1"
 if-addrs = "0.14"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rand = "0.8"
+rand = "0.10"
