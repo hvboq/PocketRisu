@@ -168,7 +168,7 @@ jobs:
       packages: write
     steps:
       - name: Delete orphaned untagged versions
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const owner = context.repo.owner;
