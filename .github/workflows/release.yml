@@ -126,7 +126,7 @@ jobs:
         if: matrix.platform == 'win'
         shell: bash
         run: |
-          NODE_VERSION="24.14.1"
+          NODE_VERSION="24.24.0"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip" -o node.zip
           unzip -q node.zip
@@ -136,7 +136,7 @@ jobs:
         if: matrix.platform == 'linux'
         shell: bash
         run: |
-          NODE_VERSION="24.14.1"
+          NODE_VERSION="24.24.0"
           NODE_ARCH="${{ matrix.arch }}"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o node.tar.xz
@@ -148,7 +148,7 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: |
-          NODE_VERSION="24.14.1"
+          NODE_VERSION="24.24.0"
           mkdir -p portable/bin
           curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-darwin-arm64.tar.gz" -o node.tar.gz
           tar -xzf node.tar.gz
