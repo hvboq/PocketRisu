@@ -44,10 +44,19 @@ const realHttpsRequest = https.request.bind(https)
 https.request = (options, cb) => {
     if (options && options.host === HUB_PUBLIC_IP && options.servername === 'sv.risuai.xyz') {
         const req = new EventEmitter()
-        req.write = () => true
+        const bodyChunks = []
+        req.write = (chunk) => {
+            if (chunk !== undefined && chunk !== null) {
+                bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            }
+            return true
+        }
         req.setTimeout = () => req
         req.destroy = () => req
-        req.end = () => {
+        req.end = (chunk) => {
+            if (chunk !== undefined && chunk !== null) {
+                bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+            }
             const url = new URL(options.path || '/', 'https://sv.risuai.xyz')
             const lowerHeaders = {}
             for (const [k, v] of Object.entries(options.headers || {})) {
@@ -57,7 +66,16 @@ https.request = (options, cb) => {
             if (url.pathname === '/echo') {
                 res.statusCode = 200
                 res.headers = { 'content-type': 'application/json' }
-                res.end(JSON.stringify({ path: url.pathname, headers: lowerHeaders }))
+                res.end(JSON.stringify({
+                    path: url.pathname,
+                    search: url.search,
+                    body: Buffer.concat(bodyChunks).toString('base64'),
+                    headers: lowerHeaders,
+                }))
+            } else if (url.pathname === '/') {
+                res.statusCode = 200
+                res.headers = { 'content-type': 'text/plain' }
+                res.end('root')
             } else if (url.pathname === '/redirect-out') {
                 res.statusCode = 302
                 res.headers = { location: process.env.FAKE_HUB_OUTSIDE_URL }
@@ -178,6 +196,25 @@ afterAll(async () => {
 })
 
 describe('/hub-proxy', () => {
+    it('preserves the original query and forwards JSON, text and binary bodies', async () => {
+        for (const [contentType, body] of [
+            ['application/json', Buffer.from('{"message":"hello"}')],
+            ['text/plain', Buffer.from('hello')],
+            ['application/octet-stream', Buffer.from([0, 255, 1, 128])],
+        ] as const) {
+            const res = await fetch(`${base}/hub-proxy/echo?a=%2F&a=two`, {
+                method: 'POST', headers: { 'content-type': contentType }, body,
+            })
+            expect(res.status).toBe(200)
+            const forwarded = await res.json()
+            expect(forwarded.search).toBe('?a=%2F&a=two')
+            expect(forwarded.body).toBe(body.toString('base64'))
+        }
+        const root = await fetch(`${base}/hub-proxy/`)
+        expect(root.status).toBe(200)
+        expect(await root.text()).toBe('root')
+    })
+
     it('ignores x-risu-node-path and only fetches the hub', async () => {
         const res = await fetch(`${base}/hub-proxy/echo`, {
             headers: { 'x-risu-node-path': encodeURIComponent(outsideURL) },
