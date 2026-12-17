@@ -3,14 +3,15 @@
 FROM node:24-slim AS base
 WORKDIR /app
 ENV PNPM_HOME="/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
-# Copy dependency-related file
+ENV PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
+
+COPY --from=ghcr.io/pnpm/pnpm:12.29.0 /opt/pnpm /opt/pnpm
+RUN for bin in pnpm pn pnpx pnx; do ln -s "/opt/pnpm/$bin" "/usr/local/bin/$bin"; done
+
+# Copy dependency-related files
 COPY package.json .
 COPY pnpm-lock.yaml .
-COPY .npmrc .
-
-RUN corepack enable
-RUN corepack install --global pnpm@10.34.1
+COPY pnpm-workspace.yaml .
 
 # ------------------------------------------------------------------------------------------
 
@@ -28,8 +29,9 @@ COPY scripts/portable ./scripts/portable
 COPY scripts/updater.cjs ./scripts/updater.cjs
 RUN node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check \
     && diff -q --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json \
+    && diff -q --strip-trailing-cr /tmp/server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml \
     && mkdir server-deps \
-    && cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml server-deps/
+    && cp scripts/portable/server-deps/package.json scripts/portable/server-deps/pnpm-lock.yaml scripts/portable/server-deps/pnpm-workspace.yaml server-deps/
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install --prod --frozen-lockfile
 
 # ------------------------------------------------------------------------------------------
