@@ -276,4 +276,26 @@ describe('/hub-proxy', () => {
         expect(imdsRes.status).toBe(400)
         expect(outsideHits).toBe(0)
     })
+
+    it('rate-limits GET and POST /hub-proxy requests without failing on X-Forwarded-For', async () => {
+        const getRes = await fetch(`${base}/hub-proxy/echo`, {
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+        })
+        expect(getRes.status).toBe(200)
+        expect(getRes.headers.get('ratelimit-limit')).toBe('300')
+        const remainingAfterGet = Number(getRes.headers.get('ratelimit-remaining'))
+        expect(Number.isFinite(remainingAfterGet)).toBe(true)
+
+        const postRes = await fetch(`${base}/hub-proxy/echo`, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-forwarded-for': '203.0.113.10',
+            },
+            body: '{}',
+        })
+        expect(postRes.status).toBe(200)
+        expect(postRes.headers.get('ratelimit-limit')).toBe('300')
+        expect(Number(postRes.headers.get('ratelimit-remaining'))).toBe(remainingAfterGet - 1)
+    })
 })
