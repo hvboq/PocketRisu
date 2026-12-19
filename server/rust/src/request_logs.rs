@@ -85,9 +85,7 @@ fn to_int(value: Option<&Value>) -> Option<i64> {
 }
 
 fn day_key(timestamp: u64) -> String {
-    let when = std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp);
-    let local = chrono::DateTime::<chrono::Local>::from(when);
-    local.format("%Y-%m-%d").to_string()
+    crate::state::day_key_ms(timestamp)
 }
 
 pub struct NormalizedEntry {
@@ -730,5 +728,14 @@ mod tests {
 
         drop(logs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_key_matches_state_local_date_format() {
+        let ts = 1_766_145_000_000u64;
+        let key = day_key(ts);
+        assert_eq!(key, crate::state::day_key_ms(ts));
+        let re = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
+        assert!(re.is_match(&key), "unexpected request_logs day_key format: {key}");
     }
 }
