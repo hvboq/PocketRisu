@@ -65,7 +65,13 @@ function getCustomKeepEntryForMarker(markerFilename, label, rootDir = ROOT, onEr
             // Walk backwards to find the deepest existing ancestor
             let cur = abs;
             const tail = [];
+            const visited = new Set();
+            let hops = 0;
+            const MAX_HOPS = 40;
             while (true) {
+                if (visited.has(cur) || hops >= MAX_HOPS) return null;
+                visited.add(cur);
+                hops++;
                 try {
                     const st = fs.lstatSync(cur);
                     if (st.isSymbolicLink()) {
@@ -73,17 +79,18 @@ function getCustomKeepEntryForMarker(markerFilename, label, rootDir = ROOT, onEr
                         cur = path.resolve(path.dirname(cur), target);
                         continue;
                     }
-                    // Canonicalize the real directory
-                    return path.join(fs.realpathSync(path.dirname(cur)), ...tail.reverse());
+                    // Canonicalize: realpathSync(cur) + re-append tail
+                    return path.join(fs.realpathSync(cur), ...tail.reverse());
                 } catch {
                     if (cur === path.dirname(cur)) {
-                        return path.join(fs.realpathSync(path.dirname(cur)), ...tail.reverse());
+                        return path.join(fs.realpathSync(cur), ...tail.reverse());
                     }
                     tail.push(path.basename(cur));
                     cur = path.dirname(cur);
                 }
             }
         })();
+        if (realAbs === null) return null;
         // Check that the resolved real path is still inside rootDir
         const rel = path.relative(realRoot, realAbs);
         if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
@@ -103,6 +110,7 @@ function getCustomKeepEntryForMarker(markerFilename, label, rootDir = ROOT, onEr
         // Check the real path doesn't resolve into managed roots
         if (rel) {
             const realTop = rel.split(path.sep)[0];
+            if (realTop && realTop.toLowerCase() === 'save') return null;
             if (realTop && MANAGED_BACKUP_PATH_ROOTS.has(realTop.toLowerCase())) {
                 onError(`Custom ${label} directory is inside PocketRisu app files (${relLex}). Move it to a separate folder such as data/${label} before updating.`);
                 return null;

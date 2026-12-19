@@ -153,14 +153,11 @@ function isExternalProviderUrl(input: RequestInfo | URL): boolean {
     if (sameOrigin && parsed.origin === sameOrigin) {
         const path = parsed.pathname
         if (
+            path === '/api' ||
             path.startsWith('/api/') ||
             path.startsWith('/proxy') ||
             path.startsWith('/hub-proxy') ||
-            path.startsWith('/proxy-stream-jobs') ||
-            path === '/proxy' ||
-            path === '/proxy2' ||
-            path === '/hub-proxy' ||
-            path === '/proxy-stream-jobs'
+            path.startsWith('/proxy-stream-jobs')
         ) {
             return false
         }

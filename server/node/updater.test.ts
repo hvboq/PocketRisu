@@ -85,6 +85,29 @@ describe('scripts/updater.cjs (#113, #126)', () => {
         }
     })
 
+    it('rejects symlink loop returning null', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-loop-'))
+        try {
+            fs.mkdirSync(path.join(root, 'save'), { recursive: true })
+            const marker = path.join(root, 'save', '__inlay_path')
+            // Create a symlink that points to itself
+            const linkPath = path.join(root, 'loop-link')
+            let hasSymlink = false
+            try {
+                fs.symlinkSync(linkPath, linkPath)
+                hasSymlink = true
+            } catch {
+                // Windows may need admin for symlinks
+            }
+            if (hasSymlink) {
+                fs.writeFileSync(marker, path.join(linkPath, 'inlays'), 'utf-8')
+                expect(updater.getCustomInlayKeepEntry(root, () => { throw new Error('unexpected') })).toBeNull()
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
     it('rejects symlink inside root pointing to a managed folder or outside root', () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-sym-'))
         const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketrisu-updater-sym-out-'))

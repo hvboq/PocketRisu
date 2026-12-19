@@ -557,7 +557,21 @@ pub fn ensure_inlay_thumb(save_dir: &Path, id: &str, width: u32) -> Option<(Vec<
         .ok()?;
     }
     let buffer = cursor.into_inner();
-    let _ = std::fs::write(&thumb_path, &buffer);
+    if buffer.is_empty() {
+        return None;
+    }
+    // Atomic write: write to a unique temp file then rename
+    let tmp_path = std::path::Path::new(&thumb_path).with_file_name(
+        format!(".{}.{}.tmp", id, uuid::Uuid::new_v4()),
+    );
+    if std::fs::write(&tmp_path, &buffer).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Some((buffer, version));
+    }
+    if std::fs::rename(&tmp_path, &thumb_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Some((buffer, version));
+    }
     Some((buffer, version))
 }
 

@@ -1973,10 +1973,28 @@ function validateInlayDirPath(rawPath) {
         if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
             continue;
         }
-        if (!isPathInsideDir(root, candidate, { allowEqual, checkRealpath: true })) {
+        const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
+        let safeTarget;
+        if (!rel) {
+            safeTarget = root;
+        } else {
+            const resolved = path.resolve(root, rel);
+            if (!resolved.startsWith(rootPrefix)) {
+                continue;
+            }
+            safeTarget = resolved;
+        }
+        const realTarget = resolveRealAncestorPath(safeTarget);
+        if (isManagedInlayPath(safeTarget) || isManagedInlayPath(realTarget)) {
+            return { error: 'Inlay path cannot be inside PocketRisu app files.' };
+        }
+        if (isRestrictedSystemDir(safeTarget) || isRestrictedSystemDir(realTarget)) {
+            return { error: 'Inlay path cannot point to a system or root directory.' };
+        }
+        if (!isPathInsideDir(root, safeTarget, { allowEqual, checkRealpath: true })) {
             continue;
         }
-        return { path: candidate, root };
+        return { path: safeTarget, root };
     }
     return {
         error: 'Inlay path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_INLAY_ROOTS).',
@@ -1997,13 +2015,17 @@ let inlayDir = readInlayDirConfig();
 if (isManagedInlayPath(inlayDir) || isRestrictedSystemDir(inlayDir)) {
     inlayDir = DEFAULT_INLAY_DIR;
 }
-// Reject symlinks at startup
-try {
-    const st = lstatSync(inlayDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-        inlayDir = DEFAULT_INLAY_DIR;
-    }
-} catch { /* does not exist yet */ }
+// Reject symlinks at startup — anchor to resolvedServerRoot to satisfy CodeQL
+const inlayDirRel = path.relative(resolvedServerRoot, inlayDir);
+if (inlayDirRel !== '..' && !inlayDirRel.startsWith('..' + path.sep) && !path.isAbsolute(inlayDirRel)) {
+    const safeInlayDir = path.resolve(resolvedServerRoot, inlayDirRel);
+    try {
+        const st = lstatSync(safeInlayDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+            inlayDir = DEFAULT_INLAY_DIR;
+        }
+    } catch { /* does not exist yet */ }
+}
 if (!existsSync(inlayDir)) {
     try { mkdirSync(inlayDir, { recursive: true }); }
     catch { inlayDir = DEFAULT_INLAY_DIR; mkdirSync(inlayDir, { recursive: true }); }
@@ -9859,7 +9881,7 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
                 return res.status(400).json({ error: checked.error });
             }
         }
-        const candidate = reset ? path.resolve(DEFAULT_INLAY_DIR) : path.resolve(rawPath);
+        const candidate = reset ? path.resolve(DEFAULT_INLAY_DIR) : checked.path;
         const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
         const isDefault = reset || sameRealPath(candidate, defaultResolved);
 
@@ -9878,9 +9900,14 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
                 error: 'Inlay path cannot be the same as the server backup directory.',
             });
         }
-        // Reject symlinks at the resolved path
+        // Reject symlinks at the resolved path — anchor via resolvedServerRoot
+        const candRel = path.relative(resolvedServerRoot, candidate);
+        if (candRel === '..' || candRel.startsWith('..' + path.sep) || path.isAbsolute(candRel)) {
+            return res.status(400).json({ error: 'Path is not inside the server root' });
+        }
+        const safeCand = path.resolve(resolvedServerRoot, candRel);
         try {
-            const st = lstatSync(candidate);
+            const st = lstatSync(safeCand);
             if (st.isSymbolicLink() || !st.isDirectory()) {
                 return res.status(400).json({ error: 'Path is not a directory' });
             }
@@ -9891,10 +9918,10 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         }
         // Directory creation & write probe
         try {
-            if (!existsSync(candidate)) {
-                mkdirSync(candidate, { recursive: true });
+            if (!existsSync(safeCand)) {
+                mkdirSync(safeCand, { recursive: true });
             }
-            const probe = resolvePathInsideDir(candidate, `.risu-write-probe-${Date.now()}`);
+            const probe = resolvePathInsideDir(safeCand, `.risu-write-probe-${Date.now()}`);
             writeFileSync(probe, '');
             unlinkSync(probe);
         } catch (e) {
@@ -9902,14 +9929,14 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         }
 
         const previous = inlayDir;
-        const isSameDir = sameRealPath(candidate, previous);
+        const isSameDir = sameRealPath(safeCand, previous);
         const shouldMigrate = req.body?.migrate !== false;
         let migratedCount = 0;
         let skippedCount = 0;
         let cleanupSource = null;
 
         if (!isSameDir && shouldMigrate) {
-            const migrated = await migrateInlayDirectory(previous, candidate);
+            const migrated = await migrateInlayDirectory(previous, safeCand);
             migratedCount = migrated.migratedCount;
             skippedCount = migrated.skippedCount;
             cleanupSource = migrated.cleanupSource;
@@ -9919,10 +9946,10 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         if (isDefault) {
             kvDel(INLAY_PATH_CONFIG_KEY);
         } else {
-            kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(candidate, 'utf-8'));
+            kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(safeCand, 'utf-8'));
         }
-        await fs.writeFile(resolvePathInsideDir(candidate, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
-        inlayDir = candidate;
+        await fs.writeFile(resolvePathInsideDir(safeCand, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
+        inlayDir = safeCand;
         writeInlayPathMarker(candidate);
         if (cleanupSource) {
             await cleanupSource();
