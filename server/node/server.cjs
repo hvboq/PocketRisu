@@ -9875,13 +9875,18 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
             return res.status(400).json({ error: 'Path required' });
         }
         // Full validation BEFORE any KV mutation
-        if (!reset) {
+        let allowedRoot = path.dirname(path.resolve(DEFAULT_INLAY_DIR));
+        let candidate;
+        if (reset) {
+            candidate = path.resolve(DEFAULT_INLAY_DIR);
+        } else {
             const checked = validateInlayDirPath(rawPath);
             if (checked.error) {
                 return res.status(400).json({ error: checked.error });
             }
+            allowedRoot = checked.root;
+            candidate = checked.path;
         }
-        const candidate = reset ? path.resolve(DEFAULT_INLAY_DIR) : checked.path;
         const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
         const isDefault = reset || sameRealPath(candidate, defaultResolved);
 
@@ -9900,12 +9905,12 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
                 error: 'Inlay path cannot be the same as the server backup directory.',
             });
         }
-        // Reject symlinks at the resolved path — anchor via resolvedServerRoot
-        const candRel = path.relative(resolvedServerRoot, candidate);
+        // Reject symlinks at the resolved path — anchor via allowlisted root (preserves POCKETRISU_ALLOWED_INLAY_ROOTS and satisfies CodeQL)
+        const candRel = path.relative(allowedRoot, candidate);
         if (candRel === '..' || candRel.startsWith('..' + path.sep) || path.isAbsolute(candRel)) {
-            return res.status(400).json({ error: 'Path is not inside the server root' });
+            return res.status(400).json({ error: 'Path is not inside an allowed inlay root' });
         }
-        const safeCand = path.resolve(resolvedServerRoot, candRel);
+        const safeCand = candRel ? path.resolve(allowedRoot, candRel) : allowedRoot;
         try {
             const st = lstatSync(safeCand);
             if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -9950,7 +9955,7 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         }
         await fs.writeFile(resolvePathInsideDir(safeCand, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
         inlayDir = safeCand;
-        writeInlayPathMarker(candidate);
+        writeInlayPathMarker(safeCand);
         if (cleanupSource) {
             await cleanupSource();
         }
