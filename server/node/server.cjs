@@ -7,7 +7,7 @@ const net = require('net');
 const compression = require('compression');
 const { messageFingerprints, prefixFingerprint } = require('./chatFingerprint.cjs');
 const htmlparser = require('node-html-parser');
-const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync } = require('fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync, lstatSync } = require('fs');
 const fs = require('fs/promises')
 const nodeCrypto = require('crypto')
 const zlib = require('zlib')
@@ -1667,6 +1667,24 @@ function getAllowedBackupRoots() {
     return roots;
 }
 
+function getAllowedInlayRoots() {
+    const roots = [resolvedServerRoot];
+    const extraRaw = process.env.POCKETRISU_ALLOWED_INLAY_ROOTS;
+    if (typeof extraRaw === 'string' && extraRaw.trim()) {
+        for (const entry of extraRaw.split(path.delimiter)) {
+            const trimmed = entry.trim();
+            if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) continue;
+            if (!path.isAbsolute(trimmed)) continue;
+            const resolved = path.resolve(trimmed);
+            if (isRestrictedSystemDir(resolved)) continue;
+            if (!roots.includes(resolved)) {
+                roots.push(resolved);
+            }
+        }
+    }
+    return roots;
+}
+
 let backupsDirFallbackToDefault = false;
 
 function isManagedBackupPath(absPath) {
@@ -1885,7 +1903,15 @@ function readInlayDirConfig() {
         if (!raw) return DEFAULT_INLAY_DIR;
         const text = Buffer.from(raw).toString('utf-8').trim();
         if (!text || hasUnsafePathChars(text) || !path.isAbsolute(text)) return DEFAULT_INLAY_DIR;
-        return path.resolve(text);
+        const checked = validateInlayDirPath(text);
+        if (checked.error) return DEFAULT_INLAY_DIR;
+        const dir = path.resolve(checked.path);
+        // Reject symlinks at startup
+        try {
+            const st = lstatSync(dir);
+            if (st.isSymbolicLink() || !st.isDirectory()) return DEFAULT_INLAY_DIR;
+        } catch { /* does not exist yet — allow */ }
+        return dir;
     } catch { return DEFAULT_INLAY_DIR; }
 }
 
@@ -1904,6 +1930,59 @@ function isManagedInlayPath(absPath) {
     return isManagedBackupPath(absPath);
 }
 
+function validateInlayDirPath(rawPath) {
+    const str = asSingleString(rawPath);
+    if (!str) {
+        return { error: 'Path required' };
+    }
+    const trimmed = str.trim();
+    if (!trimmed) {
+        return { error: 'Path required' };
+    }
+    if (trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
+        return { error: 'Invalid inlay path' };
+    }
+    if (!path.isAbsolute(trimmed)) {
+        return { error: 'Path must be absolute' };
+    }
+    if (trimmed.split(/[/\\]/).includes('..')) {
+        return { error: 'Inlay path cannot contain parent traversal segments' };
+    }
+    const candidate = path.resolve(trimmed);
+    const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
+    // Case 1: equal to default_inlay_dir
+    if (sameRealPath(candidate, defaultResolved)) {
+        return { path: candidate, root: defaultResolved };
+    }
+    // Reject managed app folders
+    if (isManagedInlayPath(candidate)) {
+        return {
+            error: 'Inlay path cannot be inside PocketRisu app files. Choose a separate folder such as data/inlays.',
+        };
+    }
+    if (isRestrictedSystemDir(candidate)) {
+        return { error: 'Inlay path cannot point to a system or root directory.' };
+    }
+    const realTarget = resolveRealAncestorPath(candidate);
+    if (isManagedInlayPath(realTarget) || isRestrictedSystemDir(realTarget)) {
+        return { error: 'Inlay path cannot point to a system or root directory.' };
+    }
+    for (const root of getAllowedInlayRoots()) {
+        const allowEqual = root !== resolvedServerRoot;
+        const rel = path.relative(root, candidate);
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+            continue;
+        }
+        if (!isPathInsideDir(root, candidate, { allowEqual, checkRealpath: true })) {
+            continue;
+        }
+        return { path: candidate, root };
+    }
+    return {
+        error: 'Inlay path must be inside the PocketRisu directory (or a directory listed in POCKETRISU_ALLOWED_INLAY_ROOTS).',
+    };
+}
+
 function customInlayKeepEntry(rootDir) {
     const resolved = path.resolve(inlayDir);
     if (sameRealPath(resolved, DEFAULT_INLAY_DIR)) return null;
@@ -1918,6 +1997,13 @@ let inlayDir = readInlayDirConfig();
 if (isManagedInlayPath(inlayDir) || isRestrictedSystemDir(inlayDir)) {
     inlayDir = DEFAULT_INLAY_DIR;
 }
+// Reject symlinks at startup
+try {
+    const st = lstatSync(inlayDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+        inlayDir = DEFAULT_INLAY_DIR;
+    }
+} catch { /* does not exist yet */ }
 if (!existsSync(inlayDir)) {
     try { mkdirSync(inlayDir, { recursive: true }); }
     catch { inlayDir = DEFAULT_INLAY_DIR; mkdirSync(inlayDir, { recursive: true }); }
@@ -2144,7 +2230,7 @@ async function moveDirCrossDevice(src, dst) {
         await fs.rename(src, dst);
     } catch (err) {
         if (err?.code !== 'EXDEV') throw err;
-        await fs.cp(src, dst, { recursive: true, force: true });
+        await fs.cp(src, dst, { recursive: true, force: true, dereference: false });
         await fs.rm(src, { recursive: true, force: true });
     }
 }
@@ -2159,10 +2245,12 @@ async function migrateInlayDirectory(fromDir, toDir) {
         if (entry.name.startsWith('.')) continue;
         const srcPath = resolvePathInsideDir(fromDir, entry.name);
         const dstPath = resolvePathInsideDir(toDir, entry.name);
-        const srcStat = await fs.stat(srcPath);
+        const srcStat = await fs.lstat(srcPath);
+        if (!srcStat.isFile()) continue;
         let skip = false;
         try {
-            const dstStat = await fs.stat(dstPath);
+            const dstStat = await fs.lstat(dstPath);
+            if (dstStat.isSymbolicLink()) continue; // reject symlinked destination
             if (dstStat.isFile() && dstStat.size === srcStat.size) {
                 skip = true;
             }
@@ -2193,9 +2281,22 @@ async function migrateInlayDirectory(fromDir, toDir) {
         skippedCount,
         cleanupSource: async () => {
             for (const item of filesToMove) {
+                // Verify each source is a non-symlink regular file strictly inside fromDir
+                try {
+                    const st = await fs.lstat(item.srcPath);
+                    if (st.isSymbolicLink() || !st.isFile()) continue;
+                    if (!isPathInsideDir(fromDir, item.srcPath, { allowEqual: false, checkRealpath: true })) continue;
+                } catch { continue; }
                 await fs.unlink(item.srcPath).catch(() => {});
             }
-            await fs.rm(resolvePathInsideDir(fromDir, '.thumbs'), { recursive: true, force: true }).catch(() => {});
+            // Verify .thumbs is a real non-symlink directory before removing
+            const thumbsPath = resolvePathInsideDir(fromDir, '.thumbs');
+            try {
+                const thStat = await fs.lstat(thumbsPath);
+                if (!thStat.isSymbolicLink() && thStat.isDirectory()) {
+                    await fs.rm(thumbsPath, { recursive: true, force: true }).catch(() => {});
+                }
+            } catch { /* does not exist */ }
         },
     };
 }
@@ -9744,14 +9845,6 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         return res.status(409).json({ error: 'Another storage operation is already in progress' });
     }
     inlayPathChangeInProgress = true;
-    const previousKv = kvGet(INLAY_PATH_CONFIG_KEY);
-    const restoreKv = () => {
-        if (previousKv) {
-            kvSet(INLAY_PATH_CONFIG_KEY, previousKv);
-        } else {
-            kvDel(INLAY_PATH_CONFIG_KEY);
-        }
-    };
     try {
         const reset = req.body?.reset === true;
         const pathInput = reset ? DEFAULT_INLAY_DIR : asSingleString(req.body?.path);
@@ -9759,74 +9852,78 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
         if (!rawPath) {
             return res.status(400).json({ error: 'Path required' });
         }
-        if (!reset && (hasUnsafePathChars(rawPath) || !path.isAbsolute(rawPath))) {
-            return res.status(400).json({ error: 'Path must be an absolute path without traversal segments' });
+        // Full validation BEFORE any KV mutation
+        if (!reset) {
+            const checked = validateInlayDirPath(rawPath);
+            if (checked.error) {
+                return res.status(400).json({ error: checked.error });
+            }
         }
-        const candidate = path.resolve(rawPath);
+        const candidate = reset ? path.resolve(DEFAULT_INLAY_DIR) : path.resolve(rawPath);
         const defaultResolved = path.resolve(DEFAULT_INLAY_DIR);
-        const candidateIsDefault = process.platform === 'win32'
-            ? candidate.toLowerCase() === defaultResolved.toLowerCase()
-            : candidate === defaultResolved;
-        if (candidateIsDefault) {
-            kvDel(INLAY_PATH_CONFIG_KEY);
-        } else {
-            kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(candidate, 'utf-8'));
-        }
-        const resolved = readInlayDirConfig();
-        const isDefault = sameRealPath(resolved, DEFAULT_INLAY_DIR);
-        if (isDefault) {
-            kvDel(INLAY_PATH_CONFIG_KEY);
-        }
-        if (isManagedInlayPath(resolved)) {
-            restoreKv();
+        const isDefault = reset || sameRealPath(candidate, defaultResolved);
+
+        if (isManagedInlayPath(candidate)) {
             return res.status(400).json({
                 error: 'Inlay path cannot be inside PocketRisu app files. Choose a separate folder or reset to the default save/inlays folder.',
             });
         }
-        if (isRestrictedSystemDir(resolved)) {
-            restoreKv();
+        if (isRestrictedSystemDir(candidate)) {
             return res.status(400).json({
                 error: 'Inlay path cannot point to a system or root directory.',
             });
         }
-        if (sameRealPath(resolved, getBackupsDir())) {
-            restoreKv();
+        if (sameRealPath(candidate, getBackupsDir())) {
             return res.status(400).json({
                 error: 'Inlay path cannot be the same as the server backup directory.',
             });
         }
+        // Reject symlinks at the resolved path
         try {
-            if (!existsSync(resolved)) {
-                mkdirSync(resolved, { recursive: true });
-            } else if (!statSync(resolved).isDirectory()) {
-                restoreKv();
+            const st = lstatSync(candidate);
+            if (st.isSymbolicLink() || !st.isDirectory()) {
                 return res.status(400).json({ error: 'Path is not a directory' });
             }
-            const probe = resolvePathInsideDir(resolved, `.risu-write-probe-${Date.now()}`);
+        } catch (e) {
+            if (e?.code !== 'ENOENT') {
+                return res.status(400).json({ error: 'Path is not a directory' });
+            }
+        }
+        // Directory creation & write probe
+        try {
+            if (!existsSync(candidate)) {
+                mkdirSync(candidate, { recursive: true });
+            }
+            const probe = resolvePathInsideDir(candidate, `.risu-write-probe-${Date.now()}`);
             writeFileSync(probe, '');
             unlinkSync(probe);
         } catch (e) {
-            restoreKv();
             return res.status(400).json({ error: 'Path is not writable: ' + (e?.message || String(e)) });
         }
 
         const previous = inlayDir;
-        const isSameDir = sameRealPath(resolved, previous);
+        const isSameDir = sameRealPath(candidate, previous);
         const shouldMigrate = req.body?.migrate !== false;
         let migratedCount = 0;
         let skippedCount = 0;
         let cleanupSource = null;
 
         if (!isSameDir && shouldMigrate) {
-            const migrated = await migrateInlayDirectory(previous, resolved);
+            const migrated = await migrateInlayDirectory(previous, candidate);
             migratedCount = migrated.migratedCount;
             skippedCount = migrated.skippedCount;
             cleanupSource = migrated.cleanupSource;
         }
 
-        await fs.writeFile(resolvePathInsideDir(resolved, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
-        inlayDir = resolved;
-        writeInlayPathMarker(resolved);
+        // ALL validation passed — commit KV state
+        if (isDefault) {
+            kvDel(INLAY_PATH_CONFIG_KEY);
+        } else {
+            kvSet(INLAY_PATH_CONFIG_KEY, Buffer.from(candidate, 'utf-8'));
+        }
+        await fs.writeFile(resolvePathInsideDir(candidate, '.migrated_to_fs'), new Date().toISOString(), 'utf-8');
+        inlayDir = candidate;
+        writeInlayPathMarker(candidate);
         if (cleanupSource) {
             await cleanupSource();
         }
@@ -9839,7 +9936,6 @@ app.put('/api/inlays/path', inlayPathRouteLimiter, async (req, res, next) => {
             skippedCount,
         });
     } catch (err) {
-        restoreKv();
         next(err);
     } finally {
         inlayPathChangeInProgress = false;
