@@ -17,6 +17,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    pocketrisu_server::state::ensure_rustls_crypto_provider();
     let dist_dir = config.dist.clone();
     let addr = config.bind_addr();
     let port = addr.port();
