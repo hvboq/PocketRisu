@@ -115,13 +115,15 @@ pub fn build_rustls_client_config(ca_pem: Option<&[u8]>) -> Result<rustls::Clien
             return Err("No PEM certificates found in custom CA bundle".to_string());
         }
     }
-    Ok(rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|err| format!("Failed to configure TLS protocol versions: {err}"))?
-    .with_root_certificates(root_store)
-    .with_no_client_auth())
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Ok(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("Failed to configure TLS protocol versions: {err}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    )
 }
 
 /// Applies the platform TLS trust policy (and optional custom CA bundle) to a reqwest client.
