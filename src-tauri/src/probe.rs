@@ -493,7 +493,7 @@ FKVtv8xGNsAAHjsw7luGngVPrawuX8GZ55m/GTRoCgTFVCN2rjNqHbWfODdTY0su
         ))
         .await;
 
-        let client = build_probe_client_with_ca_list(Duration::from_secs(4), &[]).unwrap();
+        let client = build_probe_client_with_ca_bundle(Duration::from_secs(4), None).unwrap();
 
         match probe_backend(&client, &format!("http://{fixed_addr}")).await {
             ProbeOutcome::Incompatible { status_code, .. } => assert_eq!(status_code, 200),
