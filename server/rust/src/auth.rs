@@ -5,7 +5,7 @@ use crate::state::{now_ms, AppState, RateLimiter, SESSION_LIFETIME_MS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::Sha256;
 use std::sync::{Mutex, PoisonError};
