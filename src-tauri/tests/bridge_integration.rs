@@ -2009,7 +2009,7 @@ async fn rejects_cross_origin_websocket_upgrades() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     for bad_origin in ["https://evil.example", "http://127.0.0.1:9999"] {
         let resp = client
             .get(format!("{}/api/model-jobs/job-1/ws", bridge.base_url))
@@ -2046,7 +2046,7 @@ async fn bounds_staged_download_filename_length() {
     .await
     .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     let long_name = format!("{}.risubackup", "x".repeat(320));
     let stage_resp = client
         .post(format!("{}/__client/download", bridge.base_url))
@@ -2123,7 +2123,7 @@ async fn desktop_probe_rejects_oversized_and_redirecting_backends() {
     ))
     .await;
 
-    let client = reqwest::Client::new();
+    let client = test_client_builder().build().unwrap();
     for probe_url in [format!("http://{oversized_addr}"), format!("http://{redirect_addr}")] {
         let resp = client
             .post(format!("{}/__desktop/api/probe", bridge.control_base_url))
