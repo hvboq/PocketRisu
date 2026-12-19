@@ -128,6 +128,7 @@ pub const DB_BLOB_KEY: &str = "database/database.bin";
 pub const DB_BACKUP_PREFIX: &str = "database/dbbackup-";
 const BOOT_REMINDER_KEY: &str = "config/boot-backup-reminder";
 const BACKUP_PATH_CONFIG_KEY: &str = "config/server-backup-path";
+const INLAY_PATH_CONFIG_KEY: &str = "config/inlay-dir-path";
 const SNAPSHOT_LIMIT_COUNT_KEY: &str = "config/snapshot-max-count";
 const SNAPSHOT_LIMIT_BYTES_KEY: &str = "config/snapshot-max-bytes";
 const SNAPSHOT_LIMIT_DEFAULT_COUNT: i64 = 20;
@@ -407,8 +408,74 @@ fn send_chat_content(headers: &HeaderMap, chat: Value) -> Response {
     res
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OptionalPeerAddr(pub Option<std::net::SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for OptionalPeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let addr = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0);
+        std::future::ready(Ok(OptionalPeerAddr(addr)))
+    }
+}
+
+fn is_strict_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn server_root_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_backups_dir(state: &AppState) -> PathBuf {
+    std::env::current_dir()
+        .map(|cwd| cwd.join("backups"))
+        .unwrap_or_else(|_| state.backups_dir.clone())
+}
+
 async fn backups_dir(state: &AppState) -> PathBuf {
-    state.backups_dir_config.lock().await.clone().map(PathBuf::from).unwrap_or_else(|| state.backups_dir.clone())
+    let root = server_root_dir();
+    let extra_roots = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
+    let default_dir = default_backups_dir(state);
+    let configured = {
+        let guard = state.backups_dir_config.lock().await.clone();
+        guard.or_else(|| {
+            state
+                .db
+                .kv_get(BACKUP_PATH_CONFIG_KEY)
+                .map(|v| String::from_utf8_lossy(&v).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    };
+    if let Some(raw) = configured {
+        if let Ok((validated, _)) = crate::path_guard::validate_backup_dir_path(
+            &raw,
+            &root,
+            extra_roots.as_deref(),
+            Some(&state.save_dir),
+        ) {
+            return validated;
+        }
+    }
+    if !default_dir.exists() {
+        let _ = std::fs::create_dir_all(&default_dir);
+    }
+    default_dir
 }
 
 fn is_snapshot_key(key: &str) -> bool {
@@ -458,11 +525,12 @@ fn stat_mtime_ms(path: &std::path::Path) -> Option<f64> {
 
 fn sum_inlay_fs_bytes(state: &AppState) -> usize {
     let mut total = 0usize;
-    for entry in inlay::list_inlay_files(&state.save_dir) {
+    let idir = state.inlay_dir();
+    for entry in inlay::list_inlay_files(&idir) {
         if let Ok(st) = std::fs::metadata(&entry.file_path) {
             total += st.len() as usize;
         }
-        if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, &entry.id) {
+        if let Some(sidecar) = inlay::inlay_sidecar_path(&idir, &entry.id) {
             if let Ok(st) = std::fs::metadata(&sidecar) {
                 total += st.len() as usize;
             }
@@ -520,8 +588,9 @@ fn tunnel_disabled() -> bool {
 }
 
 fn deployment_type() -> &'static str {
-    let v = std::env::var("POCKETRISU_DEPLOYMENT_TYPE").unwrap_or_else(|_| "portable".into());
-    if v.is_empty() { "portable" } else { v.leak() }
+    let default = if cfg!(target_os = "android") { "termux" } else { "portable" };
+    let v = std::env::var("POCKETRISU_DEPLOYMENT_TYPE").unwrap_or_else(|_| default.into());
+    if v.is_empty() { default } else { v.leak() }
 }
 
 fn x_session_id_of(headers: &HeaderMap) -> Option<String> {
@@ -663,23 +732,98 @@ async fn static_handler(State(state): State<Arc<AppState>>, req: axum::extract::
 
 // ── Auth / session routes ────────────────────────────────────────────────────
 
-async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
-    if let Err(fail) = auth::check_auth(&state, &headers, false) {
-        return auth_resp(fail);
+const TERMUX_NOTIFY_LIMIT: u32 = 30;
+const TERMUX_NOTIFY_WINDOW_MS: u64 = 30_000;
+const GLOBAL_RATE_LIMIT: u32 = 6000;
+const GLOBAL_RATE_WINDOW_MS: u64 = 60_000;
+
+async fn global_rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_rate_limited_route = path.starts_with("/api/")
+        || path == "/proxy"
+        || path == "/proxy2"
+        || path.starts_with("/hub-proxy/")
+        || path.starts_with("/proxy-stream-jobs");
+    if !is_rate_limited_route {
+        return next.run(req).await;
     }
-    let addr = httpx::header_remote_addr(&headers);
-    let loopback = addr.is_empty() || addr.starts_with("127.") || addr == "::1" || addr == "localhost";
-    if !loopback {
-        return err_json(StatusCode::FORBIDDEN, "localhost only");
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let key = format!("global:{peer_ip}");
+    let (allowed, _) = state
+        .rate_limiters
+        .hit(&key, GLOBAL_RATE_LIMIT, GLOBAL_RATE_WINDOW_MS);
+    if !allowed {
+        let mut res = err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many requests. Please wait and try again later.",
+        );
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("6000"));
+        return res;
+    }
+    let mut res = next.run(req).await;
+    if !res.headers().contains_key("ratelimit-limit") {
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("6000"));
+    }
+    res
+}
+
+async fn termux_notify(
+    State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let with_limit = |mut res: Response| {
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("30"));
+        res
+    };
+    let peer_ip = peer
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let (allowed, _) = state.rate_limiters.hit(
+        &format!("termux-notify:{peer_ip}"),
+        TERMUX_NOTIFY_LIMIT,
+        TERMUX_NOTIFY_WINDOW_MS,
+    );
+    if !allowed {
+        return with_limit(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many notification requests. Please wait and try again later.",
+        ));
+    }
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return with_limit(auth_resp(fail));
+    }
+    let has_forwarded_header = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|v| v.to_str().map(|s| !s.trim().is_empty()).unwrap_or(true))
+    };
+    let peer_loopback = peer.is_some_and(|addr| is_strict_loopback_ip(addr.ip()));
+    if !peer_loopback || has_forwarded_header("x-forwarded-for") || has_forwarded_header("x-real-ip") {
+        return with_limit(err_json(StatusCode::FORBIDDEN, "localhost only"));
     }
     let prefix = std::env::var("PREFIX").unwrap_or_default();
     if prefix.is_empty() {
-        return err_json(StatusCode::SERVICE_UNAVAILABLE, "Termux environment not available");
+        return with_limit(err_json(StatusCode::SERVICE_UNAVAILABLE, "Termux environment not available"));
     }
     let bin = format!("{prefix}/bin/termux-notification");
     if !std::path::Path::new(&bin).exists() {
-        return err_json(StatusCode::SERVICE_UNAVAILABLE, "termux-notification not installed");
+        return with_limit(err_json(StatusCode::SERVICE_UNAVAILABLE, "termux-notification not installed"));
     }
+    let body = lenient_json(body).await;
     let elapsed_text = body
         .get("elapsedMs")
         .and_then(|v| v.as_f64())
@@ -693,8 +837,8 @@ async fn termux_notify(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         .status()
         .await;
     match output {
-        Ok(status) if status.success() => Json(json!({ "ok": true })).into_response(),
-        _ => err_json(StatusCode::INTERNAL_SERVER_ERROR, "notification failed"),
+        Ok(status) if status.success() => with_limit(Json(json!({ "ok": true })).into_response()),
+        _ => with_limit(err_json(StatusCode::INTERNAL_SERVER_ERROR, "notification failed")),
     }
 }
 
@@ -997,7 +1141,8 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
     let if_none = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
     if key.starts_with("inlay/") {
         let id = key.strip_prefix("inlay/").unwrap();
-        let Some(file) = inlay::read_inlay_file(&state.save_dir, id) else { return none_store() };
+        let idir = state.inlay_dir();
+        let Some(file) = inlay::read_inlay_file(&idir, id) else { return none_store() };
         let etag = file.mtime_ms.to_string();
         if if_none.as_deref() == Some(etag.as_str()) {
             return cached_headers(&etag);
@@ -1014,18 +1159,19 @@ async fn asset_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, P
     }
     if key.starts_with("inlay_thumb/") {
         let id = key.strip_prefix("inlay_thumb/").unwrap();
-        let Some(sidecar) = inlay::read_inlay_sidecar(&state.save_dir, id) else { return none_store() };
+        let idir = state.inlay_dir();
+        let Some(sidecar) = inlay::read_inlay_sidecar(&idir, id) else { return none_store() };
         if sidecar.r#type != "image" || !matches!(sidecar.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
             return none_store();
         }
-        let Some(path) = inlay::resolve_inlay_file_path(&state.save_dir, id) else { return none_store() };
+        let Some(path) = inlay::resolve_inlay_file_path(&idir, id) else { return none_store() };
         let stat = std::fs::metadata(&path).ok();
         let etag = format!("thumb-{}", stat_mtime_ms(&path).unwrap_or(0.0) as u64);
         if if_none.as_deref() == Some(format!("\"{etag}\"").as_str()) {
             return cached_headers(&etag);
         }
         let _ = stat;
-        if let Some((thumb, _)) = inlay::ensure_inlay_thumb(&state.save_dir, id, 320) {
+        if let Some((thumb, _)) = inlay::ensure_inlay_thumb(&idir, id, 320) {
             let mut res = Response::new(Body::from(thumb));
             res.headers_mut().insert("content-type", HeaderValue::from_static("image/webp"));
             res.headers_mut().insert("cache-control", HeaderValue::from_static("private, max-age=31536000, immutable"));
@@ -1098,10 +1244,11 @@ async fn read_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         res.headers_mut().insert("content-type", HeaderValue::from_static("application/octet-stream"));
         return res;
     }
+    let idir = state.inlay_dir();
     let value = if key.starts_with("inlay/") {
-        inlay::read_inlay_asset_payload(&state.db, &state.save_dir, key.strip_prefix("inlay/").unwrap())
+        inlay::read_inlay_asset_payload(&state.db, &idir, key.strip_prefix("inlay/").unwrap())
     } else if key.starts_with("inlay_info/") {
-        inlay::read_inlay_info_payload(&state.db, &state.save_dir, key.strip_prefix("inlay_info/").unwrap())
+        inlay::read_inlay_info_payload(&state.db, &idir, key.strip_prefix("inlay_info/").unwrap())
     } else {
         state.db.kv_get(&key)
     };
@@ -1153,7 +1300,8 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             "height": parsed.get("height"),
             "width": parsed.get("width"),
         });
-        let _ = inlay::write_inlay_file(&state.save_dir, &id, &ext, &buffer, Some(&info));
+        let idir = state.inlay_dir();
+        let _ = inlay::write_inlay_file(&idir, &id, &ext, &buffer, Some(&info));
         let _ = state.db.kv_del(&key);
         let _ = state.db.kv_del(&format!("inlay_thumb/{id}"));
         let _ = state.db.kv_del(&format!("inlay_info/{id}"));
@@ -1162,7 +1310,8 @@ async fn write_route(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
     if key.starts_with("inlay_info/") {
         let id = key.strip_prefix("inlay_info/").unwrap().to_string();
         let parsed: Value = serde_json::from_slice(&content).unwrap_or(json!({}));
-        let _ = inlay::write_inlay_sidecar(&state.save_dir, &id, &parsed);
+        let idir = state.inlay_dir();
+        let _ = inlay::write_inlay_sidecar(&idir, &id, &parsed);
         let _ = state.db.kv_del(&key);
         return Json(json!({ "success": true })).into_response();
     }
@@ -1508,14 +1657,16 @@ async fn remove_route(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     }
     if key.starts_with("inlay/") {
         let id = key.strip_prefix("inlay/").unwrap();
-        inlay::delete_inlay_file(&state.save_dir, id);
+        let idir = state.inlay_dir();
+        inlay::delete_inlay_file(&idir, id);
         let _ = state.db.kv_del(&key);
         let _ = state.db.kv_del(&format!("inlay_thumb/{id}"));
         let _ = state.db.kv_del(&format!("inlay_info/{id}"));
         return Json(json!({ "success": true })).into_response();
     }
     if key.starts_with("inlay_info/") {
-        if let Some(sidecar) = inlay::inlay_sidecar_path(&state.save_dir, key.strip_prefix("inlay_info/").unwrap()) {
+        let idir = state.inlay_dir();
+        if let Some(sidecar) = inlay::inlay_sidecar_path(&idir, key.strip_prefix("inlay_info/").unwrap()) {
             let _ = std::fs::remove_file(sidecar);
         }
     }
@@ -1534,7 +1685,8 @@ async fn list_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     let key_prefix = headers.get("key-prefix").and_then(|v| v.to_str().ok()).unwrap_or("");
     let data = if key_prefix == "inlay/" {
-        let mut keys: Vec<String> = inlay::list_inlay_files(&state.save_dir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
+        let idir = state.inlay_dir();
+        let mut keys: Vec<String> = inlay::list_inlay_files(&idir).into_iter().map(|entry| format!("inlay/{}", entry.id)).collect();
         for key in state.db.kv_list("inlay/").unwrap_or_default() {
             if !keys.contains(&key) {
                 keys.push(key);
@@ -1915,9 +2067,10 @@ async fn bulk_read_route(State(state): State<Arc<AppState>>, headers: HeaderMap,
     let keys: Value = serde_json::from_slice(&content).unwrap_or(Value::Array(Vec::new()));
     let keys: Vec<String> = keys.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let accepts_binary = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("").contains("application/octet-stream");
+    let idir = state.inlay_dir();
     let resolve = |key: &str| -> Option<Vec<u8>> {
         let mut value = if key.starts_with("inlay_info/") {
-            inlay::read_inlay_info_payload(&state.db, &state.save_dir, key.strip_prefix("inlay_info/").unwrap())
+            inlay::read_inlay_info_payload(&state.db, &idir, key.strip_prefix("inlay_info/").unwrap())
         } else {
             None
         };
@@ -2195,7 +2348,10 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let disk = json!({ "free": free, "total": total });
     let bdir = bdir0;
     let (bfree, btotal) = disk_free_stat(&bdir);
-    let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": bdir == *dir });
+    let backup_disk = json!({ "free": bfree, "total": btotal, "path": bdir.to_string_lossy(), "sameAsSaveDir": same_filesystem(dir, &bdir) });
+    let idir = state.inlay_dir();
+    let (ifree, itotal) = disk_free_stat(&idir);
+    let inlay_disk = json!({ "free": ifree, "total": itotal, "path": idir.to_string_lossy(), "sameAsSaveDir": same_filesystem(dir, &idir) });
     let mut file_backups = json!({ "count": 0, "totalSize": 0, "oldest": null, "newest": null });
     if let Ok(entries) = std::fs::read_dir(&bdir) {
         let mut count = 0;
@@ -2205,8 +2361,10 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !is_backup_filename(&name) { continue; }
-            let path = entry.path();
-            let st = match std::fs::metadata(&path) { Ok(m) => m, Err(_) => continue };
+            let Ok(Some((canon_path, st))) = crate::path_guard::resolve_existing_regular_file_in_dir(&bdir, &name) else {
+                continue;
+            };
+            let _ = &canon_path;
             count += 1;
             size += st.len() as i64;
             let ts = st.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64);
@@ -2259,6 +2417,7 @@ async fn db_stats_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         "files": files,
         "disk": disk,
         "backupDisk": backup_disk,
+        "inlayDisk": inlay_disk,
         "sqlite": {
             "pageSize": page_size,
             "pageCount": page_count,
@@ -2708,7 +2867,13 @@ async fn backup_server_path_get_route(State(state): State<Arc<AppState>>, header
         return auth_resp(fail);
     }
     let dir = backups_dir(&state).await;
-    Json(json!({ "path": dir.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
+    let default_dir = default_backups_dir(&state);
+    Json(json!({
+        "path": dir.to_string_lossy(),
+        "default": default_dir.to_string_lossy(),
+        "isDefault": crate::path_guard::paths_equal(&dir, &default_dir),
+    }))
+    .into_response()
 }
 
 async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Json<Value>) -> Response {
@@ -2720,38 +2885,50 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    if next.is_empty() {
+    let Some(raw) = body.get("path").and_then(|v| v.as_str()) else {
         return err_json(StatusCode::BAD_REQUEST, "Path required");
-    }
-    let resolved = std::path::Path::new(next).to_path_buf();
-    if !resolved.is_absolute() {
-        return err_json(StatusCode::BAD_REQUEST, "Path must be absolute");
-    }
-    // server.cjs isManagedBackupPath: first relative segment under cwd in MANAGED_BACKUP_PATH_ROOTS.
-    let managed = || {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let rel = resolved.strip_prefix(&cwd);
-        match rel {
-            Ok(rel) => {
-                let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-                first.map(|f| matches!(f.as_str(), "server" | "dist" | "scripts" | "bin" | "node_modules" | ".update-tmp" | "save")).unwrap_or(true)
-            }
-            // Outside cwd entirely (rel starts with ..): not managed.
-            Err(_) => false,
-        }
     };
-    if managed() {
-        return err_json(StatusCode::BAD_REQUEST, "Backup path cannot be inside PocketRisu app files. Choose a separate folder such as data/backups.");
+    let root = server_root_dir();
+    let extra_roots = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
+    let (resolved, allowed_root) = match crate::path_guard::validate_backup_dir_path(
+        raw,
+        &root,
+        extra_roots.as_deref(),
+        Some(&state.save_dir),
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, &msg),
+    };
+    let allow_equal = !crate::path_guard::paths_equal(&allowed_root, &root);
+    if !crate::path_guard::has_path_boundary(&allowed_root, &resolved, allow_equal) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
     }
-    if resolved.exists() {
-        if !resolved.is_dir() {
-            return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+    if same_real_path(&resolved, &state.inlay_dir()) {
+        return err_json(StatusCode::BAD_REQUEST, "Backup path cannot be the same as the inlay asset directory.");
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+            }
         }
-    } else if std::fs::create_dir_all(&resolved).is_err() {
-        return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&resolved).is_err() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+            }
+        }
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Path is not writable"),
     }
-    let probe = resolved.join(format!(".risu-write-probe-{}", now_ms()));
+    if !crate::path_guard::is_path_inside_dir(&allowed_root, &resolved, allow_equal, true) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    }
+    let probe_name = format!(".risu-write-probe-{}", now_ms());
+    let Ok(probe) = crate::path_guard::resolve_path_inside_dir(&resolved, &probe_name) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    };
+    if !crate::path_guard::is_path_inside_dir(&allowed_root, &probe, false, true) {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup path");
+    }
     if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
     }
@@ -2760,8 +2937,221 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
     let _ = state.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved.to_string_lossy().as_bytes());
     // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
     let _ = std::fs::write(state.save_dir.join("__backup_path"), resolved.to_string_lossy().as_ref());
+    let default_dir = default_backups_dir(&state);
     let dir = backups_dir(&state).await;
-    Json(json!({ "path": dir.to_string_lossy(), "previous": previous.to_string_lossy(), "default": state.backups_dir.to_string_lossy(), "isDefault": dir == state.backups_dir })).into_response()
+    Json(json!({
+        "path": dir.to_string_lossy(),
+        "previous": previous.to_string_lossy(),
+        "default": default_dir.to_string_lossy(),
+        "isDefault": crate::path_guard::paths_equal(&dir, &default_dir),
+    }))
+    .into_response()
+}
+
+fn same_filesystem(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev();
+        }
+    }
+    false
+}
+
+const INLAY_PATH_LIMIT: u32 = 30;
+const INLAY_PATH_WINDOW_MS: u64 = 60_000;
+
+fn check_inlay_path_limit(state: &AppState, peer: Option<std::net::SocketAddr>) -> Option<Response> {
+    let peer_ip = peer.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
+    let key = format!("inlay-path:{peer_ip}");
+    let (allowed, _) = state.rate_limiters.hit(&key, INLAY_PATH_LIMIT, INLAY_PATH_WINDOW_MS);
+    if !allowed {
+        let mut res = err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many inlay path requests. Please try again shortly.",
+        );
+        res.headers_mut()
+            .insert("ratelimit-limit", HeaderValue::from_static("30"));
+        return Some(res);
+    }
+    None
+}
+
+fn with_inlay_path_limit_header(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert("ratelimit-limit", HeaderValue::from_static("30"));
+    res
+}
+
+fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let ra = crate::path_guard::resolve_real_ancestor_path(a).unwrap_or_else(|_| a.to_path_buf());
+    let rb = crate::path_guard::resolve_real_ancestor_path(b).unwrap_or_else(|_| b.to_path_buf());
+    crate::path_guard::paths_equal(&ra, &rb)
+}
+
+fn is_managed_inlay_path(
+    resolved: &std::path::Path,
+    default_inlay_dir: &std::path::Path,
+    save_dir: &std::path::Path,
+) -> bool {
+    if same_real_path(resolved, default_inlay_dir) {
+        return false;
+    }
+    crate::path_guard::is_managed_backup_path(resolved, &server_root_dir(), Some(save_dir))
+}
+
+async fn inlay_path_get_route(
+    State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_inlay_path_limit(&state, peer) {
+        return resp;
+    }
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return with_inlay_path_limit_header(auth_resp(fail));
+    }
+    let dir = state.inlay_dir();
+    with_inlay_path_limit_header(
+        Json(json!({
+            "path": dir.to_string_lossy(),
+            "default": state.default_inlay_dir.to_string_lossy(),
+            "isDefault": same_real_path(&dir, &state.default_inlay_dir),
+        }))
+        .into_response(),
+    )
+}
+
+async fn inlay_path_put_route(
+    State(state): State<Arc<AppState>>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> Response {
+    if let Some(resp) = check_inlay_path_limit(&state, peer) {
+        return resp;
+    }
+    with_inlay_path_limit_header(inlay_path_put_inner(state, headers, body).await)
+}
+
+async fn inlay_path_put_inner(state: Arc<AppState>, headers: HeaderMap, body: Json<Value>) -> Response {
+    if let Err(fail) = auth::check_auth(&state, &headers, false) {
+        return auth_resp(fail);
+    }
+    if !auth::is_same_host_browser_request(&headers, headers.get("host").and_then(|v| v.to_str().ok())) {
+        return err_json(StatusCode::FORBIDDEN, "Cross-origin request rejected");
+    }
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let _session_guard = match auth::check_active_session(&state, &headers, opts) {
+        Ok(auth) => auth,
+        Err(fail) => return auth_resp(fail),
+    };
+    if state.import_in_progress.load(Ordering::Relaxed)
+        || state.inlay_compress.load(Ordering::Relaxed)
+        || state.inlay_path_change_in_progress.swap(true, Ordering::SeqCst)
+    {
+        return err_json(StatusCode::CONFLICT, "Another storage operation is already in progress");
+    }
+    struct ResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = ResetGuard(&state.inlay_path_change_in_progress);
+
+    let reset = body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let resolved = if reset {
+        state.default_inlay_dir.clone()
+    } else {
+        let next = body.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        if next.is_empty() {
+            return err_json(StatusCode::BAD_REQUEST, "Path required");
+        }
+        if next.chars().any(|c| c.is_control()) || next.split(['/', '\\']).any(|seg| seg == "..") {
+            return err_json(StatusCode::BAD_REQUEST, "Path must be an absolute path without traversal segments");
+        }
+        let p = std::path::PathBuf::from(next);
+        if !p.is_absolute() {
+            return err_json(StatusCode::BAD_REQUEST, "Path must be absolute");
+        }
+        crate::path_guard::lexical_resolve(&server_root_dir(), &p)
+    };
+    if is_managed_inlay_path(&resolved, &state.default_inlay_dir, &state.save_dir) {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "Inlay path cannot be inside PocketRisu app files. Choose a separate folder or reset to the default save/inlays folder.",
+        );
+    }
+    if crate::path_guard::is_restricted_system_dir(&resolved) {
+        return err_json(StatusCode::BAD_REQUEST, "Inlay path cannot point to a system or root directory.");
+    }
+    let bdir = backups_dir(&state).await;
+    if same_real_path(&resolved, &bdir) {
+        return err_json(StatusCode::BAD_REQUEST, "Inlay path cannot be the same as the server backup directory.");
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not a directory");
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&resolved).is_err() {
+                return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+            }
+        }
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Path is not writable"),
+    }
+    let probe_name = format!(".risu-write-probe-{}", now_ms());
+    let Ok(probe) = crate::path_guard::resolve_path_inside_dir(&resolved, &probe_name) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid inlay path");
+    };
+    if std::fs::write(&probe, "").and_then(|_| std::fs::remove_file(&probe)).is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "Path is not writable");
+    }
+
+    let previous = state.inlay_dir();
+    let is_same = same_real_path(&previous, &resolved);
+    let should_migrate = body.get("migrate").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (migrated_count, skipped_count, cleanup_sources) = if !is_same && should_migrate {
+        match inlay::copy_inlay_directory(&previous, &resolved) {
+            Ok(res) => (res.0, res.1, Some(res.2)),
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to migrate inlays: {e}")),
+        }
+    } else {
+        (0, 0, None)
+    };
+
+    let is_default = same_real_path(&resolved, &state.default_inlay_dir);
+    let Ok(marker_path) = crate::path_guard::resolve_path_inside_dir(&resolved, inlay::INLAY_MIGRATION_MARKER) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid inlay path");
+    };
+    let _ = std::fs::write(marker_path, format!("{}", now_ms()));
+    *state.inlay_dir_config.write().unwrap_or_else(|e| e.into_inner()) = resolved.clone();
+    if is_default {
+        let _ = state.db.kv_del(INLAY_PATH_CONFIG_KEY);
+        let _ = std::fs::remove_file(state.save_dir.join("__inlay_path"));
+    } else {
+        let _ = state.db.kv_set(INLAY_PATH_CONFIG_KEY, resolved.to_string_lossy().as_bytes());
+        let _ = std::fs::write(state.save_dir.join("__inlay_path"), resolved.to_string_lossy().as_ref());
+    }
+    if let Some(sources) = cleanup_sources {
+        inlay::cleanup_migrated_inlay_source(&previous, &sources);
+    }
+    Json(json!({
+        "path": resolved.to_string_lossy(),
+        "previous": previous.to_string_lossy(),
+        "default": state.default_inlay_dir.to_string_lossy(),
+        "isDefault": is_default,
+        "migratedCount": migrated_count,
+        "skippedCount": skipped_count,
+    }))
+    .into_response()
 }
 
 async fn boot_reminder_get_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2800,13 +3190,15 @@ async fn backup_server_list_route(State(state): State<Arc<AppState>>, headers: H
         if !is_backup_filename(&name) {
             continue;
         }
-        let Ok(stat) = std::fs::metadata(entry.path()) else { continue };
+        let Ok(Some((canon_path, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &name) else {
+            continue;
+        };
         let created = name
             .strip_prefix("risu-backup-")
             .and_then(|s| s.strip_suffix(".bin"))
             .and_then(|s| s.parse::<i64>().ok())
             .map(|v| v as f64)
-            .or_else(|| stat_mtime_ms(&entry.path()));
+            .or_else(|| stat_mtime_ms(&canon_path));
         backups.push(json!({ "filename": name, "size": stat.len(), "createdAt": created }));
     }
     backups.sort_by(|a, b| (b["createdAt"].as_f64().unwrap_or(0.0)).total_cmp(&a["createdAt"].as_f64().unwrap_or(0.0)));
@@ -2821,11 +3213,13 @@ async fn backup_server_download_route(State(state): State<Arc<AppState>>, header
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    let path = backups_dir(&state).await.join(&filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
+    let dir = backups_dir(&state).await;
+    let (canon_path, stat) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
     };
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = std::fs::read(&canon_path) else {
         return err_json(StatusCode::NOT_FOUND, "Backup file not found");
     };
     let mut res = Response::new(Body::from(bytes));
@@ -2849,7 +3243,13 @@ async fn backup_server_delete_route(State(state): State<Arc<AppState>>, headers:
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    match std::fs::remove_file(backups_dir(&state).await.join(&filename)) {
+    let dir = backups_dir(&state).await;
+    let (canon_path, _) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
+    };
+    match std::fs::remove_file(&canon_path) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => err_json(StatusCode::NOT_FOUND, "Backup file not found"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Delete failed"),
@@ -2879,9 +3279,16 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
     let dir2 = dir.clone();
     let filename2 = filename.clone();
     tokio::spawn(async move {
-        let inlay_files = inlay::list_inlay_files(&state2.save_dir);
-        let tmp = dir2.join(format!("{filename2}.tmp"));
-        let final_path = dir2.join(&filename2);
+        let idir2 = state2.inlay_dir();
+        let inlay_files = inlay::list_inlay_files(&idir2);
+        let Ok(tmp) = crate::path_guard::resolve_path_inside_dir(&dir2, &format!("{filename2}.tmp")) else {
+            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "error", "message": "Invalid backup path" })).unwrap())).await;
+            return;
+        };
+        let Ok(final_path) = crate::path_guard::resolve_path_inside_dir(&dir2, &filename2) else {
+            let _ = tx.send(format!("{}\n", serde_json::to_string(&json!({ "type": "error", "message": "Invalid backup path" })).unwrap())).await;
+            return;
+        };
         let mut written: u64 = 0;
         let mut ok = true;
         if let Ok(file) = std::fs::File::create(&tmp) {
@@ -2906,7 +3313,7 @@ async fn backup_server_save_route(State(state): State<Arc<AppState>>, headers: H
                 }
             }
             for entry in &inlay_files {
-                if let Some(sidecar) = inlay::inlay_sidecar_path(&state2.save_dir, &entry.id) {
+                if let Some(sidecar) = inlay::inlay_sidecar_path(&idir2, &entry.id) {
                     if let Ok(buffer) = std::fs::read(&sidecar) {
                         let framed = backups::encode_backup_entry(&format!("inlay_sidecar/{}", entry.id), &buffer);
                         let _ = out.write_all(&framed);
@@ -2951,13 +3358,17 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let filename = body.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(filename) = body.get("filename").and_then(|v| v.as_str()) else {
+        return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
+    };
     if !is_backup_filename(filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
-    let path = backups_dir(&state).await.join(filename);
-    let Ok(stat) = std::fs::metadata(&path) else {
-        return err_json(StatusCode::NOT_FOUND, "Backup file not found");
+    let dir = backups_dir(&state).await;
+    let (path, stat) = match crate::path_guard::resolve_existing_regular_file_in_dir(&dir, filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "Backup file not found"),
+        Err(_) => return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename"),
     };
     let required = stat.len() * 2;
     let (ok, free) = check_disk_space(&state.save_dir, required);
@@ -3124,18 +3535,24 @@ async fn chat_content_post_route(
 // ── Save-folder migration ────────────────────────────────────────────────────
 
 fn scan_hex_files_in_dir(dir: &std::path::Path) -> (usize, i64, bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0, false) };
+    let Ok(canon_dir) = std::fs::canonicalize(dir).map(crate::path_guard::strip_windows_verbatim) else {
+        return (0, 0, false);
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else { return (0, 0, false) };
     let re = hex_re();
     let mut count = 0;
     let mut total = 0i64;
     let mut has_database = false;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
+        let Ok(Some((_, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&canon_dir, &name) else {
+            continue;
+        };
         count += 1;
-        total += entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
+        total += stat.len() as i64;
         if let Some(key) = httpx::hex_to_string(&name) {
             if key == DB_BLOB_KEY {
                 has_database = true;
@@ -3180,8 +3597,14 @@ async fn migrate_scan_route(State(state): State<Arc<AppState>>, headers: HeaderM
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
+    let resolved = match crate::path_guard::resolve_allowed_migration_dir(
+        body.get("path"),
+        &server_root_dir(),
+        &state.save_dir,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
     let Ok(stat) = std::fs::metadata(&resolved) else {
         return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
     };
@@ -3204,8 +3627,14 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
-    let folder = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = if folder.is_empty() { state.save_dir.clone() } else { PathBuf::from(folder) };
+    let resolved = match crate::path_guard::resolve_allowed_migration_dir(
+        body.get("path"),
+        &server_root_dir(),
+        &state.save_dir,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
     let Ok(stat) = std::fs::metadata(&resolved) else {
         return err_json(StatusCode::BAD_REQUEST, "Cannot access directory");
     };
@@ -3216,10 +3645,13 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(&resolved).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
-        let Ok(value) = std::fs::read(entry.path()) else { continue };
+        let Ok(Some((canon_path, _))) = crate::path_guard::resolve_existing_regular_file_in_dir(&resolved, &name) else {
+            continue;
+        };
+        let Ok(value) = std::fs::read(&canon_path) else { continue };
         if let Some(key) = httpx::hex_to_string(&name) {
             entries.push((key, value));
         }
@@ -3322,8 +3754,10 @@ async fn migrate_cleanup_scan_route(State(state): State<Arc<AppState>>, headers:
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
+    if !matches!(
+        crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, ".migrated_to_sqlite"),
+        Ok(Some(_))
+    ) {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
     }
     let (count, total_size, _) = scan_hex_files_in_dir(&state.save_dir);
@@ -3339,8 +3773,10 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    let marker = state.save_dir.join(".migrated_to_sqlite");
-    if !marker.exists() {
+    if !matches!(
+        crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, ".migrated_to_sqlite"),
+        Ok(Some(_))
+    ) {
         return err_json(StatusCode::BAD_REQUEST, "Migration has not been completed yet");
     }
     let re = hex_re();
@@ -3348,14 +3784,15 @@ async fn migrate_cleanup_execute_route(State(state): State<Arc<AppState>>, heade
     let mut freed = 0i64;
     for entry in std::fs::read_dir(&state.save_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_file() || !re.is_match(&name) {
+        if !re.is_match(&name) {
             continue;
         }
-        if let Ok(stat) = std::fs::metadata(entry.path()) {
-            if std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-                freed += stat.len() as i64;
-            }
+        let Ok(Some((canon_path, stat))) = crate::path_guard::resolve_existing_regular_file_in_dir(&state.save_dir, &name) else {
+            continue;
+        };
+        if std::fs::remove_file(&canon_path).is_ok() {
+            removed += 1;
+            freed += stat.len() as i64;
         }
     }
     Json(json!({ "ok": true, "removed": removed, "freedBytes": freed })).into_response()
@@ -3445,7 +3882,10 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
     };
-    if state.inlay_compress.load(Ordering::Relaxed) || state.import_in_progress.load(Ordering::Relaxed) {
+    if state.inlay_compress.load(Ordering::Relaxed)
+        || state.import_in_progress.load(Ordering::Relaxed)
+        || state.inlay_path_change_in_progress.load(Ordering::Relaxed)
+    {
         return err_json(StatusCode::CONFLICT, "Inlay compression or import is already in progress");
     }
     state.inlay_compress.store(true, Ordering::Relaxed);
@@ -3453,12 +3893,13 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
     let state2 = state.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
     tokio::spawn(async move {
-        let files = inlay::list_inlay_files(&state2.save_dir);
+        let idir2 = state2.inlay_dir();
+        let files = inlay::list_inlay_files(&idir2);
         let image_files: Vec<_> = files
             .into_iter()
             .filter(|entry| COMPRESS_IMAGE_EXTS.contains(&entry.ext.as_str()))
             .filter(|entry| {
-                inlay::read_inlay_sidecar(&state2.save_dir, &entry.id).map(|s| s.r#type == "image").unwrap_or(true)
+                inlay::read_inlay_sidecar(&idir2, &entry.id).map(|s| s.r#type == "image").unwrap_or(true)
             })
             .collect();
         let total = image_files.len();
@@ -3478,8 +3919,8 @@ async fn inlays_compress_route(State(state): State<Arc<AppState>>, headers: Head
             });
             let webp = webp.unwrap_or_default();
             if !webp.is_empty() && (webp.len() as i64) < original.len() as i64 {
-                let info = inlay::read_inlay_sidecar(&state2.save_dir, &entry.id).map(|s| json!({ "ext": "webp", "name": s.name, "type": s.r#type, "height": s.height, "width": s.width })).unwrap_or(json!({ "ext": "webp" }));
-                if inlay::write_inlay_file(&state2.save_dir, &entry.id, "webp", &webp, Some(&info)).is_ok() {
+                let info = inlay::read_inlay_sidecar(&idir2, &entry.id).map(|s| json!({ "ext": "webp", "name": s.name, "type": s.r#type, "height": s.height, "width": s.width })).unwrap_or(json!({ "ext": "webp" }));
+                if inlay::write_inlay_file(&idir2, &entry.id, "webp", &webp, Some(&info)).is_ok() {
                     let _ = state2.db.kv_del(&format!("inlay_thumb/{}", entry.id));
                     total_saved += original.len() as i64 - webp.len() as i64;
                     compressed += 1;
@@ -3845,7 +4286,7 @@ async fn self_update_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if state.self_update.lock().await.is_some() {
         return err_json(StatusCode::CONFLICT, "Update already in progress");
     }
-    if deployment_type() != "portable" {
+    if cfg!(target_os = "android") || deployment_type() != "portable" {
         return err_json(StatusCode::BAD_REQUEST, "Self-update is only available for portable deployments");
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -4205,6 +4646,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/plugin-storage/index", routing::get(plugin_storage_index_route))
         .route("/api/plugin-storage/all", routing::get(plugin_storage_all_route))
         .route("/api/inlays/references", routing::get(inlay_references_route))
+        .route("/api/inlays/path", routing::get(inlay_path_get_route).put(inlay_path_put_route))
         .route("/api/inlays/compress", routing::post(inlays_compress_route))
         .route("/api/asset-manifests/stats", routing::get(manifests_stats_route))
         .route("/api/asset-manifests/resolve", routing::post(manifests_resolve_route))
@@ -4280,12 +4722,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     let uncompressed = Router::new()
         .route("/proxy", routing::any(proxy))
         .route("/proxy2", routing::any(proxy))
-        .route("/hub-proxy/{rest}", routing::any(hub))
+        .route("/hub-proxy/{*rest}", routing::any(hub))
+        .route("/hub-proxy/", routing::any(hub))
         .route("/api/backup/export", routing::get(export_backup_route))
         .route("/api/backup/server/download/{filename}", routing::get(backup_server_download_route));
     uncompressed
         .merge(compressed)
         .layer(axum::middleware::from_fn(body_limit_middleware))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), global_rate_limit_middleware))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(state)
 }
