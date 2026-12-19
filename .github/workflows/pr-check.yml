@@ -48,6 +48,7 @@ jobs:
         run: |
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+          diff -u --strip-trailing-cr /tmp/server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml
 
       - name: Run svelte-check
         run: pnpm check
